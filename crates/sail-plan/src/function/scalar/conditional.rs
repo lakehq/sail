@@ -12,7 +12,6 @@ use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, field_time_precision,
     field_with_time_precision, time_data_type_for_precision, widen_mixed_time_arguments,
 };
-use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::scalar::conditional::nullif::NullIfOnce;
@@ -281,7 +280,7 @@ fn coerce_string_temporal_values(
         {
             let target_dt = time_data_type_for_precision(widest_p);
             let target_field =
-                field_with_time_precision(Field::new("cast", target_dt.clone(), true), widest_p);
+                field_with_time_precision(Field::new("cast", target_dt, true), widest_p);
             arguments
                 .into_iter()
                 .zip(arg_fields)
@@ -289,19 +288,7 @@ fn coerce_string_temporal_values(
                     if src_field.data_type().is_null() {
                         return Ok(arg);
                     }
-                    let converted = if src_field.data_type() != &target_dt {
-                        cast(arg, target_dt.clone())
-                    } else {
-                        arg
-                    };
-                    let (_, converted_field) = converted.to_field(function_context.schema)?;
-                    let converted =
-                        cast_expr_to_field(converted, converted_field.as_ref(), &target_field);
-                    Ok(truncate_time_expr_if_needed(
-                        converted,
-                        Some(src_field.as_ref()),
-                        &target_field,
-                    ))
+                    Ok(cast_expr_to_field(arg, src_field.as_ref(), &target_field))
                 })
                 .collect::<PlanResult<Vec<_>>>()?
         } else if let Some(temporal_type) = temporal_type

@@ -16,6 +16,7 @@
 /// sublist structure is preserved), `bindInternal` provides `(elementType,
 /// containsNull)` plus `(IntegerType, false)` for two-parameter lambdas, and the
 /// lambda is never evaluated on elements behind a null sublist.
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, LargeListArray, ListArray};
@@ -43,6 +44,7 @@ use crate::scalar::utils::lambda::value_lambda_pair;
 pub struct ArrayTransform {
     signature: HigherOrderSignature,
     index_first: bool,
+    return_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Default for ArrayTransform {
@@ -59,6 +61,7 @@ impl ArrayTransform {
                 Volatility::Immutable,
             ),
             index_first: false,
+            return_metadata: None,
         }
     }
 
@@ -69,7 +72,17 @@ impl ArrayTransform {
                 Volatility::Immutable,
             ),
             index_first: true,
+            return_metadata: None,
         }
+    }
+
+    pub fn with_return_metadata(mut self, metadata: Option<BTreeMap<String, String>>) -> Self {
+        self.return_metadata = metadata.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn return_metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.return_metadata.as_ref()
     }
 
     /// Whether this instance expects the lambda parameters in `[index, element]`
@@ -122,10 +135,16 @@ impl HigherOrderUDFImpl for ArrayTransform {
         // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
         // whereas physical planning keeps `body.return_field()`. Do not copy
         // `lambda.metadata()` here so logical and physical schemas stay identical.
-        let field = Arc::new(Field::new_list_field(
-            lambda.data_type().clone(),
-            lambda.is_nullable(),
-        ));
+        let mut elem_field =
+            Field::new_list_field(lambda.data_type().clone(), lambda.is_nullable());
+        if let Some(meta) = &self.return_metadata {
+            elem_field = elem_field.with_metadata(
+                meta.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<HashMap<_, _>>(),
+            );
+        }
+        let field = Arc::new(elem_field);
 
         let return_type = match list.data_type() {
             DataType::List(_) => DataType::List(field),

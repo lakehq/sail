@@ -4,7 +4,7 @@
 ///
 /// The lambda receives `(key, left_value, right_value)` for the union of keys.
 /// Missing values are represented by typed nulls.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -34,6 +34,7 @@ pub struct MapZipWith {
     signature: HigherOrderSignature,
     ansi_mode: bool,
     session_timezone: Arc<str>,
+    return_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Default for MapZipWith {
@@ -48,7 +49,17 @@ impl MapZipWith {
             signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
             ansi_mode,
             session_timezone,
+            return_metadata: None,
         }
+    }
+
+    pub fn with_return_metadata(mut self, metadata: Option<BTreeMap<String, String>>) -> Self {
+        self.return_metadata = metadata.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn return_metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.return_metadata.as_ref()
     }
 
     pub fn ansi_mode(&self) -> bool {
@@ -170,11 +181,18 @@ impl HigherOrderUDFImpl for MapZipWith {
         // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
         // whereas physical planning keeps `body.return_field()`. Do not copy
         // `lambda.metadata()` here so logical and physical schemas stay identical.
-        let value_field = Field::new(
+        let mut value_field = Field::new(
             SAIL_MAP_VALUE_FIELD_NAME,
             lambda.data_type().clone(),
             lambda.is_nullable(),
         );
+        if let Some(meta) = &self.return_metadata {
+            value_field = value_field.with_metadata(
+                meta.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<HashMap<_, _>>(),
+            );
+        }
         let fields = Fields::from(vec![key_field, value_field]);
         Ok(Arc::new(Field::new(
             "",

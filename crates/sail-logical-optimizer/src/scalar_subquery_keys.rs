@@ -28,6 +28,7 @@ use sail_common_datafusion::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, field_has_type_metadata,
     field_time_precision, field_with_type_metadata, fields_have_same_logical_type,
 };
+use sail_common_datafusion::string_to_time::StringToTimeCast;
 use sail_common_datafusion::time_truncate::TimeTruncate;
 use sail_common_datafusion::uuid::UuidCast;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
@@ -261,6 +262,9 @@ fn cast_chain_udf_step(function: &ScalarFunction) -> Option<(usize, bool)> {
     }
     if let Some(u) = inner.downcast_ref::<UuidCast>() {
         return (function.args.len() == 1).then_some((0, u.safe()));
+    }
+    if let Some(s) = inner.downcast_ref::<StringToTimeCast>() {
+        return (function.args.len() == 1).then_some((0, s.safe()));
     }
     None
 }

@@ -8,8 +8,10 @@ use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
 use sail_common::utils::datetime::time_unit_to_multiplier;
+use sail_common_datafusion::array::container_walk::StructMatchMode;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
+use sail_common_datafusion::string_to_time::{StringToTimeCast, string_to_time_expr_and_field};
 use sail_common_datafusion::time_truncate::{TimeTruncate, truncate_time_expr_if_needed};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
@@ -127,6 +129,15 @@ impl PlanResolver<'_> {
                 is_try,
             ));
             let expr = uuid_cast.call(vec![expr]);
+            let post_uuid_field = expr.to_field(schema)?.1;
+            let (expr, stt_field) = string_to_time_expr_and_field(
+                expr,
+                post_uuid_field.as_ref(),
+                target.as_ref(),
+                is_try || !self.config.ansi_mode,
+                StructMatchMode::Positional,
+            );
+            let pre_cast_field = stt_field.map(Arc::new).unwrap_or(post_uuid_field);
             let expr = if expr.get_type(schema)? != data_type {
                 let source_type = expr.get_type(schema)?;
                 let expr = cast_struct_positionally(expr, &source_type, &data_type, is_try);
@@ -137,7 +148,7 @@ impl PlanResolver<'_> {
                 expr
             };
             let expr =
-                truncate_time_expr_if_needed(expr, Some(source_field.as_ref()), target.as_ref());
+                truncate_time_expr_if_needed(expr, Some(pre_cast_field.as_ref()), target.as_ref());
             return Ok(NamedExpr::new(name, expr).with_metadata(metadata));
         }
 
@@ -195,7 +206,7 @@ impl PlanResolver<'_> {
         } else {
             name
         };
-        let (expr, expr_type) = if matches!(
+        let (expr, expr_field, expr_type) = if matches!(
             expr_type,
             DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
         ) {
@@ -217,9 +228,28 @@ impl PlanResolver<'_> {
                 expr_field.as_ref(),
                 &unpacked_target,
             );
-            (unpacked_expr, unpacked_dt)
+            let unpacked_field = unpacked_expr.to_field(schema)?.1;
+            (unpacked_expr, unpacked_field, unpacked_dt)
         } else {
-            (expr, expr_type)
+            (expr, expr_field, expr_type)
+        };
+        let (expr, expr_field, expr_type, used_string_to_time) = if !expr_is_variant {
+            let (converted, stt_field) = string_to_time_expr_and_field(
+                expr,
+                expr_field.as_ref(),
+                &target,
+                is_try || !self.config.ansi_mode,
+                StructMatchMode::Positional,
+            );
+            match stt_field {
+                Some(f) => {
+                    let dt = f.data_type().clone();
+                    (converted, Arc::new(f), dt, true)
+                }
+                None => (converted, expr_field, expr_type, false),
+            }
+        } else {
+            (expr, expr_field, expr_type, false)
         };
         let override_string_cast = matches!(
             expr_type,
@@ -435,12 +465,10 @@ impl PlanResolver<'_> {
             }
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Decimal128(..)
-                | DataType::Decimal256(..)
-                | DataType::Time32(_)
-                | DataType::Time64(_),
+                DataType::Decimal128(..) | DataType::Decimal256(..),
                 _,
             ) if !self.config.ansi_mode => try_cast(expr, cast_to_type),
+            (from, to, _) if used_string_to_time && from == to => expr,
             (_, to, true) => try_cast(expr, to),
             (_, to, _) => cast(expr, to),
         };
@@ -462,10 +490,13 @@ impl PlanResolver<'_> {
             ));
         }
         let current_field = expr.to_field(schema)?.1;
+        let target_metadata_differs = target_metadata
+            .iter()
+            .any(|(key, value)| current_field.metadata().get(key) != Some(value));
         let type_metadata_differs = sail_common_datafusion::metadata::TYPE_METADATA_KEYS
             .iter()
             .any(|&key| current_field.metadata().get(key) != target.metadata().get(key));
-        let expr = if (!target_metadata.is_empty() || type_metadata_differs)
+        let expr = if (target_metadata_differs || type_metadata_differs)
             && unique_struct_field_names(current_field.data_type()) == *current_field.data_type()
         {
             // Nested expressions consume the Expr without its NamedExpr metadata.
@@ -567,6 +598,7 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::ScalarFunction(function)
                 if function.func.inner().is::<FloatToDecimal>()
                     || function.func.inner().is::<TimeTruncate>()
+                    || function.func.inner().is::<StringToTimeCast>()
                     || function.func.inner().is::<StructRename>()
                     || function.func.inner().is::<TimestampToTime>() =>
             {

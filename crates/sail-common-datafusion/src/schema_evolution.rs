@@ -532,7 +532,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
             {
                 Some(requested.clone())
             }
-            "array_struct_field" | "map_keys" | "map_values" | "map_extract" => {
+            "array_struct_field" | "map_keys" | "spark_map_keys" | "map_values" | "map_extract" => {
                 let item = match requested {
                     DataType::List(item)
                     | DataType::LargeList(item)
@@ -546,9 +546,9 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                         };
                         narrow_parquet_collection(field.data_type(), &[name], item.data_type())
                     }
-                    ("map_values" | "map_keys", []) => narrow_parquet_map(
+                    ("map_values" | "map_keys" | "spark_map_keys", []) => narrow_parquet_map(
                         field.data_type(),
-                        function.name() == "map_keys",
+                        matches!(function.name(), "map_keys" | "spark_map_keys"),
                         item.data_type(),
                     ),
                     ("map_extract", [key]) if key.is::<Literal>() => {

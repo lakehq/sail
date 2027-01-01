@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::functions_nested::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::{ExprSchemable, ScalarUDF, expr, lit, when};
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_expr_to_field, cast_with_type_metadata, coerced_type_field,
-    fields_have_same_logical_type, widen_mixed_time_arguments,
+    data_type_contains_time, field_has_type_metadata, fields_have_same_logical_type,
+    widen_mixed_time_arguments,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from::{MapFromArrays, MapFromEntries};
+use sail_function::scalar::map::map_keys::MapKeys;
 use sail_function::scalar::map::str_to_map::StrToMap;
 
 use crate::config::MapKeyDedupPolicy;
@@ -167,6 +170,64 @@ fn map_entries(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(ScalarUDF::from(MapEntries::new()).call(vec![map]))
 }
 
+fn map_keys_expr(map: expr::Expr) -> expr::Expr {
+    ScalarUDF::from(MapKeys::new()).call(vec![map])
+}
+
+fn concat_map_lists_preserving_metadata(
+    lists: Vec<expr::Expr>,
+    schema: &DFSchemaRef,
+) -> PlanResult<expr::Expr> {
+    let fields = lists
+        .iter()
+        .map(|list| list.to_field(schema.as_ref()).map(|(_, f)| f))
+        .collect::<Result<Vec<_>, _>>()?;
+    let field_refs: Vec<&Field> = fields.iter().map(AsRef::as_ref).collect();
+    let lists = if let Some(common_dt) = fields
+        .iter()
+        .filter(|f| !f.data_type().is_null())
+        .try_fold(None::<DataType>, |acc, f| match acc {
+            None => Some(Some(f.data_type().clone())),
+            Some(prev) => comparison_coercion(&prev, f.data_type()).map(Some),
+        })
+        .flatten()
+        && data_type_contains_time(&common_dt)
+        && fields
+            .iter()
+            .any(|f| !f.data_type().is_null() && f.data_type() != &common_dt)
+    {
+        let target_field = coerced_type_field(&Field::new("list", common_dt, true), &field_refs)?;
+        let target_dt = target_field.data_type();
+        lists
+            .into_iter()
+            .zip(fields.iter())
+            .map(|(list, f)| {
+                if !f.data_type().is_null()
+                    && f.data_type() != target_dt
+                    && can_cast_types(f.data_type(), target_dt)
+                {
+                    cast(list, target_dt.clone())
+                } else {
+                    list
+                }
+            })
+            .collect()
+    } else {
+        lists
+    };
+    let concatenated = expr_fn::array_concat(lists);
+    if !fields.iter().any(|f| field_has_type_metadata(f.as_ref())) {
+        return Ok(concatenated);
+    }
+    let (_, concat_field) = concatenated.to_field(schema.as_ref())?;
+    let target_field = coerced_type_field(concat_field.as_ref(), &field_refs)?;
+    if target_field.data_type() == concat_field.data_type() {
+        Ok(concatenated)
+    } else {
+        Ok(cast(concatenated, target_field.data_type().clone()))
+    }
+}
+
 fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use datafusion_expr::Expr;
 
@@ -184,19 +245,14 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     )?;
 
     // Build the result expression
-    let (keys, values) = input
+    let (keys, values): (Vec<_>, Vec<_>) = input
         .arguments
         .iter()
-        .map(|map| {
-            (
-                expr_fn::map_keys(map.clone()),
-                expr_fn::map_values(map.clone()),
-            )
-        })
+        .map(|map| (map_keys_expr(map.clone()), expr_fn::map_values(map.clone())))
         .unzip();
 
-    let keys = expr_fn::array_concat(keys);
-    let values = expr_fn::array_concat(values);
+    let keys = concat_map_lists_preserving_metadata(keys, input.function_context.schema)?;
+    let values = concat_map_lists_preserving_metadata(values, input.function_context.schema)?;
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(MapFromArrays::new(last_value_wins))(ScalarFunctionInput {
@@ -228,7 +284,7 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (map, key) = input.arguments.two()?;
     let (keys, key) = coerce_timestamp_ntz_array_element(
-        expr_fn::map_keys(map),
+        map_keys_expr(map),
         key,
         input.function_context.schema,
         &input.function_context.plan_config.session_timezone,
@@ -262,7 +318,7 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
         ("map_entries", F::custom(map_entries)),
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
-        ("map_keys", F::unary(expr_fn::map_keys)),
+        ("map_keys", F::unary(map_keys_expr)),
         ("map_values", F::unary(expr_fn::map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]

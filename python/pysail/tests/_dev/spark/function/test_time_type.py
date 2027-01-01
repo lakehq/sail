@@ -4264,3 +4264,586 @@ def test_time_coercion_precision_display_and_encoded_cast(spark, tmp_path):
         ]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_string_to_time_cast_validation_and_truncation(spark):
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    invalid_inputs = [
+        "-1",
+        "-999999",
+        "123456",
+        "99999999",
+        "86399999999",
+        "99999999999",
+        "23:59:60",
+        "12:34:60.789",
+        "24:00:00",
+        "abc",
+        "",
+        "2024-01-01",
+        "12:34:56Z",
+        "12:34:56+01:00",
+    ]
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        # 1. Invalid strings must fail with [CAST_INVALID_INPUT] under ANSI CAST across precisions,
+        #    and return NULL under TRY_CAST (both top-level constants and dynamic columns).
+        for p in (0, 2, 3, 6, 7, 9):
+            for bad in ("-1", "99999999999", "23:59:60", "24:00:00", "abc", ""):
+                with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+                    spark.sql(f"SELECT CAST('{bad}' AS TIME({p}))").collect()
+                row = spark.sql(
+                    f"SELECT TRY_CAST(s AS TIME({p})) IS NULL, CAST(TRY_CAST(s AS TIME({p})) AS STRING) "  # noqa: S608
+                    f"FROM VALUES ('{bad}') AS v(s)"
+                ).first()
+                assert tuple(row) == (True, None)
+
+        values_sql = ", ".join(f"({idx}, '{s}')" for idx, s in enumerate(invalid_inputs))
+        try_rows = [
+            tuple(r)
+            for r in spark.sql(
+                f"""
+                SELECT
+                    id,
+                    TRY_CAST(s AS TIME(0)) IS NULL,
+                    TRY_CAST(s AS TIME(3)) IS NULL,
+                    TRY_CAST(s AS TIME(7)) IS NULL,
+                    CAST(TRY_CAST(s AS TIME(0)) AS STRING)
+                FROM VALUES {values_sql} AS v(id, s)
+                ORDER BY id
+                """  # noqa: S608
+            ).collect()
+        ]
+        assert try_rows == [(idx, True, True, True, None) for idx in range(len(invalid_inputs))]
+
+        # 2. Non-ANSI CAST returns NULL for all invalid strings without turning negative ticks into 00:00:00.
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        non_ansi_rows = [
+            tuple(r)
+            for r in spark.sql(
+                f"""
+                SELECT
+                    id,
+                    CAST(CAST(s AS TIME(0)) AS STRING),
+                    CAST(CAST(s AS TIME(3)) AS STRING),
+                    CAST(CAST(s AS TIME(7)) AS STRING)
+                FROM VALUES {values_sql} AS v(id, s)
+                ORDER BY id
+                """  # noqa: S608
+            ).collect()
+        ]
+        assert non_ansi_rows == [(idx, None, None, None) for idx in range(len(invalid_inputs))]
+
+        # Non-ANSI implicit TIME(0) = '-1' comparison must yield NULL, never True.
+        cmp_non_ansi = spark.sql(
+            "SELECT CAST(TIME '00:00:00' AS TIME(0)) = s FROM VALUES ('-1'), ('00:00:00') AS v(s)"
+        ).collect()
+        assert [r[0] for r in cmp_non_ansi] == [None, True]
+
+        # 3. Valid strings: whitespace trimming, short forms, AM/PM, T prefix, trailing dot, truncation toward zero.
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        valid_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT
+                    id,
+                    typeof(CAST(s AS TIME(0))),
+                    CAST(CAST(s AS TIME(0)) AS STRING),
+                    typeof(CAST(s AS TIME(2))),
+                    CAST(CAST(s AS TIME(2)) AS STRING),
+                    typeof(CAST(s AS TIME(7))),
+                    CAST(CAST(s AS TIME(7)) AS STRING),
+                    typeof(CAST(s AS TIME(9))),
+                    CAST(CAST(s AS TIME(9)) AS STRING)
+                FROM VALUES
+                    (1, '1:2:3.456'),
+                    (2, '  1:2:3.456789123  '),
+                    (3, '12:34'),
+                    (4, '12:34:56.'),
+                    (5, '1:2:3 PM'),
+                    (6, '12:00:00 AM'),
+                    (7, 'T12:34:56.789123456999'),
+                    (8, CAST(NULL AS STRING))
+                AS v(id, s)
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert valid_rows == [
+            (1, "time(0)", "01:02:03", "time(2)", "01:02:03.45", "time(7)", "01:02:03.456", "time(9)", "01:02:03.456"),
+            (
+                2,
+                "time(0)",
+                "01:02:03",
+                "time(2)",
+                "01:02:03.45",
+                "time(7)",
+                "01:02:03.4567891",
+                "time(9)",
+                "01:02:03.456789123",
+            ),
+            (3, "time(0)", "12:34:00", "time(2)", "12:34:00", "time(7)", "12:34:00", "time(9)", "12:34:00"),
+            (4, "time(0)", "12:34:56", "time(2)", "12:34:56", "time(7)", "12:34:56", "time(9)", "12:34:56"),
+            (5, "time(0)", "13:02:03", "time(2)", "13:02:03", "time(7)", "13:02:03", "time(9)", "13:02:03"),
+            (6, "time(0)", "00:00:00", "time(2)", "00:00:00", "time(7)", "00:00:00", "time(9)", "00:00:00"),
+            (
+                7,
+                "time(0)",
+                "12:34:56",
+                "time(2)",
+                "12:34:56.78",
+                "time(7)",
+                "12:34:56.7891234",
+                "time(9)",
+                "12:34:56.789123456",
+            ),
+            (8, "time(0)", None, "time(2)", None, "time(7)", None, "time(9)", None),
+        ]
+
+        # DataFrame .cast() preserves column name through StringToTimeCast.
+        df_str = spark.sql("SELECT '1:2:3.456' AS col_t")
+        assert df_str.select(F.col("col_t").cast("time(2)")).columns == ["col_t"]
+        assert df_str.select(F.col("col_t").cast("time(2)").cast("time(0)")).columns == ["col_t"]
+
+        # 4. ANSI implicit comparison / UNION / MAP / conditional / PIVOT coercion rejects '-1'.
+        for bad_sql in [
+            "SELECT CAST(TIME '00:00:00' AS TIME(0)) = '-1'",
+            "SELECT CAST(TIME '00:00:00' AS TIME(0)) UNION ALL SELECT '-1'",
+            "SELECT map(CAST(TIME '00:00:00' AS TIME(0)), 1, '-1', 2)",
+            "SELECT COALESCE(CAST(NULL AS TIME(0)), '-1')",
+            "SELECT CASE WHEN false THEN CAST(TIME '00:00:00' AS TIME(0)) ELSE '-1' END",
+            "SELECT * FROM (SELECT 1 AS k, CAST(TIME '00:00:00' AS TIME(0)) AS t, 10 AS v) PIVOT (SUM(v) FOR t IN ('-1'))",
+        ]:
+            with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+                spark.sql(bad_sql).collect()
+
+        # 5. Nested STRUCT / ARRAY / MAP (including positional struct rename, composition with ConvertTz & TimeTruncate,
+        #    NULL parent containers hiding invalid children, and TRY_CAST bubble-up on non-nullable MAP keys).
+        with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+            spark.sql("SELECT CAST(struct('-1') AS STRUCT<t: TIME(0)>)").collect()
+        with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+            spark.sql("SELECT CAST(map('-1', 1) AS MAP<TIME(2), INT>)").collect()
+
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        nested_row = spark.sql(
+            """
+            SELECT
+                typeof(arr_try),
+                CAST(arr_try AS STRING),
+                typeof(st_pos),
+                CAST(st_pos AS STRING),
+                typeof(st_comp),
+                CAST(st_comp AS STRING),
+                typeof(map_ok),
+                CAST(map_ok AS STRING),
+                typeof(map_val_try),
+                CAST(map_val_try AS STRING),
+                map_key_try IS NULL
+            FROM (
+                SELECT
+                    TRY_CAST(array('1:2:3.456', '-1', '23:59:60') AS ARRAY<TIME(2)>) AS arr_try,
+                    CAST(named_struct('b', '1:2:3.456', 'a', '10:20:30.999') AS STRUCT<a: TIME(2), b: TIME(0)>) AS st_pos,
+                    CAST(
+                        named_struct(
+                            'a', '1:2:3.456',
+                            'b', TIMESTAMP_NTZ '2024-07-15 12:00:00',
+                            'c', TIME '04:05:06.789123'
+                        ) AS STRUCT<a: TIME(2), b: TIMESTAMP, c: TIME(2)>
+                    ) AS st_comp,
+                    CAST(map('1:2:3.456', 1) AS MAP<TIME(2), INT>) AS map_ok,
+                    TRY_CAST(map(1, '-1', 2, '1:2:3.456') AS MAP<INT, TIME(2)>) AS map_val_try,
+                    TRY_CAST(map('-1', 1) AS MAP<TIME(2), INT>) AS map_key_try
+            )
+            """
+        ).first()
+        assert tuple(nested_row) == (
+            "array<time(2)>",
+            "[01:02:03.45, null, null]",
+            "struct<a:time(2),b:time(0)>",
+            "{01:02:03.45, 10:20:30}",
+            "struct<a:time(2),b:timestamp,c:time(2)>",
+            "{01:02:03.45, 2024-07-15 12:00:00, 04:05:06.78}",
+            "map<time(2),int>",
+            "{01:02:03.45 -> 1}",
+            "map<int,time(2)>",
+            "{1 -> null, 2 -> 01:02:03.45}",
+            True,
+        )
+
+        # NULL parent container hiding an invalid string child must not fail strict CAST.
+        hidden_rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, CAST(CAST(st AS STRUCT<t: TIME(2)>) AS STRING)
+                FROM (
+                    SELECT
+                        id,
+                        CASE WHEN id = 0 THEN NULL ELSE named_struct('t', s) END AS st
+                    FROM VALUES (0, '-1'), (1, '1:2:3.456') AS v(id, s)
+                )
+                ORDER BY id
+                """
+            ).collect()
+        ]
+        assert hidden_rows == [(0, None), (1, "{01:02:03.45}")]
+
+        # Distributed shuffle execution of StringToTimeCast (exercises physical proto tag 63).
+        shuffled_rows = [
+            tuple(r)
+            for r in spark.sql(
+                "SELECT id, s FROM VALUES (1, '1:2:3.456'), (2, '-1'), (3, '23:59:59.987654321') AS v(id, s)"
+            )
+            .repartition(4, "id")
+            .selectExpr(
+                "id",
+                "typeof(TRY_CAST(s AS TIME(2))) AS ty2",
+                "CAST(TRY_CAST(s AS TIME(2)) AS STRING) AS t2",
+                "CAST(TRY_CAST(s AS TIME(7)) AS STRING) AS t7",
+            )
+            .orderBy("id")
+            .collect()
+        ]
+        assert shuffled_rows == [
+            (1, "time(2)", "01:02:03.45", "01:02:03.456"),
+            (2, "time(2)", None, None),
+            (3, "time(2)", "23:59:59.98", "23:59:59.9876543"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Arrow Dictionary, LargeUtf8, Utf8View, RunEndEncoded, ListView, LargeListView, FixedSizeList, and Union STRING->TIME(p) casts",
+)
+def test_string_to_time_arrow_encodings(spark, tmp_path):
+    dict_arr = pa.DictionaryArray.from_arrays(
+        pa.array([0, None, 0], type=pa.int32()),
+        # Index 1 ('-1') is unused in keys and must not fail strict CAST.
+        pa.array(["1:2:3.456", "-1"], type=pa.string()),
+    )
+    large_utf8 = pa.array(["01:02:03.456", None, "23:59:59.987"], type=pa.large_string())
+    utf8_view = pa.array(["01:02:03.456", None, "23:59:59.987"], type=pa.string_view())
+    ree_arr = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2, 3], type=pa.int32()),
+        pa.array(["1:2:3.456", None, "4:5:6.789"], type=pa.string()),
+    )
+    list_view = pa.array([["1:2:3.456", "4:5:6.789"], None, ["07:08:09.123"]], type=pa.list_view(pa.string()))
+    large_list_view = pa.array(
+        [["1:2:3.456"], None, ["07:08:09.123"]],
+        type=pa.large_list_view(pa.string()),
+    )
+    fixed_list = pa.array(
+        [["1:2:3.456", "4:5:6.789"], None, ["07:08:09.123", "10:11:12.345"]],
+        type=pa.list_(pa.string(), 2),
+    )
+    tbl = pa.table(
+        {
+            "id": pa.array([0, 1, 2], type=pa.int32()),
+            "d": dict_arr,
+            "lu": large_utf8,
+            "uv": utf8_view,
+            "r": ree_arr,
+            "lv": list_view,
+            "llv": large_list_view,
+            "fl": fixed_list,
+        }
+    )
+    path = tmp_path / "str_to_time_encodings.arrow"
+    with pa.ipc.new_file(str(path), tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    rows = [
+        tuple(r)
+        for r in spark.read.format("arrow")
+        .load(str(path))
+        .selectExpr(
+            "id",
+            "CAST(CAST(d AS TIME(2)) AS STRING)",
+            "CAST(CAST(lu AS TIME(2)) AS STRING)",
+            "CAST(CAST(uv AS TIME(2)) AS STRING)",
+            "CAST(CAST(r AS TIME(2)) AS STRING)",
+            "CAST(CAST(lv AS ARRAY<TIME(2)>) AS STRING)",
+            "CAST(CAST(llv AS ARRAY<TIME(2)>) AS STRING)",
+            "CAST(CAST(fl AS ARRAY<TIME(2)>) AS STRING)",
+        )
+        .orderBy("id")
+        .collect()
+    ]
+    assert rows == [
+        (
+            0,
+            "01:02:03.45",
+            "01:02:03.45",
+            "01:02:03.45",
+            "01:02:03.45",
+            "[01:02:03.45, 04:05:06.78]",
+            "[01:02:03.45]",
+            "[01:02:03.45, 04:05:06.78]",
+        ),
+        (1, None, None, None, None, None, None, None),
+        (
+            2,
+            "01:02:03.45",
+            "23:59:59.98",
+            "23:59:59.98",
+            "04:05:06.78",
+            "[07:08:09.12]",
+            "[07:08:09.12]",
+            "[07:08:09.12, 10:11:12.34]",
+        ),
+    ]
+
+    # Invalid active value inside Dictionary / RunEndEncoded / ListView fails strict CAST and yields NULL in TRY_CAST.
+    bad_tbl = pa.table(
+        {
+            "id": pa.array([0, 1], type=pa.int32()),
+            "d": pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], type=pa.int32()),
+                pa.array(["1:2:3.456", "-1"], type=pa.string()),
+            ),
+            "r": pa.RunEndEncodedArray.from_arrays(
+                pa.array([1, 2], type=pa.int32()),
+                pa.array(["1:2:3.456", "23:59:60"], type=pa.string()),
+            ),
+            "lv": pa.array([["1:2:3.456"], ["-1"]], type=pa.list_view(pa.string())),
+        }
+    )
+    bad_path = tmp_path / "str_to_time_encodings_bad.arrow"
+    with pa.ipc.new_file(str(bad_path), bad_tbl.schema) as writer:
+        writer.write_table(bad_tbl)
+
+    for col_expr in ["CAST(d AS TIME(2))", "CAST(r AS TIME(2))", "CAST(lv AS ARRAY<TIME(2)>)"]:
+        with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+            spark.read.format("arrow").load(str(bad_path)).selectExpr(col_expr).collect()
+
+    bad_try_rows = [
+        tuple(r)
+        for r in spark.read.format("arrow")
+        .load(str(bad_path))
+        .selectExpr(
+            "id",
+            "CAST(TRY_CAST(d AS TIME(2)) AS STRING)",
+            "CAST(TRY_CAST(r AS TIME(2)) AS STRING)",
+            "CAST(TRY_CAST(lv AS ARRAY<TIME(2)>) AS STRING)",
+        )
+        .orderBy("id")
+        .collect()
+    ]
+    assert bad_try_rows == [
+        (0, "01:02:03.45", "01:02:03.45", "[01:02:03.45]"),
+        (1, None, None, "[null]"),
+    ]
+
+
+def test_time_precision_preserved_across_hofs_and_collections(spark, tmp_path):
+    # 1. All 6 HOFs across TIME(0), TIME(2), TIME(3), TIME(7), TIME(8), TIME(9) + nested containers.
+    hof_row = spark.sql(
+        """
+        SELECT
+            typeof(transform(array(CAST(TIME '01:02:03' AS TIME(0))), x -> x)),
+            typeof(transform(array(CAST(TIME '01:02:03.456' AS TIME(3))), x -> x)),
+            typeof(transform(array(CAST(TIME '01:02:03.4567891' AS TIME(7))), x -> x)),
+            typeof(transform(array(CAST(TIME '01:02:03' AS TIME(0))), (x, i) -> CASE WHEN i >= 0 THEN CAST(TIME '04:05:06.78' AS TIME(2)) END)),
+            typeof(transform(array(CAST(TIME '01:02:03' AS TIME(0))), x -> named_struct('t', x))),
+            typeof(transform(array(CAST(TIME '01:02:03' AS TIME(0))), x -> array(x))),
+            typeof(transform(array(CAST(TIME '01:02:03' AS TIME(0))), x -> map(1, x))),
+            typeof(transform(array(named_struct('t', CAST(TIME '01:02:03' AS TIME(0)))), s -> s.t)),
+            typeof(transform_keys(map(CAST(TIME '01:02:03' AS TIME(0)), 1), (k, v) -> k)),
+            typeof(transform_keys(map(1, CAST(TIME '01:02:03.456' AS TIME(3))), (k, v) -> v)),
+            typeof(transform_values(map(1, CAST(TIME '01:02:03' AS TIME(0))), (k, v) -> v)),
+            typeof(transform_values(map(CAST(TIME '01:02:03.4567891' AS TIME(7)), 1), (k, v) -> k)),
+            typeof(zip_with(array(CAST(TIME '01:02:03' AS TIME(0))), array(CAST(TIME '04:05:06' AS TIME(0))), (a, b) -> a)),
+            typeof(zip_with(array(CAST(TIME '01:02:03' AS TIME(0))), array(CAST(TIME '04:05:06.123' AS TIME(3))), (a, b) -> coalesce(a, b))),
+            typeof(zip_with(array(CAST(TIME '01:02:03.45' AS TIME(2))), array(CAST(TIME '04:05:06.1234567' AS TIME(7))), (a, b) -> coalesce(a, b))),
+            typeof(aggregate(array(CAST(TIME '01:02:03' AS TIME(0))), CAST(TIME '00:00:00' AS TIME(0)), (acc, x) -> x)),
+            typeof(aggregate(array(CAST(TIME '01:02:03.456' AS TIME(3))), CAST(TIME '00:00:00' AS TIME(3)), (acc, x) -> acc)),
+            typeof(aggregate(array(CAST(TIME '01:02:03' AS TIME(0))), CAST(TIME '00:00:00' AS TIME(0)), (acc, x) -> x, acc -> named_struct('t', acc))),
+            typeof(map_zip_with(map(1, CAST(TIME '01:02:03' AS TIME(0))), map(1, CAST(TIME '04:05:06' AS TIME(0))), (k, v1, v2) -> v1)),
+            typeof(map_zip_with(map(1, CAST(TIME '01:02:03' AS TIME(0))), map(1, CAST(TIME '04:05:06.123' AS TIME(3))), (k, v1, v2) -> coalesce(v1, v2))),
+            typeof(map_zip_with(map(1, CAST(TIME '01:02:03.45' AS TIME(2))), map(1, CAST(TIME '04:05:06.1234567' AS TIME(7))), (k, v1, v2) -> coalesce(v1, v2))),
+            typeof(map_zip_with(map(CAST(TIME '01:02:03.45' AS TIME(2)), 1), map(TIME '01:02:03.45000000', 2), (k, v1, v2) -> k)),
+            typeof(map_zip_with(map(1, CAST(TIME '01:02:03' AS TIME(0))), map(1, CAST(TIME '04:05:06.123' AS TIME(3))), (k, v1, v2) -> named_struct('a', v1, 'b', v2)))
+        """
+    ).first()
+    assert tuple(hof_row) == (
+        "array<time(0)>",
+        "array<time(3)>",
+        "array<time(7)>",
+        "array<time(2)>",
+        "array<struct<t:time(0)>>",
+        "array<array<time(0)>>",
+        "array<map<int,time(0)>>",
+        "array<time(0)>",
+        "map<time(0),int>",
+        "map<time(3),time(3)>",
+        "map<int,time(0)>",
+        "map<time(7),time(7)>",
+        "array<time(0)>",
+        "array<time(3)>",
+        "array<time(7)>",
+        "time(0)",
+        "time(3)",
+        "struct<t:time(0)>",
+        "map<int,time(0)>",
+        "map<int,time(3)>",
+        "map<int,time(7)>",
+        "map<time(8),time(8)>",
+        "map<int,struct<a:time(0),b:time(3)>>",
+    )
+
+    # 2. All 6 non-HOFs + 5 array siblings across TIME(0), TIME(2), TIME(3), TIME(7), TIME(9).
+    coll_row = spark.sql(
+        """
+        SELECT
+            typeof(get(array(CAST(TIME '01:02:03' AS TIME(0))), 0)),
+            typeof(get(array(CAST(TIME '01:02:03.4567891' AS TIME(7))), 0)),
+            typeof(flatten(array(array(CAST(TIME '01:02:03' AS TIME(0)))))),
+            typeof(flatten(array(array(CAST(TIME '01:02:03.456' AS TIME(3)))))),
+            typeof(map_keys(map(CAST(TIME '01:02:03' AS TIME(0)), 1))),
+            typeof(map_keys(map(CAST(TIME '01:02:03.456' AS TIME(3)), 1))),
+            typeof(map_keys(map(CAST(TIME '01:02:03.4567891' AS TIME(7)), 1))),
+            typeof(map_concat(map(CAST(TIME '01:02:03' AS TIME(0)), 1), map(CAST(TIME '04:05:06' AS TIME(0)), 2))),
+            typeof(map_concat(map(CAST(TIME '01:02:03' AS TIME(0)), 1), map(CAST(TIME '04:05:06.123' AS TIME(3)), 2))),
+            typeof(map_concat(map(CAST(TIME '01:02:03.45' AS TIME(2)), CAST(TIME '01:02:03' AS TIME(0))), map(CAST(TIME '04:05:06.1234567' AS TIME(7)), CAST(TIME '04:05:06.123456789' AS TIME(9))))),
+            typeof(array_repeat(CAST(TIME '01:02:03' AS TIME(0)), 2)),
+            typeof(array_repeat(CAST(TIME '01:02:03.4567891' AS TIME(7)), 2)),
+            typeof(array_insert(array(CAST(TIME '01:02:03' AS TIME(0))), 1, CAST(TIME '04:05:06' AS TIME(0)))),
+            typeof(array_insert(array(CAST(TIME '01:02:03' AS TIME(0))), 1, CAST(TIME '04:05:06.123' AS TIME(3)))),
+            typeof(array_append(array(CAST(TIME '01:02:03' AS TIME(0))), CAST(TIME '04:05:06.123' AS TIME(3)))),
+            typeof(array_prepend(array(CAST(TIME '01:02:03' AS TIME(0))), CAST(TIME '04:05:06.123' AS TIME(3)))),
+            typeof(array_remove(array(CAST(TIME '01:02:03' AS TIME(0))), CAST(TIME '01:02:03.456' AS TIME(3)))),
+            typeof(array_union(array(CAST(TIME '01:02:03' AS TIME(0))), array(CAST(TIME '04:05:06.123' AS TIME(3))))),
+            typeof(array_except(array(CAST(TIME '01:02:03' AS TIME(0))), array(CAST(TIME '04:05:06.123' AS TIME(3))))),
+            typeof(array_union(array(CAST(TIME '01:02:03.45' AS TIME(2))), array(CAST(TIME '04:05:06.1234567' AS TIME(7))))),
+            typeof(array_except(array(CAST(TIME '01:02:03.45' AS TIME(2))), array(CAST(TIME '04:05:06.1234567' AS TIME(7))))),
+            typeof(array_append(array(CAST(TIME '01:02:03.45' AS TIME(2))), CAST(TIME '04:05:06.1234567' AS TIME(7)))),
+            typeof(array_prepend(array(CAST(TIME '01:02:03.45' AS TIME(2))), CAST(TIME '04:05:06.1234567' AS TIME(7)))),
+            typeof(array_insert(array(CAST(TIME '01:02:03.45' AS TIME(2))), 1, CAST(TIME '04:05:06.1234567' AS TIME(7)))),
+            typeof(array_remove(array(CAST(TIME '01:02:03.45' AS TIME(2))), CAST(TIME '04:05:06.1234567' AS TIME(7))))
+        """
+    ).first()
+    assert tuple(coll_row) == (
+        "time(0)",
+        "time(7)",
+        "array<time(0)>",
+        "array<time(3)>",
+        "array<time(0)>",
+        "array<time(3)>",
+        "array<time(7)>",
+        "map<time(0),int>",
+        "map<time(3),int>",
+        "map<time(7),time(9)>",
+        "array<time(0)>",
+        "array<time(7)>",
+        "array<time(0)>",
+        "array<time(3)>",
+        "array<time(3)>",
+        "array<time(3)>",
+        "array<time(3)>",
+        "array<time(3)>",
+        "array<time(3)>",
+        "array<time(7)>",
+        "array<time(7)>",
+        "array<time(7)>",
+        "array<time(7)>",
+        "array<time(7)>",
+        "array<time(7)>",
+    )
+
+    # 3. CTAS with map_keys preserves TIME(0) schema in Parquet catalog.
+    try:
+        spark.sql("DROP TABLE IF EXISTS t_map_keys_time0")
+        spark.sql(
+            "CREATE TABLE t_map_keys_time0 USING parquet AS "
+            "SELECT map_keys(map(CAST(TIME '01:02:03' AS TIME(0)), 1)) AS ks"
+        )
+        desc = [(r.col_name, r.data_type) for r in spark.sql("DESCRIBE TABLE t_map_keys_time0").collect()]
+        assert desc == [("ks", "array<time(0)>")]
+    finally:
+        spark.sql("DROP TABLE IF EXISTS t_map_keys_time0")
+
+    # 4. Distributed shuffle execution of MapKeys + all 6 HOFs with return_metadata (exercises remote codec).
+    df_dist = spark.sql(
+        """
+        SELECT
+            id,
+            array(CAST(TIME '01:02:03' AS TIME(0))) AS a0,
+            array(CAST(TIME '04:05:06.123' AS TIME(3))) AS a3,
+            map(CAST(TIME '01:02:03' AS TIME(0)), CAST(TIME '04:05:06.123' AS TIME(3))) AS m03
+        FROM VALUES (1), (2), (3), (4) AS v(id)
+        """
+    ).repartition(4, "id")
+    dist_rows = [
+        tuple(r)
+        for r in df_dist.selectExpr(
+            "id",
+            "typeof(transform(a0, x -> x))",
+            "typeof(zip_with(a0, a3, (a, b) -> coalesce(a, b)))",
+            "typeof(aggregate(a0, CAST(TIME '00:00:00' AS TIME(0)), (acc, x) -> x))",
+            "typeof(transform_keys(m03, (k, v) -> k))",
+            "typeof(transform_values(m03, (k, v) -> v))",
+            "typeof(map_zip_with(m03, m03, (k, v1, v2) -> coalesce(v1, v2)))",
+            "typeof(map_keys(m03))",
+            "CAST(map_keys(m03) AS STRING)",
+        )
+        .orderBy("id")
+        .collect()
+    ]
+    assert dist_rows == [
+        (
+            idx,
+            "array<time(0)>",
+            "array<time(3)>",
+            "time(0)",
+            "map<time(0),time(3)>",
+            "map<time(0),time(3)>",
+            "map<time(0),time(3)>",
+            "array<time(0)>",
+            "[01:02:03]",
+        )
+        for idx in (1, 2, 3, 4)
+    ]
+
+    # 5. Arrow IPC FixedSizeList / ListView / LargeListView / Dictionary<Map> coverage for get() and map_keys().
+    time_field = pa.field("item", pa.time64("us"), nullable=True, metadata={b"SPARK::time::precision": b"2"})
+    fsl_arr = pa.array([[3_723_450_000, 14_706_780_000]], type=pa.list_(time_field, 2))
+    lv_arr = pa.array([[3_723_450_000]], type=pa.list_view(time_field))
+    llv_arr = pa.array([[3_723_450_000]], type=pa.large_list_view(time_field))
+    # PyArrow's pa.map_ drops custom key-field metadata, so use time32('s') (native TIME(0)) to test
+    # Dictionary<Map<TIME(0), INT>> through MapKeys.
+    map_arr = pa.array([[(3_723, 1)]], type=pa.map_(pa.time32("s"), pa.int32()))
+    dict_map_arr = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int8()), map_arr)
+    arrow_path = tmp_path / "get_time_list_encodings.arrow"
+    arrow_tbl = pa.table({"fsl": fsl_arr, "lv": lv_arr, "llv": llv_arr, "dm": dict_map_arr})
+    with pa.ipc.new_file(str(arrow_path), arrow_tbl.schema) as writer:
+        writer.write_table(arrow_tbl)
+    enc_row = (
+        spark.read.format("arrow")
+        .load(str(arrow_path))
+        .selectExpr(
+            "typeof(get(fsl, 0))",
+            "CAST(get(fsl, 0) AS STRING)",
+            "typeof(get(lv, 0))",
+            "CAST(get(lv, 0) AS STRING)",
+            "typeof(get(llv, 0))",
+            "CAST(get(llv, 0) AS STRING)",
+            "typeof(map_keys(dm))",
+            "CAST(map_keys(dm) AS STRING)",
+        )
+        .first()
+    )
+    assert tuple(enc_row) == (
+        "time(2)",
+        "01:02:03.45",
+        "time(2)",
+        "01:02:03.45",
+        "time(2)",
+        "01:02:03.45",
+        "array<time(0)>",
+        "[01:02:03]",
+    )

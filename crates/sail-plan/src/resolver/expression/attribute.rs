@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableReference};
-use datafusion_expr::expr::{LambdaVariable, ScalarFunction};
+use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, col, expr, lit, try_cast};
 use datafusion_functions::core::get_field;
 use datafusion_functions_nested::expr_fn::{array_element, map_extract};
 use sail_common::spec;
 use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::metadata::lambda_variable_expr;
 use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
@@ -91,7 +92,7 @@ impl PlanResolver<'_> {
                 .map(|x| x.as_ref())
                 .unwrap_or(declared.as_str())
                 .to_string();
-            let mut expr = expr::Expr::LambdaVariable(LambdaVariable::new(declared, field));
+            let mut expr = lambda_variable_expr(declared, field);
             for part in rest {
                 expr = expr::Expr::ScalarFunction(ScalarFunction::new_udf(
                     get_field(),

@@ -739,7 +739,7 @@ Feature: TIME data type support
         UNION ALL
         SELECT 'bad' AS c
         """
-      Then query error (?i)(cannot_parse_timestamp|cannot cast string|invalid input|invalid time|error parsing)
+      Then query error (?i)(cast_invalid_input|cannot_parse_timestamp|cannot cast string|invalid input|invalid time|error parsing)
 
     @spark-4.1
     Scenario: ARRAY, MAP, NULLIF, GREATEST, and LEAST preserve TIME(p) precision with NULL and cross-unit operands

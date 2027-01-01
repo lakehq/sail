@@ -240,6 +240,7 @@ use sail_function::scalar::json::{
 use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from;
+use sail_function::scalar::map::map_keys::MapKeys;
 use sail_function::scalar::map::str_to_map::StrToMap;
 use sail_function::scalar::math::abs::Abs;
 use sail_function::scalar::math::bin::Bin;
@@ -5103,6 +5104,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     )?),
                 )));
             }
+            UdfKind::StringToTimeCast(r#gen::StringToTimeCastUdf { target, safe }) => {
+                return Ok(Arc::new(ScalarUDF::from(
+                    sail_common_datafusion::string_to_time::StringToTimeCast::new(
+                        try_decode_field_ref(&target)?,
+                        safe,
+                    ),
+                )));
+            }
             UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf {
                 target_type,
                 target_metadata,
@@ -5164,6 +5173,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_octet_length" => Ok(Arc::new(ScalarUDF::from(OctetLength::new()))),
             "canonicalize_map" => Ok(Arc::new(ScalarUDF::from(CanonicalizeMap::new()))),
             "map_entries" => Ok(Arc::new(ScalarUDF::from(MapEntries::new()))),
+            "spark_map_keys" => Ok(Arc::new(ScalarUDF::from(MapKeys::new()))),
             "map_from_arrays" => Ok(Arc::new(ScalarUDF::from(MapFromArrays::new()))),
             "map_from_entries" => Ok(Arc::new(ScalarUDF::from(MapFromEntries::new()))),
             "multi_expr" => Ok(Arc::new(ScalarUDF::from(MultiExpr::new()))),
@@ -5436,6 +5446,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<OctetLength>()
             || node_inner.is::<CanonicalizeMap>()
             || node_inner.is::<MapEntries>()
+            || node_inner.is::<MapKeys>()
             || node_inner.is::<MapFromArrays>()
             || node_inner.is::<MapFromEntries>()
             || node_inner.is::<MultiExpr>()
@@ -5820,6 +5831,14 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
         {
             UdfKind::TimeTruncate(r#gen::TimeTruncateUdf {
                 target: try_encode_field_ref(func.target())?,
+            })
+        } else if let Some(func) =
+            node.inner()
+                .downcast_ref::<sail_common_datafusion::string_to_time::StringToTimeCast>()
+        {
+            UdfKind::StringToTimeCast(r#gen::StringToTimeCastUdf {
+                target: try_encode_field_ref(func.target())?,
+                safe: func.safe(),
             })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
@@ -12287,6 +12306,7 @@ mod tests {
                     r#gen::SparkTransformKeysUdf {
                         last_value_wins: true,
                         preserve_duplicates: true,
+                        return_metadata: Default::default(),
                     },
                 ),
             ),

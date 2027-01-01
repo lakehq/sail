@@ -392,6 +392,18 @@ pub fn cast_array_for_coercion(
                     new_null_array(tf.data_type(), arr.len())
                 }));
             }
+            if matches!(
+                arr.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) && matches!(tf.data_type(), DataType::Time32(_) | DataType::Time64(_))
+            {
+                return Ok(Some(crate::string_to_time::cast_string_array_to_time_leaf(
+                    arr,
+                    tf,
+                    false,
+                    active_mask,
+                )?));
+            }
             if let Some(tz) = spark_timezone {
                 match (arr.data_type(), tf.data_type()) {
                     (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => {

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -13,10 +13,14 @@ use datafusion_expr::{
     ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, ScalarUDF, col, expr, lit, when,
 };
 use sail_common::spec;
+use sail_common_datafusion::array::container_walk::StructMatchMode;
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::metadata::{
     coerce_nested_type, coerced_type_field, field_with_type_metadata, type_metadata,
+};
+use sail_common_datafusion::string_to_time::{
+    field_has_string_to_time_leaf, string_to_time_expr_if_needed,
 };
 use sail_common_datafusion::time_truncate::{
     field_needs_time_truncation, truncate_array_time_to_field,
@@ -168,9 +172,30 @@ impl PlanResolver<'_> {
             let predicate = if is_null {
                 pivot_column.clone().is_null()
             } else {
-                let mut scalar = scalar
-                    .cast_to(column_type)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
+                let src_field = Field::new("value", scalar.data_type(), scalar.is_null());
+                let scalar = if field_has_string_to_time_leaf(
+                    &src_field,
+                    column_field.as_ref(),
+                    StructMatchMode::Positional,
+                ) {
+                    let converted = string_to_time_expr_if_needed(
+                        lit(scalar),
+                        &src_field,
+                        column_field.as_ref(),
+                        !self.config.ansi_mode,
+                        StructMatchMode::Positional,
+                    );
+                    LiteralEvaluator::new().evaluate(&converted)?
+                } else {
+                    scalar
+                };
+                let mut scalar = if scalar.data_type() == *column_type {
+                    scalar
+                } else {
+                    scalar
+                        .cast_to(column_type)
+                        .map_err(|e| PlanError::invalid(e.to_string()))?
+                };
                 if field_needs_time_truncation(None, column_field.as_ref()) {
                     let array = scalar
                         .to_array_of_size(1)

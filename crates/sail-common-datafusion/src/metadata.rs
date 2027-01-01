@@ -11,6 +11,7 @@ use arrow_schema::extension::{
 use datafusion_common::error::_plan_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DFSchema, DataFusionError, ScalarValue};
+use datafusion_expr::expr::LambdaVariable;
 use datafusion_expr::{Cast, Expr};
 pub use sail_common::spec::SPARK_TIME_PRECISION_METADATA_KEY;
 use sail_common::spec::{
@@ -538,6 +539,25 @@ pub fn cast_with_type_metadata(expr: Expr, target_field: &Field) -> Expr {
     Expr::Cast(Cast::new_from_field(Box::new(expr), field))
 }
 
+/// Builds a lambda variable reference that retains top-level [`TYPE_METADATA_KEYS`] from
+/// `field` across logical and physical planning even when DataFusion rebinds `LambdaVariable`
+/// without field metadata.
+pub fn lambda_variable_expr(name: String, field: Option<FieldRef>) -> Expr {
+    let has_type_meta = field.as_ref().is_some_and(|f| {
+        TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| f.metadata().contains_key(key))
+    });
+    let var = Expr::LambdaVariable(LambdaVariable::new(name, field.clone()));
+    if let Some(field) = field
+        && has_type_meta
+    {
+        cast_with_type_metadata(var, field.as_ref())
+    } else {
+        var
+    }
+}
+
 /// Pre-widens top-level `Time32`/`Time64` arguments when `arguments` mixes distinct Arrow time
 /// units (such as `Time64(Microsecond)` for `TIME(0..6)` and `Time64(Nanosecond)` for
 /// `TIME(7..9)`), stamping each argument's effective `"SPARK::time::precision"` onto its
@@ -622,10 +642,23 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
     {
         return expr;
     }
-    let out_nullable = cast_output_nullable(src_field, target_field.data_type());
-    let casted = if field_has_type_metadata(src_field)
+    let (expr, current_src_owned) = crate::string_to_time::string_to_time_expr_and_field(
+        expr,
+        src_field,
+        target_field,
+        false,
+        crate::array::container_walk::StructMatchMode::Coercion,
+    );
+    let effective_src = current_src_owned.as_ref().unwrap_or(src_field);
+    if fields_have_same_logical_type(effective_src, target_field)
+        && effective_src.metadata() == &synced_meta
+    {
+        return expr;
+    }
+    let out_nullable = cast_output_nullable(effective_src, target_field.data_type());
+    let casted = if field_has_type_metadata(effective_src)
         || field_has_type_metadata(target_field)
-        || (!src_field.is_nullable() && out_nullable)
+        || (!effective_src.is_nullable() && out_nullable)
     {
         let inner_explicit_nullable = matches!(
             &expr,
@@ -645,14 +678,14 @@ pub fn cast_expr_to_field(expr: Expr, src_field: &Field, target_field: &Field) -
             }
             other => Expr::Cast(Cast::new_from_field(Box::new(other), field)),
         }
-    } else if src_field.data_type() != target_field.data_type() {
+    } else if effective_src.data_type() != target_field.data_type() {
         Expr::Cast(Cast::new(Box::new(expr), target_field.data_type().clone()))
     } else {
         expr
     };
     crate::time_truncate::truncate_time_expr_for_coercion_if_needed(
         casted,
-        Some(src_field),
+        Some(effective_src),
         target_field,
     )
 }

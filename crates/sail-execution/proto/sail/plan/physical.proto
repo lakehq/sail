@@ -280,12 +280,16 @@ message NullIfOnceUdf {}
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
   string session_timezone = 2;
+  map<string, string> return_metadata = 3;
 }
 
-message SparkArrayZipWithUdf {}
+message SparkArrayZipWithUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkArrayAggregateUdf {
   bool element_first = 1;
+  map<string, string> return_metadata = 2;
 }
 
 message SparkArrayExistsUdf {}
@@ -298,11 +302,14 @@ message SparkArrayForallUdf {}
 
 message SparkMapFilterUdf {}
 
-message SparkTransformValuesUdf {}
+message SparkTransformValuesUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkTransformKeysUdf {
   bool last_value_wins = 1;
   bool preserve_duplicates = 2;
+  map<string, string> return_metadata = 3;
 }
 
 message SparkArrayFilterUdf {
@@ -327,6 +334,7 @@ message SparkArrayTransformUdf {
   // lambda rewritten by the planner) instead of `[element, index]`. See the
   // identical workaround documented on `SparkArrayFilterUdf.index_first`.
   bool index_first = 1;
+  map<string, string> return_metadata = 2;
 }
 
 message SparkArraySortUdf {
@@ -388,6 +396,7 @@ message ExtendedScalarUdf {
     SparkFromAvroUdf spark_from_avro = 47;
     TimeTruncateUdf time_truncate = 61;
     SparkDateTruncUdf spark_date_trunc = 62;
+    StringToTimeCastUdf string_to_time_cast = 63;
   }
 }
 
@@ -638,6 +647,11 @@ message UuidCastUdf {
 
 message TimeTruncateUdf {
   bytes target = 1;
+}
+
+message StringToTimeCastUdf {
+  bytes target = 1;
+  bool safe = 2;
 }
 
 message SparkStructRenameUdf {
