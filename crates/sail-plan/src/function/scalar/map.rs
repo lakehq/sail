@@ -246,25 +246,36 @@ fn concat_map_lists_preserving_metadata(
             return Err(map_concat_diff_types_err());
         }
         let elem_nullable = !is_key || elem_fields.iter().any(|f| f.is_nullable());
-        let target_elem = coerced_type_field(
+        let target_elem = Arc::new(coerced_type_field(
             &Field::new("item", common_elem_dt, elem_nullable),
             &elem_fields,
-        )?;
+        )?);
         let target_list_dt = if use_large_list {
-            DataType::LargeList(Arc::new(target_elem))
+            DataType::LargeList(Arc::clone(&target_elem))
         } else {
-            DataType::List(Arc::new(target_elem))
+            DataType::List(Arc::clone(&target_elem))
         };
         lists
             .into_iter()
             .zip(fields.iter())
             .map(|(list, f)| {
-                if f.data_type() == &target_list_dt
-                    || !can_cast_struct_for_coercion(f.data_type(), &target_list_dt)
+                if f.data_type() == &target_list_dt {
+                    Ok(list)
+                } else if can_cast_struct_for_coercion(f.data_type(), &target_list_dt) {
+                    cast_expr_preserving_structs(list, target_list_dt.clone(), schema.as_ref())
+                } else if matches!(f.data_type(), DataType::List(_) | DataType::LargeList(_))
+                    && list_element_field(f.data_type()).is_some_and(|elem| {
+                        elem.data_type().is_null()
+                            || (elem.data_type().equals_datatype(target_elem.data_type())
+                                && data_types_have_aligned_struct_names(
+                                    elem.data_type(),
+                                    target_elem.data_type(),
+                                ))
+                    })
                 {
                     Ok(list)
                 } else {
-                    cast_expr_preserving_structs(list, target_list_dt.clone(), schema.as_ref())
+                    Err(map_concat_diff_types_err())
                 }
             })
             .collect::<PlanResult<Vec<_>>>()?

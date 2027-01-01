@@ -10,13 +10,14 @@ use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{
-    has_aligned_field_names, has_unique_field_names, list_element_field, struct_fields_by_name,
-    struct_names_same_unique_set, unwrap_dictionary_and_ree, unwrap_encoded_field,
+    data_types_have_aligned_struct_names, has_aligned_field_names, has_unique_field_names,
+    list_element_field, struct_fields_by_name, struct_names_same_unique_set,
+    unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
 use sail_common_datafusion::metadata::{
-    cast_output_nullable, coerced_type_field, data_type_contains_time, explicit_cast_target_field,
-    field_time_precision, field_with_type_metadata, fields_have_same_logical_type,
-    overlay_type_metadata, sync_top_level_type_metadata,
+    cast_output_nullable, coerce_nested_type, coerced_type_field, data_type_contains_time,
+    explicit_cast_target_field, field_time_precision, field_with_type_metadata,
+    fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
@@ -1162,14 +1163,41 @@ fn field_cast_may_produce_null(
     string_mode == TimeStringCoercion::PromoteToTime && is_nullable_string_key_promotion(src, dst)
 }
 
+fn data_type_contains_union(data_type: &DataType) -> bool {
+    match unwrap_dictionary_and_ree(data_type) {
+        DataType::Union(_, _) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => data_type_contains_union(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_union(f.data_type())),
+        _ => false,
+    }
+}
+
 fn widen_common_leaf_pair(
     left: &DataType,
     right: &DataType,
     string_mode: TimeStringCoercion,
     session_timezone: Option<&str>,
 ) -> Option<DataType> {
+    if left.is_nested() || right.is_nested() {
+        return None;
+    }
     if left == right {
         return Some(left.clone());
+    }
+    if matches!(
+        (left, right),
+        (DataType::Date32 | DataType::Date64, other)
+            | (other, DataType::Date32 | DataType::Date64)
+            if other.is_integer()
+    ) {
+        return None;
     }
     match (left, right) {
         (DataType::Time32(_) | DataType::Time64(_), DataType::Time32(_) | DataType::Time64(_)) => {
@@ -1216,17 +1244,16 @@ fn widen_common_leaf_pair(
                         } else {
                             (right, left)
                         };
-                        (!other.is_nested()
-                            && !matches!(
-                                other,
-                                DataType::Boolean
-                                    | DataType::Binary
-                                    | DataType::LargeBinary
-                                    | DataType::BinaryView
-                                    | DataType::FixedSizeBinary(_)
-                                    | DataType::Interval(_)
-                                    | DataType::Duration(_)
-                            ))
+                        (!matches!(
+                            other,
+                            DataType::Boolean
+                                | DataType::Binary
+                                | DataType::LargeBinary
+                                | DataType::BinaryView
+                                | DataType::FixedSizeBinary(_)
+                                | DataType::Interval(_)
+                                | DataType::Duration(_)
+                        ))
                         .then(|| string_dt.clone())
                     } else {
                         comparison_coercion_with_session_timezone(left, right, session_timezone)
@@ -1422,7 +1449,9 @@ pub(crate) fn widen_common_type(
         return Some(DataType::Map(Arc::new(entries), all_sorted));
     }
 
-    // Matching unions: recurse n-ary per variant when mode and type IDs match.
+    // Matching unions: Arrow cannot cast across differing Union variant types, so only widen
+    // unions whose mode, type IDs, physical variant types, and nested struct names already match
+    // (allowing metadata-only precision widening such as `TIME(2)` + `TIME(4)`).
     if let DataType::Union(first_fields, first_mode) = first
         && rest.iter().all(|dt| {
             matches!(
@@ -1430,33 +1459,22 @@ pub(crate) fn widen_common_type(
                 DataType::Union(other_fields, other_mode)
                     if other_mode == first_mode
                         && other_fields.len() == first_fields.len()
-                        && other_fields
-                            .iter()
-                            .zip(first_fields.iter())
-                            .all(|((oid, _), (fid, _))| oid == fid)
+                        && other_fields.iter().zip(first_fields.iter()).all(
+                            |((oid, other_child), (fid, first_child))| {
+                                oid == fid
+                                    && other_child
+                                        .data_type()
+                                        .equals_datatype(first_child.data_type())
+                                    && data_types_have_aligned_struct_names(
+                                        other_child.data_type(),
+                                        first_child.data_type(),
+                                    )
+                            }
+                        )
             )
         })
     {
-        let mut ids = Vec::with_capacity(first_fields.len());
-        let mut fields = Vec::with_capacity(first_fields.len());
-        for (i, (type_id, first_child)) in first_fields.iter().enumerate() {
-            let child_fields: Vec<&Field> = non_null
-                .iter()
-                .map(|dt| match dt {
-                    DataType::Union(uf, _) => uf.iter().nth(i).map(|(_, f)| f.as_ref()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let child_types: Vec<&DataType> = child_fields.iter().map(|f| f.data_type()).collect();
-            let dt = widen_common_type(&child_types, string_mode, session_timezone)?;
-            let nullable = child_fields.iter().any(|f| {
-                f.is_nullable() || field_cast_may_produce_null(f.data_type(), &dt, string_mode)
-            });
-            ids.push(type_id);
-            fields.push(Arc::new(Field::new(first_child.name(), dt, nullable)));
-        }
-        let union_fields = UnionFields::try_new(ids, fields).ok()?;
-        return Some(DataType::Union(union_fields, *first_mode));
+        return coerce_nested_type((*first).clone(), &non_null).ok();
     }
 
     // Non-container leaves: in non-ANSI mode, order string leaves before non-string leaves so
@@ -1550,6 +1568,14 @@ pub(crate) fn coerce_time_values(
     };
     let non_null_types: Vec<&DataType> = non_null.iter().map(|f| f.data_type()).collect();
     let Some(common_dt) = widen_common_type(&non_null_types, string_mode, session_timezone) else {
+        // Fall through to standard type coercion (`union_coercion`) when any input contains an
+        // Arrow `Union` so `Union<TIME, ...>` + scalar/struct matches non-TIME `Union` coercion.
+        if non_null
+            .iter()
+            .any(|f| data_type_contains_union(f.data_type()))
+        {
+            return Ok(arguments);
+        }
         return Err(PlanError::analysis(
             "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input expressions should all be the same type.",
         ));

@@ -6102,3 +6102,190 @@ def test_recursive_n_ary_struct_and_leaf_widening_preserves_order(spark):
     finally:
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+def test_date_int_mismatch_rejected_across_collections(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        rejected_queries = [
+            "SELECT map_concat(map(1, DATE '2024-01-02'), map(2, 1))",
+            "SELECT map_concat(map(DATE '2024-01-02', 'a'), map(1, 'b'))",
+            "SELECT map_contains_key("
+            "map(named_struct('t', TIME '12:00:00', 'd', DATE '1970-01-02'), 1), "
+            "named_struct('t', TIME '12:00:00', 'd', 1))",
+            "SELECT array_append("
+            "array(named_struct('t', TIME '12:00:00', 'd', DATE '2024-01-02')), "
+            "named_struct('t', TIME '13:00:00', 'd', 1))",
+            "SELECT array_prepend("
+            "array(named_struct('t', TIME '12:00:00', 'd', DATE '2024-01-02')), "
+            "named_struct('t', TIME '13:00:00', 'd', 1))",
+        ]
+        for ansi in ("false", "true"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            for sql in rejected_queries:
+                with pytest.raises(AnalysisException, match="DATATYPE_MISMATCH"):
+                    spark.sql(sql).collect()
+
+        # Non-ANSI 3-way STRING + DATE + INT still widens to STRING cleanly on both Sail and JVM Spark.
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        row = spark.sql("SELECT CAST(map_concat(map(3, 'x'), map(1, DATE '2024-01-02'), map(2, 1)) AS STRING)").first()[
+            0
+        ]
+        assert row == "{3 -> x, 1 -> 2024-01-02, 2 -> 1}"
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers Arrow Dense/Sparse Union coercion across map_concat, array, and map",
+)
+def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        t2_us = 43_200_120_000  # 12:00:00.12
+        t4_us = 43_200_123_400  # 12:00:00.1234
+        t6_a = 43_200_100_000  # 12:00:00.1
+        t6_b = 46_800_200_000  # 13:00:00.2
+        types_buf = pa.array([0, 1], type=pa.int8()).buffers()[1]
+        offsets_buf = pa.array([0, 0], type=pa.int32()).buffers()[1]
+
+        du_notime = pa.UnionArray.from_dense(
+            pa.array([0, 1], type=pa.int8()),
+            pa.array([0, 0], type=pa.int32()),
+            [pa.array([100], type=pa.int32()), pa.array(["abc"], type=pa.string())],
+            field_names=["a", "b"],
+            type_codes=[0, 1],
+        )
+        du_p2 = pa.Array.from_buffers(
+            pa.dense_union(
+                [
+                    pa.field("t", pa.time64("us"), metadata={b"SPARK::time::precision": b"2"}),
+                    pa.field("i", pa.int32()),
+                ],
+                type_codes=[0, 1],
+            ),
+            2,
+            [None, types_buf, offsets_buf],
+            children=[pa.array([t2_us], type=pa.time64("us")), pa.array([10], type=pa.int32())],
+        )
+        du_p4 = pa.Array.from_buffers(
+            pa.dense_union(
+                [
+                    pa.field("t", pa.time64("us"), metadata={b"SPARK::time::precision": b"4"}),
+                    pa.field("i", pa.int32()),
+                ],
+                type_codes=[0, 1],
+            ),
+            2,
+            [None, types_buf, offsets_buf],
+            children=[pa.array([t4_us], type=pa.time64("us")), pa.array([20], type=pa.int32())],
+        )
+        du_i64 = pa.Array.from_buffers(
+            pa.dense_union(
+                [
+                    pa.field("t", pa.time64("us"), metadata={b"SPARK::time::precision": b"4"}),
+                    pa.field("i", pa.int64()),
+                ],
+                type_codes=[0, 1],
+            ),
+            2,
+            [None, types_buf, offsets_buf],
+            children=[pa.array([t4_us], type=pa.time64("us")), pa.array([20], type=pa.int64())],
+        )
+        u_t6_int = pa.UnionArray.from_dense(
+            pa.array([0, 1], type=pa.int8()),
+            pa.array([0, 0], type=pa.int32()),
+            [pa.array([t6_a], type=pa.time64("us")), pa.array([10], type=pa.int32())],
+            field_names=["t", "i"],
+            type_codes=[0, 1],
+        )
+        su_t6_int = pa.UnionArray.from_sparse(
+            pa.array([0, 1], type=pa.int8()),
+            [pa.array([t6_a, t6_b], type=pa.time64("us")), pa.array([10, 20], type=pa.int32())],
+            field_names=["t", "i"],
+            type_codes=[0, 1],
+        )
+
+        tbl = pa.table(
+            {
+                "id": pa.array([0, 1], type=pa.int32()),
+                "du_notime": du_notime,
+                "du_p2": du_p2,
+                "du_p4": du_p4,
+                "du_i64": du_i64,
+                "u_t6_int": u_t6_int,
+                "su_t6_int": su_t6_int,
+            }
+        )
+        arrow_path = tmp_path / "unions_coercion.arrow"
+        with pa_ipc.new_file(arrow_path, tbl.schema) as writer:
+            writer.write_table(tbl)
+
+        df = spark.read.format("arrow").load(str(arrow_path))
+        df.createOrReplaceTempView("union_coercion_v")
+
+        for ansi in ("false", "true"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+
+            # Union + scalar and physically differing Union variants reject cleanly in map_concat.
+            for bad_sql in (
+                "SELECT id, CAST(map_concat(map(1, du_notime), map(2, 42)) AS STRING) FROM union_coercion_v",
+                "SELECT id, CAST(map_concat(map(1, du_p2), map(2, du_i64)) AS STRING) FROM union_coercion_v",
+            ):
+                with pytest.raises(AnalysisException, match=r"DATATYPE_MISMATCH\.DATA_DIFF_TYPES"):
+                    spark.sql(bad_sql).collect()
+
+            # Metadata-only TIME(2) + TIME(4) Union widening and empty map() + Union succeed in map_concat.
+            mc_rows = spark.sql(
+                "SELECT id, "
+                "CAST(map_concat(map(1, du_p2), map(2, du_p4)) AS STRING) AS widened, "
+                "CAST(map_concat(map(), map(1, du_p2)) AS STRING) AS with_empty "
+                "FROM union_coercion_v ORDER BY id"
+            ).collect()
+            assert [(r.id, r.widened, r.with_empty) for r in mc_rows] == [
+                (0, "{1 -> {t=12:00:00.12}, 2 -> {t=12:00:00.1234}}", "{1 -> {t=12:00:00.12}}"),
+                (1, "{1 -> {i=10}, 2 -> {i=20}}", "{1 -> {i=10}}"),
+            ]
+
+            # Union<TIME, INT> + scalar/struct succeeds in array() and map() for both Dense & Sparse unions.
+            for col, int_val in (("u_t6_int", 10), ("su_t6_int", 20)):
+                rows = (
+                    df.selectExpr(
+                        "id",
+                        f"CAST(array({col}, TIME '12:00:00') AS STRING) AS a_time",
+                        f"CAST(array({col}, 99) AS STRING) AS a_int",
+                        f"CAST(map(1, {col}, 2, TIME '12:00:00') AS STRING) AS m_time",
+                        f"CAST(array(named_struct('x', {col}), named_struct('x', TIME '12:00:00')) AS STRING)"
+                        " AS a_struct",
+                    )
+                    .orderBy("id")
+                    .collect()
+                )
+                assert [(r.id, r.a_time, r.a_int, r.m_time, r.a_struct) for r in rows] == [
+                    (
+                        0,
+                        "[12:00:00.1, 12:00:00]",
+                        "[null, 99]",
+                        "{1 -> 12:00:00.1, 2 -> 12:00:00}",
+                        "[{12:00:00.1}, {12:00:00}]",
+                    ),
+                    (
+                        1,
+                        "[null, 12:00:00]",
+                        f"[{int_val}, 99]",
+                        "{1 -> null, 2 -> 12:00:00}",
+                        "[{null}, {12:00:00}]",
+                    ),
+                ]
+
+        # Non-ANSI Union<TIME, INT> + STRING in array() succeeds cleanly for both Dense & Sparse unions.
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        for col, int_val in (("u_t6_int", 10), ("su_t6_int", 20)):
+            str_rows = df.selectExpr("id", f"CAST(array({col}, 'abc') AS STRING) AS s").orderBy("id").collect()
+            assert [(r.id, r.s) for r in str_rows] == [
+                (0, "[{t=12:00:00.1}, abc]"),
+                (1, f"[{{i={int_val}}}, abc]"),
+            ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
