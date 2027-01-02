@@ -161,7 +161,7 @@ fn is_walkable_rename_pair(source: &DataType, target: &DataType) -> bool {
         (DataType::RunEndEncoded(sr, _), DataType::RunEndEncoded(tr, _)) => {
             sr.data_type() == tr.data_type()
         }
-        (DataType::RunEndEncoded(_, _), _) => true,
+        (DataType::RunEndEncoded(_, _), _) | (_, DataType::RunEndEncoded(_, _)) => true,
         _ => false,
     }
 }
@@ -200,15 +200,15 @@ fn rename_positionally(
             if !prepare_for_cast && src == dst {
                 return Ok(Some(Arc::clone(child)));
             }
-            if is_walkable_rename_pair(src, dst) {
-                return Ok(None);
-            }
             if src.is_null() {
                 return Ok(Some(if child.is_empty() {
                     new_empty_array(dst)
                 } else {
                     new_null_array(dst, child.len())
                 }));
+            }
+            if is_walkable_rename_pair(src, dst) {
+                return Ok(None);
             }
             if src == dst {
                 if prepare_for_cast && let Some(active) = active_mask.filter(|n| n.null_count() > 0)

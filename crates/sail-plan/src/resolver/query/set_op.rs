@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit, UnionFields};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
@@ -22,8 +23,8 @@ use sail_common_datafusion::data_type::{
 };
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
-    field_time_precision, fields_have_same_logical_type, overlay_type_metadata,
-    sync_top_level_type_metadata,
+    data_type_contains_ree_time, field_time_precision, fields_have_same_logical_type,
+    overlay_type_metadata, sync_top_level_type_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
@@ -400,12 +401,22 @@ impl PlanResolver<'_> {
             .iter()
             .zip(right.schema().fields())
             .map(|(left_field, right_field)| {
-                let raw_data_type = set_operation_coercion(
-                    left_field.data_type(),
-                    right_field.data_type(),
-                    self.config.ansi_mode,
-                    &timezone,
-                )
+                let raw_data_type = if is_union {
+                    preserve_union_null_encoded_type(
+                        left_field.data_type(),
+                        right_field.data_type(),
+                    )
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    set_operation_coercion(
+                        left_field.data_type(),
+                        right_field.data_type(),
+                        self.config.ansi_mode,
+                        &timezone,
+                    )
+                })
                 .or_else(|| {
                     if is_union {
                         merge_structurally_equal_union_type(left_field, right_field)
@@ -792,6 +803,19 @@ impl PlanResolver<'_> {
             project(right, right_expressions)?,
         ))
     }
+}
+
+fn preserve_union_null_encoded_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    let other = match (left, right) {
+        (DataType::Null, other) | (other, DataType::Null) => other,
+        _ => return None,
+    };
+    let is_nullable_encoding = matches!(other, DataType::Dictionary(..))
+        || matches!(other, DataType::RunEndEncoded(_, v) if v.is_nullable());
+    (is_nullable_encoding
+        && !data_type_contains_ree_time(other)
+        && can_cast_types(&DataType::Null, other))
+    .then(|| other.clone())
 }
 
 fn fields_have_identical_type_metadata(left: &Field, right: &Field) -> bool {

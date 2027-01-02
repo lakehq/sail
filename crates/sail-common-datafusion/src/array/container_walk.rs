@@ -506,6 +506,26 @@ impl StructMatchMode {
             Self::Coercion => !struct_names_same_unique_set(source_fields, target_fields),
         }
     }
+
+    pub(crate) fn find_source_field_index(
+        self,
+        source_fields: &Fields,
+        target_name: &str,
+    ) -> Option<usize> {
+        source_fields
+            .iter()
+            .position(|f| f.name() == target_name)
+            .or_else(|| {
+                (self == Self::ByNameCaseInsensitive).then(|| {
+                    source_fields.iter().position(|f| {
+                        sail_common::utils::string::spark_case_insensitive_name_eq(
+                            f.name(),
+                            target_name,
+                        )
+                    })
+                })?
+            })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -771,7 +791,12 @@ where
                     let can_transform_values_first = array.values().len() < array.len()
                         && !matches!(dst, DataType::RunEndEncoded(_, _))
                         && (!has_null_keys || can_take_null_indices(dst))
-                        && !target_needs_narrow_ree_for_take(dst, array.values().as_ref(), array.len())
+                        && !target_needs_narrow_ree_for_take(
+                            dst,
+                            array.values().as_ref(),
+                            array.len(),
+                            cfg.struct_matching,
+                        )
                         && (cfg.mask_inactive || (cfg.cast_options.safe && !dst.is_nested()));
                     if can_transform_values_first {
                         let dict_mask = cfg
@@ -851,8 +876,14 @@ where
         (_, DataType::RunEndEncoded(dst_re, dst_v)) => {
             let owned_target = merge_outer_field_metadata(target_field, dst_v.as_ref());
             let val_target = owned_target.as_ref().unwrap_or(dst_v.as_ref());
-            let values =
+            let mut values =
                 walk_arrow_array(array, source_field, val_target, active_mask, cfg, leaf_fn)?;
+            if !dst_v.is_nullable()
+                && let Some(vn) = values.logical_nulls().filter(|n| n.null_count() > 0)
+                && active_mask.is_some_and(|mask| mask.contains(&vn))
+            {
+                values = fill_nulls_with_placeholder(values)?;
+            }
             build_run_array_for_end_type(None, &values, target_field.data_type(), dst_re, dst_v)
         }
         (src_dt, dst_dt)
@@ -944,7 +975,7 @@ where
     let eff = NullBuffer::union(active_mask, fsl.nulls());
     let expanded = eff
         .as_ref()
-        .filter(|n| cfg.mask_inactive && n.null_count() > 0)
+        .filter(|n| n.null_count() > 0)
         .map(|n| n.expand(elem_len));
     let src_elem = field_or_fallback(
         source_list_elem(source_field),
@@ -1232,7 +1263,6 @@ where
     }
 
     let child_nulls = NullBuffer::union(active_mask, s.nulls());
-    let allow_case_insensitive = cfg.struct_matching == StructMatchMode::ByNameCaseInsensitive;
 
     let mut children = target_fields
         .iter()
@@ -1253,19 +1283,9 @@ where
                 );
                 walk_arrow_array(c, &sf, tf, child_nulls.as_ref(), cfg, leaf_fn)
             } else {
-                let matched_idx = source_fields
-                    .iter()
-                    .position(|f| f.name() == tf.name())
-                    .or_else(|| {
-                        allow_case_insensitive.then(|| {
-                            source_fields.iter().position(|f| {
-                                sail_common::utils::string::spark_case_insensitive_name_eq(
-                                    f.name(),
-                                    tf.name(),
-                                )
-                            })
-                        })?
-                    });
+                let matched_idx = cfg
+                    .struct_matching
+                    .find_source_field_index(source_fields, tf.name());
                 if let Some(src_idx) = matched_idx
                     && let Some(c) = s.columns().get(src_idx)
                 {
@@ -1967,6 +1987,7 @@ where
             target_field.data_type(),
             active_values.as_ref(),
             logical_len,
+            cfg.struct_matching,
         )
     {
         let take_src = make_take_safe(&active_values, false, logical_len)?;

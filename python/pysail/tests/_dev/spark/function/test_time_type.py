@@ -6725,3 +6725,256 @@ def test_encoded_map_key_small_ree_nullif_and_listview_regressions(spark, tmp_pa
             assert spark.sql(q).first()[0] == 2
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers duplicate-field struct REE16 take safety, sparse/unreferenced REE16 re-wrapping, masked NULL inner spans, and 7k NULL UNION ALL encoded columns",
+)
+def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_path):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+
+    # 1. 500-row & 4,000-row duplicate-field structs ["x", "x"] / ["a", "a"] (List & Map + NULL keys).
+    list_1 = pa.ListArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), pa.array([1, 2], type=pa.int64()))
+    ree16_100 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([100, 200], type=pa.int16()), pa.array([10, 20], type=pa.int64())
+    )
+    list_100 = pa.ListArray.from_arrays(pa.array([0, 100, 200], type=pa.int32()), ree16_100)
+    map_1 = pa.MapArray.from_arrays(
+        pa.array([0, 1, 2], type=pa.int32()), pa.array([1, 2], type=pa.int32()), pa.array([1, 2], type=pa.int64())
+    )
+    map_100 = pa.MapArray.from_arrays(
+        pa.array([0, 100, 200], type=pa.int32()), pa.array(list(range(200)), type=pa.int32()), ree16_100
+    )
+    ree16_20 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([10, 20], type=pa.int16()), pa.array([10, 20], type=pa.int64())
+    )
+    list_10 = pa.ListArray.from_arrays(pa.array([0, 10, 20], type=pa.int32()), ree16_20)
+    dup_st_list_100 = pa.StructArray.from_arrays([list_1, list_100], names=["x", "x"])
+    dup_st_map_100 = pa.StructArray.from_arrays([map_1, map_100], names=["a", "a"])
+    dup_st_list_10 = pa.StructArray.from_arrays([list_1, list_10], names=["x", "x"])
+
+    p_dup_500 = tmp_path / "dup_500.arrow"
+    tbl_dup_500 = pa.table(
+        {
+            "dict_dup": pa.DictionaryArray.from_arrays(
+                pa.array([i % 2 for i in range(500)], type=pa.int8()), dup_st_list_100
+            ),
+            "dict_dup_nulls": pa.DictionaryArray.from_arrays(
+                pa.array([None if i % 2 == 0 else 1 for i in range(500)], type=pa.int8()), dup_st_list_100
+            ),
+            "dict_dup_map": pa.DictionaryArray.from_arrays(
+                pa.array([i % 2 for i in range(500)], type=pa.int8()), dup_st_map_100
+            ),
+        }
+    )
+    with pa_ipc.new_file(str(p_dup_500), tbl_dup_500.schema) as writer:
+        writer.write_table(tbl_dup_500)
+
+    p_dup_4k = tmp_path / "dup_4k.arrow"
+    tbl_dup_4k = pa.table(
+        {
+            "dict_dup_4k": pa.DictionaryArray.from_arrays(
+                pa.array([i % 2 for i in range(4_000)], type=pa.int8()), dup_st_list_10
+            )
+        }
+    )
+    with pa_ipc.new_file(str(p_dup_4k), tbl_dup_4k.schema) as writer:
+        writer.write_table(tbl_dup_4k)
+
+    # 2. 140-row unreferenced big-span dict, 210-row skewed WHERE id >= 10, 7k sparse dict/ree32 vs plain.
+    ree16_502 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([500, 501, 502], type=pa.int16()), pa.array([1, 2, 3], type=pa.int64())
+    )
+    map_big_small = pa.MapArray.from_arrays(
+        pa.array([0, 500, 501, 502], type=pa.int32()),
+        pa.array([*range(500), 1, 2], type=pa.int32()),
+        ree16_502,
+    )
+    p_140 = tmp_path / "unused_big_140.arrow"
+    tbl_140 = pa.table(
+        {
+            "flag": pa.array([i % 2 == 0 for i in range(140)], type=pa.bool_()),
+            "d_map_unused_big": pa.DictionaryArray.from_arrays(
+                pa.array([1 + (i % 2) for i in range(140)], type=pa.int8()), map_big_small
+            ),
+        }
+    )
+    with pa_ipc.new_file(str(p_140), tbl_140.schema) as writer:
+        writer.write_table(tbl_140)
+
+    p_skew = tmp_path / "skew_210.arrow"
+    tbl_skew = pa.table(
+        {
+            "id": pa.array(list(range(210)), type=pa.int32()),
+            "flag": pa.array([i % 2 == 0 for i in range(210)], type=pa.bool_()),
+            "d_map_skew": pa.DictionaryArray.from_arrays(
+                pa.array([0 if i < 10 else 1 + (i % 2) for i in range(210)], type=pa.int8()), map_big_small
+            ),
+        }
+    )
+    with pa_ipc.new_file(str(p_skew), tbl_skew.schema) as writer:
+        writer.write_table(tbl_skew)
+
+    n_7k = 7_000
+    ree16_10 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([5, 10], type=pa.int16()), pa.array([10, 20], type=pa.int64())
+    )
+    list_sparse_vals = pa.ListArray.from_arrays(pa.array([0, 10, 10], type=pa.int32()), ree16_10)
+    st_sparse_dict_vals = pa.StructArray.from_arrays(
+        [pa.array([1, 2], type=pa.int32()), list_sparse_vals], names=["a", "b"]
+    )
+    plain_offsets = [0] + [10] * n_7k
+    plain_list = pa.ListArray.from_arrays(pa.array(plain_offsets, type=pa.int32()), ree16_10)
+    plain_st_aligned = pa.StructArray.from_arrays([pa.array([1] * n_7k, type=pa.int64()), plain_list], names=["a", "b"])
+    plain_st_reord = pa.StructArray.from_arrays([plain_list, pa.array([1] * n_7k, type=pa.int64())], names=["b", "a"])
+    p_sparse = tmp_path / "sparse_7k.arrow"
+    tbl_sparse = pa.table(
+        {
+            "flag": pa.array([i % 2 == 0 for i in range(n_7k)], type=pa.bool_()),
+            "dict_st_sparse": pa.DictionaryArray.from_arrays(
+                pa.array([0 if i < 5 else 1 for i in range(n_7k)], type=pa.int8()), st_sparse_dict_vals
+            ),
+            "ree32_st_sparse": pa.RunEndEncodedArray.from_arrays(
+                pa.array([5, n_7k], type=pa.int32()), st_sparse_dict_vals
+            ),
+            "plain_st_aligned": plain_st_aligned,
+            "plain_st_reord": plain_st_reord,
+        }
+    )
+    with pa_ipc.new_file(str(p_sparse), tbl_sparse.schema) as writer:
+        writer.write_table(tbl_sparse)
+
+    # 3. 8,000-row List(List(REE16)) / List(ListView(REE16)) / List(Map(Int32, REE16)) with masked NULL inner slot.
+    n_8k = 8_000
+    ts_w, ts_s = 1_704_067_200_000_000, 1_721_046_896_000_000
+    inner_null_list = pa.ListArray.from_arrays(
+        pa.array([0, 5, 6], type=pa.int32()),
+        pa.RunEndEncodedArray.from_arrays(pa.array([5, 6], type=pa.int16()), pa.array([10, 20], type=pa.int64())),
+        mask=pa.array([True, False], type=pa.bool_()),
+    )
+    inner_null_lv = pa.ListViewArray.from_arrays(
+        pa.array([0, 5], type=pa.int32()),
+        pa.array([5, 1], type=pa.int32()),
+        pa.RunEndEncodedArray.from_arrays(pa.array([5, 6], type=pa.int16()), pa.array([10, 20], type=pa.int64())),
+        mask=pa.array([True, False], type=pa.bool_()),
+    )
+    inner_null_map = pa.MapArray.from_arrays(
+        pa.array([0, 5, 6], type=pa.int32()),
+        pa.array(list(range(6)), type=pa.int32()),
+        pa.RunEndEncodedArray.from_arrays(pa.array([5, 6], type=pa.int16()), pa.array([10, 20], type=pa.int64())),
+        mask=pa.array([True, False], type=pa.bool_()),
+    )
+    outer_ll = pa.ListArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), inner_null_list)
+    outer_llv = pa.ListArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), inner_null_lv)
+    outer_lm = pa.ListArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), inner_null_map)
+    keys_8k = pa.array([i % 2 for i in range(n_8k)], type=pa.int8())
+    p_8k_masked = tmp_path / "masked_inner_8k.arrow"
+    tbl_8k_masked = pa.table(
+        {
+            "d_ll_ntz": pa.DictionaryArray.from_arrays(
+                keys_8k,
+                pa.StructArray.from_arrays(
+                    [pa.array([ts_w, ts_s], type=pa.timestamp("us")), outer_ll], names=["ts", "v"]
+                ),
+            ),
+            "d_ll_ts": pa.DictionaryArray.from_arrays(
+                keys_8k,
+                pa.StructArray.from_arrays(
+                    [pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")), outer_ll], names=["ts", "v"]
+                ),
+            ),
+            "d_llv_ntz": pa.DictionaryArray.from_arrays(
+                keys_8k,
+                pa.StructArray.from_arrays(
+                    [pa.array([ts_w, ts_s], type=pa.timestamp("us")), outer_llv], names=["ts", "v"]
+                ),
+            ),
+            "d_llv_ts": pa.DictionaryArray.from_arrays(
+                keys_8k,
+                pa.StructArray.from_arrays(
+                    [pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")), outer_llv], names=["ts", "v"]
+                ),
+            ),
+            "d_lm_ntz": pa.DictionaryArray.from_arrays(
+                keys_8k,
+                pa.StructArray.from_arrays(
+                    [pa.array([ts_w, ts_s], type=pa.timestamp("us")), outer_lm], names=["ts", "v"]
+                ),
+            ),
+            "d_lm_ts": pa.DictionaryArray.from_arrays(
+                keys_8k,
+                pa.StructArray.from_arrays(
+                    [pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")), outer_lm], names=["ts", "v"]
+                ),
+            ),
+        }
+    )
+    with pa_ipc.new_file(str(p_8k_masked), tbl_8k_masked.schema) as writer:
+        writer.write_table(tbl_8k_masked)
+
+    # 4. 7,000-row SELECT NULL AS c UNION ALL SELECT d_map5 / ree_map5 / d_list5 / ree_list5 AS c.
+    map5 = pa.MapArray.from_arrays(
+        pa.array([0, 5, 10], type=pa.int32()), pa.array([1, 2, 3, 4, 5, 1, 2, 3, 4, 5], type=pa.int64()), ree16_10
+    )
+    list5 = pa.ListArray.from_arrays(pa.array([0, 5, 10], type=pa.int32()), ree16_10)
+    keys_7k = pa.array([i % 2 for i in range(n_7k)], type=pa.int8())
+    ends_7k = pa.array([3_500, n_7k], type=pa.int32())
+    p_7k_union = tmp_path / "union_null_7k.arrow"
+    tbl_7k_union = pa.table(
+        {
+            "d_map5": pa.DictionaryArray.from_arrays(keys_7k, map5),
+            "ree_map5": pa.RunEndEncodedArray.from_arrays(ends_7k, map5),
+            "d_list5": pa.DictionaryArray.from_arrays(keys_7k, list5),
+            "ree_list5": pa.RunEndEncodedArray.from_arrays(ends_7k, list5),
+        }
+    )
+    with pa_ipc.new_file(str(p_7k_union), tbl_7k_union.schema) as writer:
+        writer.write_table(tbl_7k_union)
+
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        spark.read.format("arrow").load(str(p_dup_500)).createOrReplaceTempView("v_dup_500")
+        spark.read.format("arrow").load(str(p_dup_4k)).createOrReplaceTempView("v_dup_4k")
+        spark.read.format("arrow").load(str(p_140)).createOrReplaceTempView("v_140")
+        spark.read.format("arrow").load(str(p_skew)).createOrReplaceTempView("v_skew")
+        spark.read.format("arrow").load(str(p_sparse)).createOrReplaceTempView("v_sparse")
+        spark.read.format("arrow").load(str(p_8k_masked)).createOrReplaceTempView("v_8k_masked")
+        spark.read.format("arrow").load(str(p_7k_union)).createOrReplaceTempView("v_7k_union")
+
+        for q, expected in [
+            ("SELECT COUNT(CAST(dict_dup AS STRUCT<f1: ARRAY<BIGINT>, f2: ARRAY<BIGINT>>)) FROM v_dup_500", 500),
+            ("SELECT COUNT(CAST(dict_dup AS STRUCT<x: ARRAY<BIGINT>, x: ARRAY<BIGINT>>)) FROM v_dup_500", 500),
+            ("SELECT COUNT(CAST(dict_dup_nulls AS STRUCT<f1: ARRAY<BIGINT>, f2: ARRAY<BIGINT>>)) FROM v_dup_500", 250),
+            (
+                "SELECT COUNT(CAST(dict_dup_map AS STRUCT<f1: MAP<INT, BIGINT>, f2: MAP<INT, BIGINT>>)) FROM v_dup_500",
+                500,
+            ),
+            ("SELECT COUNT(CAST(dict_dup_4k AS STRUCT<f1: ARRAY<BIGINT>, f2: ARRAY<BIGINT>>)) FROM v_dup_4k", 4_000),
+            ("SELECT COUNT(CASE WHEN flag THEN NULL ELSE d_map_unused_big END) FROM v_140", 70),
+            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT d_map_unused_big AS c FROM v_140)", 140),
+            ("SELECT COUNT(CASE WHEN flag THEN NULL ELSE d_map_skew END) FROM v_skew WHERE id >= 10", 100),
+            ("SELECT COUNT(CASE WHEN flag THEN dict_st_sparse ELSE plain_st_aligned END) FROM v_sparse", n_7k),
+            ("SELECT COUNT(CASE WHEN flag THEN dict_st_sparse ELSE plain_st_reord END) FROM v_sparse", n_7k),
+            ("SELECT COUNT(CASE WHEN flag THEN ree32_st_sparse ELSE plain_st_aligned END) FROM v_sparse", n_7k),
+            ("SELECT COUNT(CASE WHEN flag THEN ree32_st_sparse ELSE plain_st_reord END) FROM v_sparse", n_7k),
+            (
+                "SELECT COUNT(c) FROM (SELECT dict_st_sparse AS c FROM v_sparse UNION ALL SELECT plain_st_reord AS c FROM v_sparse)",
+                2 * n_7k,
+            ),
+            (
+                "SELECT COUNT(c) FROM (SELECT ree32_st_sparse AS c FROM v_sparse UNION ALL SELECT plain_st_aligned AS c FROM v_sparse)",
+                2 * n_7k,
+            ),
+            ("SELECT COUNT(COALESCE(d_ll_ntz, d_ll_ts)) FROM v_8k_masked", n_8k),
+            ("SELECT COUNT(COALESCE(d_llv_ntz, d_llv_ts)) FROM v_8k_masked", n_8k),
+            ("SELECT COUNT(COALESCE(d_lm_ntz, d_lm_ts)) FROM v_8k_masked", n_8k),
+            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT d_map5 AS c FROM v_7k_union)", n_7k),
+            ("SELECT COUNT(c) FROM (SELECT d_map5 AS c FROM v_7k_union UNION ALL SELECT NULL AS c)", n_7k),
+            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT ree_map5 AS c FROM v_7k_union)", n_7k),
+            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT d_list5 AS c FROM v_7k_union)", n_7k),
+            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT ree_list5 AS c FROM v_7k_union)", n_7k),
+        ]:
+            assert spark.sql(q).first()[0] == expected, q
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
