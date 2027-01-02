@@ -28,6 +28,7 @@ datafusion-expr = { workspace = true }
 datafusion-spark = { workspace = true }
 indexmap = { workspace = true }
 itertools = { workspace = true }
+recursive = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

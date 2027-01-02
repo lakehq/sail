@@ -7659,6 +7659,7 @@ dependencies = [
  "indexmap",
  "insta",
  "itertools 0.16.0",
+ "recursive",
  "sail-common",
  "sail-common-datafusion",
  "sail-data-source",

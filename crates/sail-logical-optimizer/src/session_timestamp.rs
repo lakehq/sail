@@ -22,12 +22,14 @@ use sail_common::datetime::calendar::unit_rank;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::array::container_walk::{
     StructMatchMode, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
-    validate_struct_cast_nullability,
+    validate_nested_cast_nullability,
 };
 use sail_common_datafusion::data_type::{
     has_aligned_field_names, list_element_field, logical_values_nullable, unwrap_dictionary_and_ree,
 };
-use sail_common_datafusion::metadata::{data_type_contains_time, effective_cast_target_field};
+use sail_common_datafusion::metadata::{
+    data_type_contains_time, effective_cast_target_field, is_type_only_cast_field,
+};
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
 use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::datetime::arrow_timezone_label;
@@ -362,11 +364,12 @@ impl Rewriter<'_> {
                 false,
             ) == Some(true)
         {
-            let safe = is_try || !self.config.execution.enable_ansi_mode;
-            validate_struct_cast_nullability(
+            let check_safe = is_try
+                || (!self.config.execution.enable_ansi_mode && !is_type_only_cast_field(&field));
+            validate_nested_cast_nullability(
                 source_field.as_ref(),
                 effective_field.as_ref(),
-                safe,
+                check_safe,
                 StructMatchMode::ArrowCast,
             )?;
             let from_tz = self

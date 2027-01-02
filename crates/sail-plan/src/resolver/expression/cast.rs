@@ -9,7 +9,7 @@ use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
 use sail_common::utils::datetime::time_unit_to_multiplier;
 use sail_common_datafusion::array::container_walk::{
-    StructMatchMode, validate_struct_cast_nullability,
+    StructMatchMode, validate_nested_cast_nullability,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
@@ -118,14 +118,6 @@ impl PlanResolver<'_> {
             // UUID conversion matches fields by name, just like Arrow casts. Apply
             // the ordinary Spark positional rename before either conversion.
             let source_field = expr.to_field(schema)?.1;
-            if target.data_type().is_nested() {
-                validate_struct_cast_nullability(
-                    source_field.as_ref(),
-                    &target,
-                    is_try || !self.config.ansi_mode,
-                    StructMatchMode::Positional,
-                )?;
-            }
             let source_type = source_field.data_type().clone();
             let renamed_type = build_rename_target_type(&source_type, &data_type);
             let expr = if renamed_type != source_type {
@@ -140,6 +132,14 @@ impl PlanResolver<'_> {
             ));
             let expr = uuid_cast.call(vec![expr]);
             let post_uuid_field = expr.to_field(schema)?.1;
+            if target.data_type().is_nested() {
+                validate_nested_cast_nullability(
+                    source_field.as_ref(),
+                    target.as_ref(),
+                    is_try || !self.config.ansi_mode,
+                    StructMatchMode::Positional,
+                )?;
+            }
             let expr = if expr.get_type(schema)? != data_type {
                 let source_type = expr.get_type(schema)?;
                 let expr = cast_struct_positionally(expr, &source_type, &data_type, is_try);
@@ -197,7 +197,7 @@ impl PlanResolver<'_> {
         let expr_type = expr_field.data_type().clone();
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
         if !expr_is_variant && target.data_type().is_nested() {
-            validate_struct_cast_nullability(
+            validate_nested_cast_nullability(
                 expr_field.as_ref(),
                 &target,
                 is_try || !self.config.ansi_mode,

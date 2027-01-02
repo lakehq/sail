@@ -4459,11 +4459,17 @@ def test_string_to_time_cast_validation_and_truncation(spark):
                 spark.sql(bad_sql).collect()
 
         # 5. Nested STRUCT / ARRAY / MAP (including positional struct rename, composition with ConvertTz & TimeTruncate,
-        #    NULL parent containers hiding invalid children, and TRY_CAST bubble-up on non-nullable MAP keys).
+        #    NULL parent containers hiding invalid children, and non-nullable MAP key cast rejection).
         with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
             spark.sql("SELECT CAST(struct('-1') AS STRUCT<t: TIME(0)>)").collect()
         with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
             spark.sql("SELECT CAST(map('-1', 1) AS MAP<TIME(2), INT>)").collect()
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql("SELECT TRY_CAST(map('-1', 1) AS MAP<TIME(2), INT>)").collect()
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql("SELECT CAST(map('-1', 1) AS MAP<TIME(2), INT>)").collect()
+        spark.conf.set("spark.sql.ansi.enabled", "true")
 
         spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
         nested_row = spark.sql(
@@ -4478,8 +4484,7 @@ def test_string_to_time_cast_validation_and_truncation(spark):
                 typeof(map_ok),
                 CAST(map_ok AS STRING),
                 typeof(map_val_try),
-                CAST(map_val_try AS STRING),
-                map_key_try IS NULL
+                CAST(map_val_try AS STRING)
             FROM (
                 SELECT
                     TRY_CAST(array('1:2:3.456', '-1', '23:59:60') AS ARRAY<TIME(2)>) AS arr_try,
@@ -4492,8 +4497,7 @@ def test_string_to_time_cast_validation_and_truncation(spark):
                         ) AS STRUCT<a: TIME(2), b: TIMESTAMP, c: TIME(2)>
                     ) AS st_comp,
                     CAST(map('1:2:3.456', 1) AS MAP<TIME(2), INT>) AS map_ok,
-                    TRY_CAST(map(1, '-1', 2, '1:2:3.456') AS MAP<INT, TIME(2)>) AS map_val_try,
-                    TRY_CAST(map('-1', 1) AS MAP<TIME(2), INT>) AS map_key_try
+                    TRY_CAST(map(1, '-1', 2, '1:2:3.456') AS MAP<INT, TIME(2)>) AS map_val_try
             )
             """
         ).first()
@@ -4508,7 +4512,6 @@ def test_string_to_time_cast_validation_and_truncation(spark):
             "{01:02:03.45 -> 1}",
             "map<int,time(2)>",
             "{1 -> null, 2 -> 01:02:03.45}",
-            True,
         )
 
         # NULL parent container hiding an invalid string child must not fail strict CAST.
@@ -7637,6 +7640,37 @@ def test_string_to_time_not_null_struct_cast_validation(spark, tmp_path):
             spark.sql(
                 "SELECT id, CAST(CAST(named_struct('a', s, 'b', 1) AS STRUCT<a: TIME(6) NOT NULL, b: INT>) AS STRING) "
                 "FROM VALUES (0, '12:34:56'), (1, 'bad') AS v(id, s) ORDER BY id"
+            ).collect()
+
+        # Non-nullable MAP keys, ARRAY elements, and MAP values reject safe STRING -> TIME(p) casts
+        # in both ANSI TRY_CAST and non-ANSI CAST.
+        arr_df = spark.sql(
+            "SELECT id, CASE WHEN id = 0 THEN array('12:34:56.789') ELSE array('bad') END AS a "
+            "FROM VALUES (0), (1) AS t(id)"
+        ).repartition(4)
+        map_df = spark.sql(
+            "SELECT id, CASE WHEN id = 0 THEN map(1, '12:34:56.789') ELSE map(1, 'bad') END AS m "
+            "FROM VALUES (0), (1) AS t(id)"
+        ).repartition(4)
+
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql("SELECT TRY_CAST(map('bad', 1) AS MAP<TIME(6), INT>)").collect()
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            arr_df.select("id", F.col("a").try_cast(T.ArrayType(T.TimeType(6), containsNull=False))).collect()
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            map_df.select(
+                "id", F.col("m").try_cast(T.MapType(T.IntegerType(), T.TimeType(6), valueContainsNull=False))
+            ).collect()
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql("SELECT CAST(map('bad', 1) AS MAP<TIME(6), INT>)").collect()
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            arr_df.select("id", F.col("a").cast(T.ArrayType(T.TimeType(6), containsNull=False))).collect()
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            map_df.select(
+                "id", F.col("m").cast(T.MapType(T.IntegerType(), T.TimeType(6), valueContainsNull=False))
             ).collect()
 
         # Encoded Arrow Dictionary / RunEndEncoded fields with inner nulls cannot bypass NOT NULL.

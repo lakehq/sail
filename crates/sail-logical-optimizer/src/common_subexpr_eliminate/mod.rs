@@ -15,13 +15,14 @@ use std::sync::Arc;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::cse::{HashNode, NormalizeEq, Normalizeable};
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, Result, internal_datafusion_err, qualified_name,
 };
 use datafusion_expr::expr::{
-    AggregateFunction, AggregateFunctionParams, Alias, HigherOrderFunction, ScalarFunction,
-    WindowFunction, WindowFunctionParams,
+    AggregateFunction, AggregateFunctionParams, Alias, Between, Cast, Exists, GroupingSet,
+    HigherOrderFunction, InList, InSubquery, Lambda, Like, ScalarFunction, SetComparison, TryCast,
+    Unnest, WindowFunction, WindowFunctionParams,
 };
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::logical_plan::{Aggregate, Filter, LogicalPlan, Projection, Sort, Window};
@@ -558,6 +559,7 @@ impl OptimizerRule for CommonSubexprEliminate {
         None
     }
 
+    #[recursive::recursive]
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -651,48 +653,406 @@ impl<'a> ExprCSEController<'a> {
     }
 }
 
-/// Compares two expressions for CSE equivalence, additionally checking literal Arrow
-/// `DataType` (including `Timestamp` timezones and nested literal types) and `FieldMetadata`
-/// on `Expr::Literal` / `Expr::Alias`, which `ScalarValue::PartialEq` and `Expr::normalize_eq`
-/// otherwise ignore.
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/apache/datafusion/blob/56.0.0/datafusion/expr/src/expr.rs
+/// Compares two expressions for CSE equivalence in a single pass, additionally checking
+/// literal Arrow `DataType` (including `Timestamp` timezones and nested literal types) and
+/// `FieldMetadata` on `Expr::Literal` / `Expr::Alias`, which `ScalarValue::PartialEq` and
+/// `Expr::normalize_eq` otherwise ignore.
+#[recursive::recursive]
 fn expr_normalize_eq(left: &Expr, right: &Expr) -> bool {
-    left.normalize_eq(right) && expr_literal_types_and_metadata_eq(left, right)
-}
-
-fn expr_literal_types_and_metadata_eq(left: &Expr, right: &Expr) -> bool {
     match (left, right) {
         (Expr::Literal(l_val, l_meta), Expr::Literal(r_val, r_meta)) => {
-            l_val.data_type() == r_val.data_type() && l_meta == r_meta
+            l_val == r_val && l_val.data_type() == r_val.data_type() && l_meta == r_meta
         }
-        (Expr::Alias(l_alias), Expr::Alias(r_alias)) => {
-            l_alias.metadata == r_alias.metadata
-                && expr_literal_types_and_metadata_eq(&l_alias.expr, &r_alias.expr)
+        (Expr::BinaryExpr(l), Expr::BinaryExpr(r)) => {
+            l.op == r.op
+                && ((expr_normalize_eq(&l.left, &r.left) && expr_normalize_eq(&l.right, &r.right))
+                    || (left.can_normalize()
+                        && expr_normalize_eq(&l.left, &r.right)
+                        && expr_normalize_eq(&l.right, &r.left)))
         }
-        (Expr::BinaryExpr(l_bin), Expr::BinaryExpr(r_bin)) if left.can_normalize() => {
-            (expr_normalize_eq(&l_bin.left, &r_bin.left)
-                && expr_normalize_eq(&l_bin.right, &r_bin.right))
-                || (expr_normalize_eq(&l_bin.left, &r_bin.right)
-                    && expr_normalize_eq(&l_bin.right, &r_bin.left))
+        (
+            Expr::Alias(Alias {
+                expr: l_expr,
+                relation: l_relation,
+                name: l_name,
+                metadata: l_metadata,
+            }),
+            Expr::Alias(Alias {
+                expr: r_expr,
+                relation: r_relation,
+                name: r_name,
+                metadata: r_metadata,
+            }),
+        ) => {
+            l_name == r_name
+                && l_relation == r_relation
+                && l_metadata == r_metadata
+                && expr_normalize_eq(l_expr, r_expr)
         }
-        _ => {
-            let mut left_children = Vec::new();
-            let mut right_children = Vec::new();
-            let _ = left.apply_children(|child| {
-                left_children.push(child);
-                Ok(TreeNodeRecursion::Continue)
-            });
-            let _ = right.apply_children(|child| {
-                right_children.push(child);
-                Ok(TreeNodeRecursion::Continue)
-            });
-            left_children.len() == right_children.len()
-                && left_children
-                    .into_iter()
-                    .zip(right_children)
-                    .all(|(l, r)| expr_literal_types_and_metadata_eq(l, r))
+        (
+            Expr::Like(Like {
+                negated: l_negated,
+                expr: l_expr,
+                pattern: l_pattern,
+                escape_char: l_escape_char,
+                case_insensitive: l_case_insensitive,
+            }),
+            Expr::Like(Like {
+                negated: r_negated,
+                expr: r_expr,
+                pattern: r_pattern,
+                escape_char: r_escape_char,
+                case_insensitive: r_case_insensitive,
+            }),
+        )
+        | (
+            Expr::SimilarTo(Like {
+                negated: l_negated,
+                expr: l_expr,
+                pattern: l_pattern,
+                escape_char: l_escape_char,
+                case_insensitive: l_case_insensitive,
+            }),
+            Expr::SimilarTo(Like {
+                negated: r_negated,
+                expr: r_expr,
+                pattern: r_pattern,
+                escape_char: r_escape_char,
+                case_insensitive: r_case_insensitive,
+            }),
+        ) => {
+            l_negated == r_negated
+                && l_escape_char == r_escape_char
+                && l_case_insensitive == r_case_insensitive
+                && expr_normalize_eq(l_expr, r_expr)
+                && expr_normalize_eq(l_pattern, r_pattern)
         }
+        (Expr::Not(l), Expr::Not(r))
+        | (Expr::IsNotNull(l), Expr::IsNotNull(r))
+        | (Expr::IsNull(l), Expr::IsNull(r))
+        | (Expr::IsTrue(l), Expr::IsTrue(r))
+        | (Expr::IsFalse(l), Expr::IsFalse(r))
+        | (Expr::IsUnknown(l), Expr::IsUnknown(r))
+        | (Expr::IsNotTrue(l), Expr::IsNotTrue(r))
+        | (Expr::IsNotFalse(l), Expr::IsNotFalse(r))
+        | (Expr::IsNotUnknown(l), Expr::IsNotUnknown(r))
+        | (Expr::Negative(l), Expr::Negative(r)) => expr_normalize_eq(l, r),
+        (
+            Expr::Unnest(Unnest {
+                expr: l_expr,
+                outer: l_outer,
+            }),
+            Expr::Unnest(Unnest {
+                expr: r_expr,
+                outer: r_outer,
+            }),
+        ) => l_outer == r_outer && expr_normalize_eq(l_expr, r_expr),
+        (
+            Expr::Between(Between {
+                expr: l_expr,
+                negated: l_negated,
+                low: l_low,
+                high: l_high,
+            }),
+            Expr::Between(Between {
+                expr: r_expr,
+                negated: r_negated,
+                low: r_low,
+                high: r_high,
+            }),
+        ) => {
+            l_negated == r_negated
+                && expr_normalize_eq(l_expr, r_expr)
+                && expr_normalize_eq(l_low, r_low)
+                && expr_normalize_eq(l_high, r_high)
+        }
+        (
+            Expr::Cast(Cast {
+                expr: l_expr,
+                field: l_field,
+            }),
+            Expr::Cast(Cast {
+                expr: r_expr,
+                field: r_field,
+            }),
+        )
+        | (
+            Expr::TryCast(TryCast {
+                expr: l_expr,
+                field: l_field,
+            }),
+            Expr::TryCast(TryCast {
+                expr: r_expr,
+                field: r_field,
+            }),
+        ) => l_field == r_field && expr_normalize_eq(l_expr, r_expr),
+        (
+            Expr::ScalarFunction(ScalarFunction {
+                func: l_func,
+                args: l_args,
+            }),
+            Expr::ScalarFunction(ScalarFunction {
+                func: r_func,
+                args: r_args,
+            }),
+        ) => {
+            l_func == r_func
+                && l_args.len() == r_args.len()
+                && l_args
+                    .iter()
+                    .zip(r_args.iter())
+                    .all(|(a, b)| expr_normalize_eq(a, b))
+        }
+        (
+            Expr::HigherOrderFunction(HigherOrderFunction {
+                func: l_func,
+                args: l_args,
+            }),
+            Expr::HigherOrderFunction(HigherOrderFunction {
+                func: r_func,
+                args: r_args,
+            }),
+        ) => {
+            l_func == r_func
+                && l_args.len() == r_args.len()
+                && l_args
+                    .iter()
+                    .zip(r_args.iter())
+                    .all(|(a, b)| expr_normalize_eq(a, b))
+        }
+        (
+            Expr::Lambda(Lambda {
+                params: l_params,
+                body: l_body,
+            }),
+            Expr::Lambda(Lambda {
+                params: r_params,
+                body: r_body,
+            }),
+        ) => l_params == r_params && expr_normalize_eq(l_body, r_body),
+        (
+            Expr::AggregateFunction(AggregateFunction {
+                func: l_func,
+                params:
+                    AggregateFunctionParams {
+                        args: l_args,
+                        distinct: l_distinct,
+                        filter: l_filter,
+                        order_by: l_order_by,
+                        null_treatment: l_null_treatment,
+                    },
+            }),
+            Expr::AggregateFunction(AggregateFunction {
+                func: r_func,
+                params:
+                    AggregateFunctionParams {
+                        args: r_args,
+                        distinct: r_distinct,
+                        filter: r_filter,
+                        order_by: r_order_by,
+                        null_treatment: r_null_treatment,
+                    },
+            }),
+        ) => {
+            l_func == r_func
+                && l_distinct == r_distinct
+                && l_null_treatment == r_null_treatment
+                && l_args.len() == r_args.len()
+                && l_args
+                    .iter()
+                    .zip(r_args.iter())
+                    .all(|(a, b)| expr_normalize_eq(a, b))
+                && match (l_filter, r_filter) {
+                    (Some(lf), Some(rf)) => expr_normalize_eq(lf, rf),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && l_order_by.len() == r_order_by.len()
+                && l_order_by.iter().zip(r_order_by.iter()).all(|(a, b)| {
+                    a.asc == b.asc
+                        && a.nulls_first == b.nulls_first
+                        && expr_normalize_eq(&a.expr, &b.expr)
+                })
+        }
+        (Expr::WindowFunction(l), Expr::WindowFunction(r)) => {
+            let WindowFunction {
+                fun: l_fun,
+                params:
+                    WindowFunctionParams {
+                        args: l_args,
+                        window_frame: l_window_frame,
+                        partition_by: l_partition_by,
+                        order_by: l_order_by,
+                        filter: l_filter,
+                        null_treatment: l_null_treatment,
+                        distinct: l_distinct,
+                    },
+            } = l.as_ref();
+            let WindowFunction {
+                fun: r_fun,
+                params:
+                    WindowFunctionParams {
+                        args: r_args,
+                        window_frame: r_window_frame,
+                        partition_by: r_partition_by,
+                        order_by: r_order_by,
+                        filter: r_filter,
+                        null_treatment: r_null_treatment,
+                        distinct: r_distinct,
+                    },
+            } = r.as_ref();
+            l_fun == r_fun
+                && l_window_frame == r_window_frame
+                && match (l_filter, r_filter) {
+                    (Some(a), Some(b)) => expr_normalize_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && l_null_treatment == r_null_treatment
+                && l_args.len() == r_args.len()
+                && l_args
+                    .iter()
+                    .zip(r_args.iter())
+                    .all(|(a, b)| expr_normalize_eq(a, b))
+                && l_partition_by.len() == r_partition_by.len()
+                && l_partition_by
+                    .iter()
+                    .zip(r_partition_by.iter())
+                    .all(|(a, b)| expr_normalize_eq(a, b))
+                && l_order_by.len() == r_order_by.len()
+                && l_order_by.iter().zip(r_order_by.iter()).all(|(a, b)| {
+                    a.asc == b.asc
+                        && a.nulls_first == b.nulls_first
+                        && expr_normalize_eq(&a.expr, &b.expr)
+                })
+                && l_distinct == r_distinct
+        }
+        (
+            Expr::Exists(Exists {
+                subquery: l_subquery,
+                negated: l_negated,
+            }),
+            Expr::Exists(Exists {
+                subquery: r_subquery,
+                negated: r_negated,
+            }),
+        ) => l_negated == r_negated && l_subquery.normalize_eq(r_subquery),
+        (
+            Expr::InSubquery(InSubquery {
+                expr: l_expr,
+                subquery: l_subquery,
+                negated: l_negated,
+            }),
+            Expr::InSubquery(InSubquery {
+                expr: r_expr,
+                subquery: r_subquery,
+                negated: r_negated,
+            }),
+        ) => {
+            l_negated == r_negated
+                && expr_normalize_eq(l_expr, r_expr)
+                && l_subquery.normalize_eq(r_subquery)
+        }
+        (
+            Expr::SetComparison(SetComparison {
+                expr: l_expr,
+                subquery: l_subquery,
+                op: l_op,
+                quantifier: l_quantifier,
+            }),
+            Expr::SetComparison(SetComparison {
+                expr: r_expr,
+                subquery: r_subquery,
+                op: r_op,
+                quantifier: r_quantifier,
+            }),
+        ) => {
+            l_op == r_op
+                && l_quantifier == r_quantifier
+                && expr_normalize_eq(l_expr, r_expr)
+                && l_subquery.normalize_eq(r_subquery)
+        }
+        (Expr::ScalarSubquery(l_subquery), Expr::ScalarSubquery(r_subquery)) => {
+            l_subquery.normalize_eq(r_subquery)
+        }
+        (
+            Expr::GroupingSet(GroupingSet::Rollup(l_exprs)),
+            Expr::GroupingSet(GroupingSet::Rollup(r_exprs)),
+        )
+        | (
+            Expr::GroupingSet(GroupingSet::Cube(l_exprs)),
+            Expr::GroupingSet(GroupingSet::Cube(r_exprs)),
+        ) => {
+            l_exprs.len() == r_exprs.len()
+                && l_exprs
+                    .iter()
+                    .zip(r_exprs.iter())
+                    .all(|(a, b)| expr_normalize_eq(a, b))
+        }
+        (
+            Expr::GroupingSet(GroupingSet::GroupingSets(l_exprs)),
+            Expr::GroupingSet(GroupingSet::GroupingSets(r_exprs)),
+        ) => {
+            l_exprs.len() == r_exprs.len()
+                && l_exprs.iter().zip(r_exprs.iter()).all(|(a, b)| {
+                    a.len() == b.len()
+                        && a.iter().zip(b.iter()).all(|(x, y)| expr_normalize_eq(x, y))
+                })
+        }
+        (
+            Expr::InList(InList {
+                expr: l_expr,
+                list: l_list,
+                negated: l_negated,
+            }),
+            Expr::InList(InList {
+                expr: r_expr,
+                list: r_list,
+                negated: r_negated,
+            }),
+        ) => {
+            l_negated == r_negated
+                && expr_normalize_eq(l_expr, r_expr)
+                && l_list.len() == r_list.len()
+                && l_list
+                    .iter()
+                    .zip(r_list.iter())
+                    .all(|(a, b)| expr_normalize_eq(a, b))
+        }
+        (
+            Expr::Case(Case {
+                expr: l_expr,
+                when_then_expr: l_when_then_expr,
+                else_expr: l_else_expr,
+            }),
+            Expr::Case(Case {
+                expr: r_expr,
+                when_then_expr: r_when_then_expr,
+                else_expr: r_else_expr,
+            }),
+        ) => {
+            l_when_then_expr.len() == r_when_then_expr.len()
+                && l_when_then_expr.iter().zip(r_when_then_expr.iter()).all(
+                    |((lw, lt), (rw, rt))| expr_normalize_eq(lw, rw) && expr_normalize_eq(lt, rt),
+                )
+                && match (l_expr, r_expr) {
+                    (Some(le), Some(re)) => expr_normalize_eq(le, re),
+                    (None, None) => true,
+                    (_, _) => false,
+                }
+                && match (l_else_expr, r_else_expr) {
+                    (Some(le), Some(re)) => expr_normalize_eq(le, re),
+                    (None, None) => true,
+                    (_, _) => false,
+                }
+        }
+        (_, _) => left == right,
     }
 }
+// SPDX-SnippetEnd
 
 impl CSEController for ExprCSEController<'_> {
     type Node = Expr;

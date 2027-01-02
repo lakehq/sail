@@ -1552,9 +1552,9 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
                 )
                 tight_valid = spark.sql(
                     f"""
-                    SELECT CAST(
-                        named_struct('ts', TIMESTAMP_NTZ '{gap_lit}', 'mk', map(array(2, 3), named_struct('x', 7)))
-                        AS STRUCT<ts: TIMESTAMP_NTZ, mk: MAP<ARRAY<INT>, STRUCT<x: INT>>>
+                    SELECT named_struct(
+                        'ts', TIMESTAMP_NTZ '{gap_lit}',
+                        'mk', map(array(2, 3), named_struct('x', 7))
                     ) AS s
                     """
                 ).to(tight_map_key_schema)
@@ -1578,7 +1578,7 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
                     ) AS s
                     """
                 ).to(tight_map_key_schema)
-                with pytest.raises(Exception, match="cannot contain nulls"):
+                with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|cannot contain nulls"):
                     tight_invalid.collect()
 
                 tight_map_val_schema = StructType(
@@ -4673,6 +4673,46 @@ def test_nested_session_timestamp_cast_not_null_struct_validation(spark, tmp_pat
                 "FROM VALUES (0, '2024-07-15 12:34:56'), (1, 'bad') AS v(id, s)"
             ).collect()
 
+        # Non-nullable MAP keys, ARRAY elements, and MAP values reject safe STRING -> TIMESTAMP /
+        # TIMESTAMP_NTZ casts as well as nullable TIMESTAMP_NTZ -> non-nullable TIMESTAMP casts.
+        arr_str_df = spark.sql(
+            "SELECT id, CASE WHEN id = 0 THEN array('2024-07-15 12:00:00') ELSE array('bad') END AS a "
+            "FROM VALUES (0), (1) AS t(id)"
+        ).repartition(4)
+        arr_ntz_df = spark.sql(
+            "SELECT id, CASE WHEN id = 0 THEN array(TIMESTAMP_NTZ '2024-07-15 12:00:00') "
+            "ELSE array(CAST(NULL AS TIMESTAMP_NTZ)) END AS a FROM VALUES (0), (1) AS t(id)"
+        ).repartition(4)
+        map_str_df = spark.sql(
+            "SELECT id, CASE WHEN id = 0 THEN map(1, '2024-07-15 12:00:00') ELSE map(1, 'bad') END AS m "
+            "FROM VALUES (0), (1) AS t(id)"
+        ).repartition(4)
+        map_ntz_df = spark.sql(
+            "SELECT id, CASE WHEN id = 0 THEN map(1, TIMESTAMP_NTZ '2024-07-15 12:00:00') "
+            "ELSE map(1, CAST(NULL AS TIMESTAMP_NTZ)) END AS m FROM VALUES (0), (1) AS t(id)"
+        ).repartition(4)
+
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            for sql in (
+                "SELECT TRY_CAST(map('bad', 1) AS MAP<TIMESTAMP, INT>)",
+                "SELECT TRY_CAST(map('bad', 1) AS MAP<TIMESTAMP_NTZ, INT>)",
+            ):
+                with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                    spark.sql(sql).collect()
+            with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                arr_str_df.select("id", F.col("a").try_cast(ArrayType(TimestampType(), containsNull=False))).collect()
+            with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                arr_ntz_df.select("id", F.col("a").try_cast(ArrayType(TimestampType(), containsNull=False))).collect()
+            with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                map_str_df.select(
+                    "id", F.col("m").try_cast(MapType(IntegerType(), TimestampType(), valueContainsNull=False))
+                ).collect()
+            with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                map_ntz_df.select(
+                    "id", F.col("m").try_cast(MapType(IntegerType(), TimestampType(), valueContainsNull=False))
+                ).collect()
+
         # Non-nullable non-string temporal struct fields -> NOT NULL remain allowed in TRY_CAST,
         # and direct MAP<TIMESTAMP, INT> TRY_CAST remains valid.
         spark.conf.set("spark.sql.ansi.enabled", "true")
@@ -4732,3 +4772,17 @@ def test_nested_session_timestamp_cast_not_null_struct_validation(spark, tmp_pat
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
         spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+
+
+def test_cse_deep_commutative_binary_chain_linear_and_stack_safe(spark):
+    depth = 300
+    chain = " + ".join(["id", *(str(i) for i in range(1, depth + 1))])
+    expected_sum = depth * (depth + 1) // 2
+    df = spark.sql(f"SELECT ({chain}) AS c1, ({chain}) AS c2 FROM range(3)")  # noqa: S608
+    rows = [(r.c1, r.c2) for r in df.orderBy("c1").collect()]
+    assert rows == [(i + expected_sum, i + expected_sum) for i in range(3)]
+    if not is_jvm_spark():
+        plan_text = spark.sql(
+            f"EXPLAIN EXTENDED SELECT ({chain}) AS c1, ({chain}) AS c2 FROM range(3)"  # noqa: S608
+        ).first()[0]
+        assert "__common_expr" in plan_text

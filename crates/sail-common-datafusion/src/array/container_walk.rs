@@ -528,48 +528,92 @@ impl StructMatchMode {
     }
 }
 
-/// Rejects casts that narrow any matched `Struct` field (at top level or inside any Arrow
-/// container/encoding) from nullable, `DataType::Null`, missing-from-source, unpacked
-/// `Dictionary`/`RunEndEncoded` inner nulls, or a safe nullable-producing string cast
-/// (`TRY_CAST` / non-ANSI `CAST`) into a `NOT NULL` target field, matching Spark's
-/// `Cast.canAnsiCast` / `Cast.canCast` / `Cast.canTryCast` rules.
-pub fn validate_struct_cast_nullability(
+/// Rejects casts that narrow any matched `Struct` field, `List` element, or `Map` key/value
+/// (at top level or inside any Arrow container/encoding) from nullable, `DataType::Null` (for
+/// struct fields), missing-from-source, unpacked `Dictionary`/`RunEndEncoded` inner nulls, or a
+/// safe nullable-producing string cast (`TRY_CAST` / non-ANSI `CAST`) into a `NOT NULL` target
+/// slot, matching Spark's `Cast.canAnsiCast` / `Cast.canCast` / `Cast.canTryCast` rules.
+pub fn validate_nested_cast_nullability(
     source: &Field,
     target: &Field,
     safe: bool,
     struct_matching: StructMatchMode,
 ) -> Result<()> {
-    validate_struct_cast_nullability_inner(source, target, safe, struct_matching, false)
+    validate_nested_cast_nullability_inner(source, target, safe, struct_matching, false)
 }
 
-fn check_struct_field_nullability(s_child: &Field, t_child: &Field, safe: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum NestedNullabilitySlot {
+    StructField,
+    ListElement,
+    MapKey,
+    MapValue,
+}
+
+fn check_non_null_cast_field(
+    s_child: &Field,
+    t_child: &Field,
+    safe: bool,
+    slot: NestedNullabilitySlot,
+) -> Result<()> {
     if t_child.is_nullable() {
         return Ok(());
     }
     let s_leaf = crate::data_type::unwrap_dictionary_and_ree(s_child.data_type());
-    let unpacked_inner_nullable =
-        !matches!(
+    let unpacked_inner_nullable = !matches!(slot, NestedNullabilitySlot::MapKey)
+        && !matches!(
             t_child.data_type(),
             DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-        ) && crate::data_type::unpacked_values_nullable(s_child.data_type());
-    if s_child.is_nullable() || s_leaf.is_null() || unpacked_inner_nullable {
-        return datafusion_common::plan_err!(
-            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast nullable struct field '{}' to non-nullable field",
-            t_child.name()
-        );
+        )
+        && crate::data_type::unpacked_values_nullable(s_child.data_type());
+    let null_leaf_disallowed =
+        matches!(slot, NestedNullabilitySlot::StructField) && s_leaf.is_null();
+    if s_child.is_nullable() || null_leaf_disallowed || unpacked_inner_nullable {
+        return match slot {
+            NestedNullabilitySlot::StructField => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast nullable struct field '{}' to non-nullable field",
+                t_child.name()
+            ),
+            NestedNullabilitySlot::ListElement => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast nullable array element to non-nullable element"
+            ),
+            NestedNullabilitySlot::MapKey => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast nullable map key to non-nullable key"
+            ),
+            NestedNullabilitySlot::MapValue => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast nullable map value to non-nullable value"
+            ),
+        };
     }
     if safe && crate::data_type::is_nullable_string_cast(s_child.data_type(), t_child.data_type()) {
-        return datafusion_common::plan_err!(
-            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast struct field '{}' from {} to non-nullable {}",
-            t_child.name(),
-            s_child.data_type(),
-            t_child.data_type()
-        );
+        return match slot {
+            NestedNullabilitySlot::StructField => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast struct field '{}' from {} to non-nullable {}",
+                t_child.name(),
+                s_child.data_type(),
+                t_child.data_type()
+            ),
+            NestedNullabilitySlot::ListElement => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast array element from {} to non-nullable {}",
+                s_child.data_type(),
+                t_child.data_type()
+            ),
+            NestedNullabilitySlot::MapKey => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast map key from {} to non-nullable {}",
+                s_child.data_type(),
+                t_child.data_type()
+            ),
+            NestedNullabilitySlot::MapValue => datafusion_common::plan_err!(
+                "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast map value from {} to non-nullable {}",
+                s_child.data_type(),
+                t_child.data_type()
+            ),
+        };
     }
     Ok(())
 }
 
-fn validate_struct_cast_nullability_inner(
+fn validate_nested_cast_nullability_inner(
     source: &Field,
     target: &Field,
     safe: bool,
@@ -605,8 +649,13 @@ fn validate_struct_cast_nullability_inner(
                     return Ok(());
                 }
                 for (s_child, t_child) in sf.iter().zip(tf.iter()) {
-                    check_struct_field_nullability(s_child, t_child, safe)?;
-                    validate_struct_cast_nullability_inner(
+                    check_non_null_cast_field(
+                        s_child,
+                        t_child,
+                        safe,
+                        NestedNullabilitySlot::StructField,
+                    )?;
+                    validate_nested_cast_nullability_inner(
                         s_child,
                         t_child,
                         safe,
@@ -619,8 +668,13 @@ fn validate_struct_cast_nullability_inner(
                     if let Some(idx) = struct_matching.find_source_field_index(sf, t_child.name())
                         && let Some(s_child) = sf.get(idx)
                     {
-                        check_struct_field_nullability(s_child, t_child, safe)?;
-                        validate_struct_cast_nullability_inner(
+                        check_non_null_cast_field(
+                            s_child,
+                            t_child,
+                            safe,
+                            NestedNullabilitySlot::StructField,
+                        )?;
+                        validate_nested_cast_nullability_inner(
                             s_child,
                             t_child,
                             safe,
@@ -641,7 +695,8 @@ fn validate_struct_cast_nullability_inner(
             if let (Some(sf), Some(tf)) =
                 (list_element_field(s_list), list_element_field(t_list)) =>
         {
-            validate_struct_cast_nullability_inner(
+            check_non_null_cast_field(sf, tf, safe, NestedNullabilitySlot::ListElement)?;
+            validate_nested_cast_nullability_inner(
                 sf,
                 tf,
                 safe,
@@ -653,14 +708,16 @@ fn validate_struct_cast_nullability_inner(
             if let (DataType::Struct(skv), DataType::Struct(tkv)) = (se.data_type(), te.data_type())
                 && let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref())
             {
-                validate_struct_cast_nullability_inner(
+                check_non_null_cast_field(sk, tk, safe, NestedNullabilitySlot::MapKey)?;
+                validate_nested_cast_nullability_inner(
                     sk,
                     tk,
                     safe,
                     struct_matching,
                     arrow_fallback,
                 )?;
-                validate_struct_cast_nullability_inner(
+                check_non_null_cast_field(sv, tv, safe, NestedNullabilitySlot::MapValue)?;
+                validate_nested_cast_nullability_inner(
                     sv,
                     tv,
                     safe,
@@ -679,7 +736,7 @@ fn validate_struct_cast_nullability_inner(
                     .all(|((lid, _), (rid, _))| lid == rid) =>
         {
             for ((_, sc), (_, tc)) in sf.iter().zip(tf.iter()) {
-                validate_struct_cast_nullability_inner(sc, tc, safe, struct_matching, true)?;
+                validate_nested_cast_nullability_inner(sc, tc, safe, struct_matching, true)?;
             }
             Ok(())
         }
