@@ -11,6 +11,7 @@ use datafusion_expr::{
 };
 use datafusion_spark::function::math::expr_fn as math_fn;
 use half::f16;
+use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::error::generic_exec_err;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
@@ -856,13 +857,25 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
         (
             "greatest",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::greatest)),
+            F::custom(with_timestamp_ntz_coercion(|arguments| {
+                MetadataPreservingScalarUdf::wrap(
+                    datafusion::functions::core::greatest(),
+                    MetadataShape::DirectAll,
+                )
+                .call(arguments)
+            })),
         ),
         ("hex", F::unary(math_fn::hex)),
         ("hypot", F::binary(hypot)),
         (
             "least",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::least)),
+            F::custom(with_timestamp_ntz_coercion(|arguments| {
+                MetadataPreservingScalarUdf::wrap(
+                    datafusion::functions::core::least(),
+                    MetadataShape::DirectAll,
+                )
+                .call(arguments)
+            })),
         ),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),

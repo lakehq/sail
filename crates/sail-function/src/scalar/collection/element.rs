@@ -12,6 +12,7 @@ use datafusion_functions_nested::extract::ArrayElement;
 use datafusion_functions_nested::map_extract::MapExtract;
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::field_with_type_metadata;
+use sail_common_datafusion::udf::relabel_columnar_to_type;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -162,7 +163,9 @@ impl ScalarUDFImpl for CollectionElement {
                 Arc::new(Field::new("index", DataType::Int64, false)),
             ];
         }
+        let desired_return_type = args.return_field.data_type().clone();
         let result = ArrayElement::new().invoke_with_args(args)?;
+        let result = relabel_columnar_to_type(result, &desired_return_type)?;
         match result {
             ColumnarValue::Array(array) if scalar => {
                 Ok(ColumnarValue::Scalar(scalar_from_array(&array, 0)?))

@@ -14,6 +14,7 @@ use sail_common_datafusion::metadata::{
     data_type_contains_time, fields_have_same_logical_type, widen_mixed_time_arguments,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::collection::concat::Concat;
@@ -188,6 +189,14 @@ fn map_keys_expr(map: expr::Expr) -> expr::Expr {
     ScalarUDF::from(MapKeys::new()).call(vec![map])
 }
 
+fn df_map_values(map: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions_nested::map_values::map_values_udf(),
+        MetadataShape::MapValues,
+    )
+    .call(vec![map])
+}
+
 fn map_concat_diff_types_err() -> PlanError {
     PlanError::analysis(
         "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input to `map_concat` should all be the same type.",
@@ -307,7 +316,7 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (keys, values): (Vec<_>, Vec<_>) = input
         .arguments
         .iter()
-        .map(|map| (map_keys_expr(map.clone()), expr_fn::map_values(map.clone())))
+        .map(|map| (map_keys_expr(map.clone()), df_map_values(map.clone())))
         .unzip();
 
     let ansi_mode = input.function_context.plan_config.ansi_mode;
@@ -401,7 +410,7 @@ pub(super) fn list_built_in_map_functions() -> Vec<(&'static str, ScalarFunction
         ("map_from_arrays", F::custom(map_from_arrays)),
         ("map_from_entries", F::custom(map_from_entries)),
         ("map_keys", F::unary(map_keys_expr)),
-        ("map_values", F::unary(expr_fn::map_values)),
+        ("map_values", F::unary(df_map_values)),
         ("str_to_map", F::custom(str_to_map)),
     ]
 }

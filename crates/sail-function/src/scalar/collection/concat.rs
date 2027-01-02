@@ -27,7 +27,10 @@ use sail_common_datafusion::data_type::{
     data_types_have_aligned_struct_names, logical_values_nullable, unwrap_dictionary_and_ree,
 };
 use sail_common_datafusion::display::{FormatOptions, spark_f32_to_string, spark_f64_to_string};
-use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
+use sail_common_datafusion::metadata::{
+    coerce_nested_type, coerced_type_field, fields_have_same_logical_type,
+};
+use sail_common_datafusion::type_coercion::binary_type_coercion::time_coercion;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
@@ -138,18 +141,31 @@ impl ScalarUDFImpl for Concat {
         // Numeric, timestamp, and other non-string scalars are also excluded so
         // the invoke path can apply Spark-specific coercions (e.g. timestamp
         // formatting via `spark_format_timestamp_str`).
+        let arg_data_type = info.get_data_type(&arg)?;
         if matches!(
-            info.get_data_type(&arg)?,
+            arg_data_type,
             DataType::Utf8
                 | DataType::LargeUtf8
                 | DataType::Utf8View
                 | DataType::Binary
                 | DataType::LargeBinary
                 | DataType::BinaryView
-                | DataType::List(_)
-                | DataType::LargeList(_)
         ) {
             Ok(ExprSimplifyResult::Simplified(arg))
+        } else if matches!(arg_data_type, DataType::List(_) | DataType::LargeList(_)) {
+            use datafusion_expr::ExprSchemable as _;
+            let (_, arg_field) = arg.to_field(info.schema())?;
+            let expected = self.return_field_from_args(ReturnFieldArgs {
+                arg_fields: std::slice::from_ref(&arg_field),
+                scalar_arguments: &[None],
+            })?;
+            if arg_field.metadata().is_empty()
+                && fields_have_same_logical_type(arg_field.as_ref(), expected.as_ref())
+            {
+                Ok(ExprSimplifyResult::Simplified(arg))
+            } else {
+                Ok(ExprSimplifyResult::Original(vec![arg]))
+            }
         } else {
             Ok(ExprSimplifyResult::Original(vec![arg]))
         }
@@ -647,10 +663,27 @@ fn merge_list_types(left: &DataType, right: &DataType) -> Result<Option<DataType
                 Ok(Some(DataType::List(Arc::new(merged))))
             }
         }
+        (DataType::Struct(l_fields), DataType::Struct(r_fields))
+            if l_fields.len() == r_fields.len()
+                && data_types_have_aligned_struct_names(left, right) =>
+        {
+            let mut fields = Vec::with_capacity(l_fields.len());
+            for (lf, rf) in l_fields.iter().zip(r_fields.iter()) {
+                let Some(dt) = merge_list_types(lf.data_type(), rf.data_type())? else {
+                    return Ok(None);
+                };
+                let target = Field::new(lf.name(), dt, lf.is_nullable() || rf.is_nullable());
+                fields.push(Arc::new(coerced_type_field(
+                    &target,
+                    &[lf.as_ref(), rf.as_ref()],
+                )?));
+            }
+            Ok(Some(DataType::Struct(fields.into())))
+        }
         (DataType::Null, other) | (other, DataType::Null) => Ok(Some(other.clone())),
         _ if left.equals_datatype(right) && data_types_have_aligned_struct_names(left, right) => {
             Ok(Some(coerce_nested_type(left.clone(), &[left, right])?))
         }
-        _ => Ok(None),
+        _ => Ok(time_coercion(left, right)),
     }
 }

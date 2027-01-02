@@ -290,7 +290,10 @@ pub fn data_type_contains_ree_time(data_type: &DataType) -> bool {
     }
 }
 
-fn unwrap_field_time_encodings(field: &FieldRef) -> FieldRef {
+/// Unwraps `Dictionary` and `RunEndEncoded` encodings around `Time32`/`Time64` values on a
+/// [`FieldRef`] (including inside nested containers), stamping any inner `RunEndEncoded`
+/// `"SPARK::time::precision"` metadata onto the returned [`FieldRef`].
+pub fn unwrap_field_time_encodings(field: &FieldRef) -> FieldRef {
     unwrap_field_time_encodings_inner(field, true)
 }
 

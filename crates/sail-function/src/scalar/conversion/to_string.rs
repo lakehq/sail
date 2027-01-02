@@ -156,7 +156,8 @@ fn value_to_string<O: OffsetSizeTrait>(
         let unpacked = unpack_encoded_array(array)?;
         return interval_value_to_string::<O>(unpacked.as_ref(), interval);
     }
-    format_to_generic_string::<O>(array.as_ref(), options, false)
+    let field_options = options.clone().with_field(Some(field));
+    format_to_generic_string::<O>(array.as_ref(), &field_options, false)
 }
 
 fn value_to_string_view(
@@ -168,7 +169,8 @@ fn value_to_string_view(
         let unpacked = unpack_encoded_array(array)?;
         return interval_value_to_string_view(unpacked.as_ref(), interval);
     }
-    format_to_string_view(array.as_ref(), options, false)
+    let field_options = options.clone().with_field(Some(field));
+    format_to_string_view(array.as_ref(), &field_options, false)
 }
 
 fn format_to_generic_string<O: OffsetSizeTrait>(

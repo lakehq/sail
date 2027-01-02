@@ -52,11 +52,19 @@ pub fn relabel_columnar_to_type(
     }
     match value {
         ColumnarValue::Array(array) => {
-            cast_array_positionally_recursively(&array, target_type).map(ColumnarValue::Array)
+            if can_relabel_zero_copy(array.data_type(), target_type) {
+                relabel_array(&array, target_type).map(ColumnarValue::Array)
+            } else {
+                cast_array_positionally_recursively(&array, target_type).map(ColumnarValue::Array)
+            }
         }
         ColumnarValue::Scalar(scalar) => {
             let array = scalar.to_array_of_size(1)?;
-            let relabeled = cast_array_positionally_recursively(&array, target_type)?;
+            let relabeled = if can_relabel_zero_copy(array.data_type(), target_type) {
+                relabel_array(&array, target_type)?
+            } else {
+                cast_array_positionally_recursively(&array, target_type)?
+            };
             scalar_from_array(&relabeled, 0).map(ColumnarValue::Scalar)
         }
     }

@@ -1147,10 +1147,8 @@ fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Opti
     }
     let lhs = Field::new("", lhs.clone(), true);
     let rhs = Field::new("", rhs.clone(), true);
-    if !crate::uuid::contains_uuid(&lhs)
-        && !crate::uuid::contains_uuid(&rhs)
-        && !crate::metadata::contains_time_precision_metadata(&lhs)
-        && !crate::metadata::contains_time_precision_metadata(&rhs)
+    if !crate::metadata::field_has_type_metadata(&lhs)
+        && !crate::metadata::field_has_type_metadata(&rhs)
     {
         return Some(target);
     }

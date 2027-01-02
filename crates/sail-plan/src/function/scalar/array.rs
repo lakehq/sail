@@ -18,6 +18,7 @@ use sail_common_datafusion::metadata::{
     coerced_type_field, data_type_contains_time, field_has_type_metadata, field_with_type_metadata,
     widen_mixed_time_arguments,
 };
+use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_compact::ArrayCompact;
 use sail_function::scalar::array::array_from_values::ArrayFromValues;
@@ -46,6 +47,30 @@ use crate::function::datetime_utils::{
     coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, coerce_timestamp_ntz_values,
     widen_time_types,
 };
+
+fn df_array_distinct(array: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions_nested::set_ops::array_distinct_udf(),
+        MetadataShape::ListPreserveFirst,
+    )
+    .call(vec![array])
+}
+
+fn df_array_sort(array: expr::Expr, sort: expr::Expr, nulls: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions_nested::sort::array_sort_udf(),
+        MetadataShape::ListPreserveFirst,
+    )
+    .call(vec![array, sort, nulls])
+}
+
+fn df_flatten(array: expr::Expr) -> expr::Expr {
+    MetadataPreservingScalarUdf::wrap(
+        datafusion::functions_nested::flatten::flatten_udf(),
+        MetadataShape::FlattenList,
+    )
+    .call(vec![array])
+}
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
@@ -162,7 +187,7 @@ fn sort_array(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             )));
         }
     };
-    Ok(expr_fn::array_sort(array, sort, nulls))
+    Ok(df_array_sort(array, sort, nulls))
 }
 
 fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -346,11 +371,34 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context.schema,
         &function_context.plan_config.session_timezone,
     )?;
+    let tz_label = function_context.plan_config.session_timezone_label();
+    let (left, right) = widen_time_array_pair(
+        left,
+        right,
+        function_context.schema,
+        Some(tz_label.as_ref()),
+        "arrays_overlap",
+    )?;
 
-    let nullable_array_type =
-        with_list_value_nullability(&left.get_type(function_context.schema.as_ref())?, true);
-    let left = cast(left, nullable_array_type.clone());
-    let right = cast(right, nullable_array_type.clone());
+    let left_type = left.get_type(function_context.schema.as_ref())?;
+    let base_type = if list_element_field(unwrap_dictionary_and_ree(&left_type))
+        .is_some_and(|f| f.data_type().is_null())
+    {
+        right.get_type(function_context.schema.as_ref())?
+    } else {
+        left_type
+    };
+    let nullable_array_type = with_list_value_nullability(&base_type, true);
+    let left = cast_expr_preserving_structs(
+        left,
+        nullable_array_type.clone(),
+        function_context.schema.as_ref(),
+    )?;
+    let right = cast_expr_preserving_structs(
+        right,
+        nullable_array_type.clone(),
+        function_context.schema.as_ref(),
+    )?;
     let same_type_null_only_array = cast(
         make_array(vec![lit(ScalarValue::Null)]),
         nullable_array_type,
@@ -385,7 +433,11 @@ fn flatten(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
     // Convert array type to nullable version to avoid Arrow errors with non-nullable empty arrays
     let nullable_array_type = make_nullable_array_type(&array_type);
-    let nullable_array = cast(array.clone(), nullable_array_type.clone());
+    let nullable_array = cast_expr_preserving_structs(
+        array.clone(),
+        nullable_array_type.clone(),
+        function_context.schema,
+    )?;
 
     // Cast the null-only array to the nullable type to match
     let same_type_null_only_array = cast(
@@ -399,7 +451,7 @@ fn flatten(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         expr: None,
         when_then_expr: vec![(
             Box::new(not(array_has_null)),
-            Box::new(expr_fn::flatten(nullable_array)),
+            Box::new(df_flatten(nullable_array)),
         )],
         else_expr: None,
     }))
@@ -650,17 +702,31 @@ fn widen_time_array_pair(
         &[left_field.as_ref(), right_field.as_ref()],
     )?;
     let target_dt = target_field.data_type();
-    let left = if left_field.data_type() != target_dt
-        && can_cast_struct_for_coercion(left_field.data_type(), target_dt)
+    let side_target_dt = |side_field: &Field| -> DataType {
+        if fn_name == "array_intersect"
+            && let Some(elem) =
+                list_element_field(unwrap_dictionary_and_ree(side_field.data_type()))
+        {
+            let elem_nullable = elem.is_nullable()
+                || sail_common_datafusion::data_type::unpacked_values_nullable(elem.data_type());
+            with_list_value_nullability(target_dt, elem_nullable)
+        } else {
+            target_dt.clone()
+        }
+    };
+    let left_target_dt = side_target_dt(left_field.as_ref());
+    let left = if left_field.data_type() != &left_target_dt
+        && can_cast_struct_for_coercion(left_field.data_type(), &left_target_dt)
     {
-        cast_expr_preserving_structs(left, target_dt.clone(), schema.as_ref())?
+        cast_expr_preserving_structs(left, left_target_dt, schema.as_ref())?
     } else {
         left
     };
-    let right = if right_field.data_type() != target_dt
-        && can_cast_struct_for_coercion(right_field.data_type(), target_dt)
+    let right_target_dt = side_target_dt(right_field.as_ref());
+    let right = if right_field.data_type() != &right_target_dt
+        && can_cast_struct_for_coercion(right_field.data_type(), &right_target_dt)
     {
-        cast_expr_preserving_structs(right, target_dt.clone(), schema.as_ref())?
+        cast_expr_preserving_structs(right, right_target_dt, schema.as_ref())?
     } else {
         right
     };
@@ -855,42 +921,27 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
 }
 
 /// A function of an array and an element, which are cast to their common type when they mix
-/// TIMESTAMP_NTZ and TIMESTAMP values.
-fn with_array_element_timestamp_ntz_coercion<F>(
+/// TIMESTAMP_NTZ and TIMESTAMP values or distinct `TIME(p)` precisions (without string promotion).
+fn with_array_element_temporal_coercion<F>(
+    fn_name: &'static str,
     f: F,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
 where
     F: Fn(expr::Expr, expr::Expr) -> PlanResult<expr::Expr> + Send + Sync + 'static,
 {
     move |input| {
+        let schema = input.function_context.schema;
         let (array, element) = input.arguments.two()?;
         let (array, element) = coerce_timestamp_ntz_array_element(
             array,
             element,
-            input.function_context.schema,
+            schema,
             &input.function_context.plan_config.session_timezone,
         )?;
+        let tz_label = input.function_context.plan_config.session_timezone_label();
+        let (array, element) =
+            widen_time_array_element(array, element, schema, Some(tz_label.as_ref()), fn_name)?;
         f(array, element)
-    }
-}
-
-/// A function of two arrays, which are cast to their common type when their elements mix
-/// TIMESTAMP_NTZ and TIMESTAMP values.
-fn with_arrays_timestamp_ntz_coercion<F>(
-    f: F,
-) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
-where
-    F: Fn(expr::Expr, expr::Expr) -> PlanResult<expr::Expr> + Send + Sync + 'static,
-{
-    move |input| {
-        let (left, right) = input.arguments.two()?;
-        let (left, right) = coerce_timestamp_ntz_arrays(
-            left,
-            right,
-            input.function_context.schema,
-            &input.function_context.plan_config.session_timezone,
-        )?;
-        f(left, right)
     }
 }
 
@@ -922,10 +973,13 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ("array_compact", F::unary(array_compact)),
         (
             "array_contains",
-            F::custom(with_array_element_timestamp_ntz_coercion(array_contains)),
+            F::custom(with_array_element_temporal_coercion(
+                "array_contains",
+                array_contains,
+            )),
         ),
         ("array_contains_all", F::binary(array_contains_all)),
-        ("array_distinct", F::unary(expr_fn::array_distinct)),
+        ("array_distinct", F::unary(df_array_distinct)),
         (
             "array_except",
             F::custom(|input| {
@@ -956,16 +1010,33 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ("array_insert", F::custom(array_insert)),
         (
             "array_intersect",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
+            F::custom(|input| {
+                let schema = input.function_context.schema;
+                let (left, right) = input.arguments.two()?;
+                let (left, right) = coerce_timestamp_ntz_arrays(
+                    left,
+                    right,
+                    schema,
+                    &input.function_context.plan_config.session_timezone,
+                )?;
+                let tz_label = input.function_context.plan_config.session_timezone_label();
+                let (left, right) = widen_time_array_pair(
+                    left,
+                    right,
+                    schema,
+                    Some(tz_label.as_ref()),
+                    "array_intersect",
+                )?;
                 Ok(ScalarUDF::from(ArrayIntersect::new()).call(vec![left, right]))
-            })),
+            }),
         ),
         ("array_join", F::udf(ArrayToString::new())),
         ("array_max", F::udf(ArrayMax::new())),
         ("array_min", F::udf(ArrayMin::new())),
         (
             "array_position",
-            F::custom(with_array_element_timestamp_ntz_coercion(
+            F::custom(with_array_element_temporal_coercion(
+                "array_position",
                 |array, element| {
                     Ok(ScalarUDF::from(ArrayPosition::new()).call(vec![array, element]))
                 },

@@ -10,7 +10,7 @@ use datafusion::arrow::array::{
     new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{cast, take};
+use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion_common::cast::{as_large_list_array, as_list_array};
@@ -19,7 +19,9 @@ use datafusion_common::{DataFusionError, HashSet, Result, exec_err, internal_err
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
 use sail_common_datafusion::metadata::coerced_type_field;
+use sail_common_datafusion::type_coercion::binary_type_coercion::time_coercion;
 
 use crate::scalar::utils::make_scalar_function;
 
@@ -128,23 +130,91 @@ impl ScalarUDFImpl for ArrayIntersect {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        match arg_types.as_slice() {
-            [DataType::List(field), DataType::LargeList(_)] => Ok(vec![
-                DataType::LargeList(field.clone()),
-                arg_types[1].clone(),
-            ]),
-            [DataType::LargeList(_), DataType::List(field)] => Ok(vec![
-                arg_types[0].clone(),
-                DataType::LargeList(field.clone()),
-            ]),
-            _ => Ok(arg_types),
+        let arg_types = match arg_types.as_slice() {
+            [DataType::List(f1), DataType::List(f2)]
+                if f1.data_type() != f2.data_type()
+                    && let Some(common_dt) =
+                        merge_intersect_time_types(f1.data_type(), f2.data_type())? =>
+            {
+                let target = Field::new(f1.name(), common_dt, f1.is_nullable() || f2.is_nullable());
+                let merged = Arc::new(coerced_type_field(&target, &[f1.as_ref(), f2.as_ref()])?);
+                vec![DataType::List(Arc::clone(&merged)), DataType::List(merged)]
+            }
+            [
+                DataType::LargeList(f1) | DataType::List(f1),
+                DataType::LargeList(f2) | DataType::List(f2),
+            ] if matches!(
+                arg_types.as_slice(),
+                [DataType::LargeList(_), _] | [_, DataType::LargeList(_)]
+            ) =>
+            {
+                if f1.data_type() != f2.data_type()
+                    && let Some(common_dt) =
+                        merge_intersect_time_types(f1.data_type(), f2.data_type())?
+                {
+                    let target =
+                        Field::new(f1.name(), common_dt, f1.is_nullable() || f2.is_nullable());
+                    let merged =
+                        Arc::new(coerced_type_field(&target, &[f1.as_ref(), f2.as_ref()])?);
+                    return Ok(vec![
+                        DataType::LargeList(Arc::clone(&merged)),
+                        DataType::LargeList(merged),
+                    ]);
+                }
+                match arg_types.as_slice() {
+                    [DataType::List(field), right @ DataType::LargeList(_)] => {
+                        return Ok(vec![DataType::LargeList(field.clone()), right.clone()]);
+                    }
+                    [left @ DataType::LargeList(_), DataType::List(field)] => {
+                        return Ok(vec![left.clone(), DataType::LargeList(field.clone())]);
+                    }
+                    _ => arg_types,
+                }
+            }
+            _ => arg_types,
+        };
+        Ok(arg_types)
+    }
+}
+
+fn merge_intersect_time_types(left: &DataType, right: &DataType) -> Result<Option<DataType>> {
+    if let Some(dt) = time_coercion(left, right) {
+        return Ok(Some(dt));
+    }
+    match (left, right) {
+        (DataType::List(l), DataType::List(r)) => {
+            let Some(elem_dt) = merge_intersect_time_types(l.data_type(), r.data_type())? else {
+                return Ok(None);
+            };
+            let target = Field::new(l.name(), elem_dt, l.is_nullable() || r.is_nullable());
+            Ok(Some(DataType::List(Arc::new(coerced_type_field(
+                &target,
+                &[l.as_ref(), r.as_ref()],
+            )?))))
         }
+        (DataType::LargeList(l), DataType::LargeList(r)) => {
+            let Some(elem_dt) = merge_intersect_time_types(l.data_type(), r.data_type())? else {
+                return Ok(None);
+            };
+            let target = Field::new(l.name(), elem_dt, l.is_nullable() || r.is_nullable());
+            Ok(Some(DataType::LargeList(Arc::new(coerced_type_field(
+                &target,
+                &[l.as_ref(), r.as_ref()],
+            )?))))
+        }
+        _ => Ok(None),
     }
 }
 
 fn intersect_element_field(field1: &FieldRef, field2: &FieldRef) -> Result<Field> {
     let (name, data_type) = if field1.data_type().is_null() {
         (field2.name(), field2.data_type().clone())
+    } else if field2.data_type().is_null() || field1.data_type() == field2.data_type() {
+        (field1.name(), field1.data_type().clone())
+    } else if let Some(common_dt) =
+        merge_intersect_time_types(field1.data_type(), field2.data_type())?
+    {
+        (field1.name(), common_dt)
     } else {
         (field1.name(), field1.data_type().clone())
     };
@@ -303,7 +373,7 @@ fn generic_set_loop<OffsetSize: OffsetSizeTrait>(
     let final_values = if final_values.data_type() == field.data_type() {
         final_values
     } else {
-        cast(&final_values, field.data_type())?
+        cast_array_positionally_recursively(&final_values, field.data_type())?
     };
 
     let arr = GenericListArray::<OffsetSize>::try_new(
