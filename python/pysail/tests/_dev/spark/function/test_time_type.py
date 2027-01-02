@@ -7010,12 +7010,11 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
     su_ree16_1 = pa.UnionArray.from_sparse(
         pa.array([0], type=pa.int8()), [pa.array([7], type=pa.int64()), ree16_1], field_names=["i", "r"]
     )
-    ree16_su_fsl_1 = pa.RunEndEncodedArray.from_arrays(
-        pa.array([1], type=pa.int16()),
-        pa.UnionArray.from_sparse(
-            pa.array([0], type=pa.int8()), [pa.array([7], type=pa.int64()), fsl_ree16_1], field_names=["i", "f"]
-        ),
+    su_fsl_1 = pa.UnionArray.from_sparse(
+        pa.array([0], type=pa.int8()), [pa.array([7], type=pa.int64()), fsl_ree16_1], field_names=["i", "f"]
     )
+    ree16_su_fsl_1 = pa.RunEndEncodedArray.from_arrays(pa.array([1], type=pa.int16()), su_fsl_1)
+    ree32_su_fsl_1 = pa.RunEndEncodedArray.from_arrays(pa.array([1], type=pa.int32()), su_fsl_1)
     d_val = datetime.date(2024, 3, 10)
     ts_val = datetime.datetime(2024, 7, 15, 19, 34, 56, tzinfo=datetime.timezone.utc)
     st_date_null_1 = pa.StructArray.from_arrays(
@@ -7070,7 +7069,7 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
 
     n_500, n_50 = 500, 50
     p_ree_u_by_size = {}
-    for n_rows in (n_500, n_50):
+    for n_rows in (n_7k, n_500, n_50):
         p_ree_u = tmp_path / f"ree_u_fsl_{n_rows}.arrow"
         tbl_ree_u = pa.table(
             {
@@ -7087,6 +7086,20 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
                 f"plain_ree_u_fsl_reord_{n_rows}": pa.StructArray.from_arrays(
                     [
                         pa.ListArray.from_arrays(pa.array([0] + [1] * n_rows, type=pa.int32()), ree16_su_fsl_1),
+                        pa.array([2] * n_rows, type=pa.int64()),
+                    ],
+                    names=["b", "a"],
+                ),
+                f"plain_ree_u_fsl_aligned_{n_rows}": pa.StructArray.from_arrays(
+                    [
+                        pa.array([2] * n_rows, type=pa.int64()),
+                        pa.ListArray.from_arrays(pa.array([0] + [1] * n_rows, type=pa.int32()), ree16_su_fsl_1),
+                    ],
+                    names=["a", "b"],
+                ),
+                f"plain_ree32_fsl_reord_{n_rows}": pa.StructArray.from_arrays(
+                    [
+                        pa.ListArray.from_arrays(pa.array([0] + [1] * n_rows, type=pa.int32()), ree32_su_fsl_1),
                         pa.array([2] * n_rows, type=pa.int64()),
                     ],
                     names=["b", "a"],
@@ -7136,6 +7149,7 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
         spark.read.format("arrow").load(str(p_null_40k)).createOrReplaceTempView("v_null_40k")
         spark.read.format("arrow").load(str(p_concat_null_40k)).createOrReplaceTempView("v_concat_null_40k")
         spark.read.format("arrow").load(str(p_ree_dict)).createOrReplaceTempView("v_ree_dict")
+        spark.read.format("arrow").load(str(p_ree_u_by_size[n_7k])).createOrReplaceTempView("v_ree_u_7k")
         spark.read.format("arrow").load(str(p_ree_u_by_size[n_500])).createOrReplaceTempView("v_ree_u_500")
         spark.read.format("arrow").load(str(p_ree_u_by_size[n_50])).createOrReplaceTempView("v_ree_u_50")
         spark.read.format("arrow").load(str(p_small_null_ree)).createOrReplaceTempView("v_small_null_ree")
@@ -7216,6 +7230,12 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
                 "SELECT COUNT(c) FROM (SELECT plain_list_null_50 AS c FROM v_ree_u_50 UNION ALL SELECT plain_ree_u_fsl_reord_50 AS c FROM v_ree_u_50)",
                 2 * n_50,
             ),
+            # COALESCE preserves outer REE (try_type_union_resolution), so StructRename builds a
+            # 1-run Null->REE RunArray via try_new_null_array instead of expanding inner FSL(10, REE16).
+            ("SELECT COUNT(COALESCE(plain_list_null_500, plain_ree_u_fsl_reord_500)) FROM v_ree_u_500", n_500),
+            ("SELECT COUNT(COALESCE(plain_list_null_500, plain_ree_u_fsl_aligned_500)) FROM v_ree_u_500", n_500),
+            ("SELECT COUNT(COALESCE(plain_list_null_500, plain_ree32_fsl_reord_500)) FROM v_ree_u_500", n_500),
+            ("SELECT COUNT(COALESCE(plain_list_null_7000, plain_ree32_fsl_reord_7000)) FROM v_ree_u_7k", n_7k),
         ]:
             assert spark.sql(q).first()[0] == expected, q
 
@@ -7270,7 +7290,10 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
             "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_su_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_ree_su_fsl_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_ree_su_fsl_reord AS c FROM v_ree_dict)",
+            # UNION ALL (set_operation_coercion) unwraps outer Null + REE(X) -> X symmetrically, leaving
+            # SparseUnion<i, FSL(10, REE16)> whose 5,000 x 10 = 50,000 inner elements overflow Int16.
             "SELECT COUNT(c) FROM (SELECT plain_list_null_500 AS c FROM v_ree_u_500 UNION ALL SELECT plain_ree_u_fsl_reord_500 AS c FROM v_ree_u_500)",
+            "SELECT COUNT(COALESCE(plain_list_null_7000, plain_ree_u_fsl_reord_7000)) FROM v_ree_u_7k",
             "SELECT COUNT(concat(list_null, list_ree16)) FROM v_concat_null_40k",
         ]:
             with pytest.raises(Exception, match="overflows Int16"):

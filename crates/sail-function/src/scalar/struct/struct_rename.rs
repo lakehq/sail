@@ -201,11 +201,11 @@ fn rename_positionally(
             if !prepare_for_cast && src == dst {
                 return Ok(Some(Arc::clone(child)));
             }
+            if src.is_null() && !matches!(dst, DataType::RunEndEncoded(_, v) if !v.is_nullable()) {
+                return Ok(Some(try_new_null_array(dst, child.len())?));
+            }
             if is_walkable_rename_pair(src, dst) {
                 return Ok(None);
-            }
-            if src.is_null() {
-                return Ok(Some(try_new_null_array(dst, child.len())?));
             }
             if src == dst {
                 if prepare_for_cast && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
