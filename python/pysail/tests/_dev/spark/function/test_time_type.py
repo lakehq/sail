@@ -7000,6 +7000,39 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
         ],
         names=["b", "a"],
     )
+    ree16_1 = pa.RunEndEncodedArray.from_arrays(pa.array([1], type=pa.int16()), pa.array([42], type=pa.int64()))
+    du_ree16_1 = pa.UnionArray.from_dense(
+        pa.array([0], type=pa.int8()),
+        pa.array([0], type=pa.int32()),
+        [ree16_1, pa.array([], type=pa.int64())],
+        field_names=["r", "i"],
+    )
+    su_ree16_1 = pa.UnionArray.from_sparse(
+        pa.array([0], type=pa.int8()), [pa.array([7], type=pa.int64()), ree16_1], field_names=["i", "r"]
+    )
+    ree16_su_fsl_1 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], type=pa.int16()),
+        pa.UnionArray.from_sparse(
+            pa.array([0], type=pa.int8()), [pa.array([7], type=pa.int64()), fsl_ree16_1], field_names=["i", "f"]
+        ),
+    )
+    d_val = datetime.date(2024, 3, 10)
+    ts_val = datetime.datetime(2024, 7, 15, 19, 34, 56, tzinfo=datetime.timezone.utc)
+    st_date_null_1 = pa.StructArray.from_arrays(
+        [
+            pa.array([d_val], type=pa.date32()),
+            pa.ListArray.from_arrays(pa.array([0, 10], type=pa.int32()), pa.array([None] * 10, type=pa.null())),
+        ],
+        names=["d", "b"],
+    )
+    list_null_7k = pa.ListArray.from_arrays(
+        pa.array([i * 10 for i in range(n_7k + 1)], type=pa.int32()), pa.array([None] * (n_7k * 10), type=pa.null())
+    )
+    ts_la_7k = pa.array([ts_val] * n_7k, type=pa.timestamp("us", tz="America/Los_Angeles"))
+    list_fsl_7k = pa.ListArray.from_arrays(pa.array([0] + [1] * n_7k, type=pa.int32()), fsl_ree16_1)
+    list_du_7k = pa.ListArray.from_arrays(pa.array([0] + [1] * n_7k, type=pa.int32()), du_ree16_1)
+    list_su_7k = pa.ListArray.from_arrays(pa.array([0] + [1] * n_7k, type=pa.int32()), su_ree16_1)
+    list_ree_su_fsl_7k = pa.ListArray.from_arrays(pa.array([0] + [1] * n_7k, type=pa.int32()), ree16_su_fsl_1)
     p_ree_dict = tmp_path / "ree16_dict_and_null.arrow"
     tbl_ree_dict = pa.table(
         {
@@ -7020,10 +7053,49 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
             ),
             "plain_st_ree16_reord": plain_st_ree16_reord,
             "plain_fsl_ree16_reord": plain_fsl_ree16_reord,
+            "plain_list_null_7k": list_null_7k,
+            "plain_list_fsl_7k": list_fsl_7k,
+            "dict_date_null_7k": pa.DictionaryArray.from_arrays(pa.array([0] * n_7k, type=pa.int8()), st_date_null_1),
+            "plain_date_null_7k": pa.StructArray.from_arrays(
+                [pa.array([d_val] * n_7k, type=pa.date32()), list_null_7k], names=["d", "b"]
+            ),
+            "ts_fsl_reord": pa.StructArray.from_arrays([list_fsl_7k, ts_la_7k], names=["b", "d"]),
+            "ts_du_reord": pa.StructArray.from_arrays([list_du_7k, ts_la_7k], names=["b", "d"]),
+            "ts_su_reord": pa.StructArray.from_arrays([list_su_7k, ts_la_7k], names=["b", "d"]),
+            "ts_ree_su_fsl_reord": pa.StructArray.from_arrays([list_ree_su_fsl_7k, ts_la_7k], names=["b", "d"]),
         }
     )
     with pa_ipc.new_file(str(p_ree_dict), tbl_ree_dict.schema) as writer:
         writer.write_table(tbl_ree_dict)
+
+    n_500, n_50 = 500, 50
+    p_ree_u_by_size = {}
+    for n_rows in (n_500, n_50):
+        p_ree_u = tmp_path / f"ree_u_fsl_{n_rows}.arrow"
+        tbl_ree_u = pa.table(
+            {
+                f"plain_list_null_{n_rows}": pa.StructArray.from_arrays(
+                    [
+                        pa.array([1] * n_rows, type=pa.int32()),
+                        pa.ListArray.from_arrays(
+                            pa.array([i * 10 for i in range(n_rows + 1)], type=pa.int32()),
+                            pa.array([None] * (n_rows * 10), type=pa.null()),
+                        ),
+                    ],
+                    names=["a", "b"],
+                ),
+                f"plain_ree_u_fsl_reord_{n_rows}": pa.StructArray.from_arrays(
+                    [
+                        pa.ListArray.from_arrays(pa.array([0] + [1] * n_rows, type=pa.int32()), ree16_su_fsl_1),
+                        pa.array([2] * n_rows, type=pa.int64()),
+                    ],
+                    names=["b", "a"],
+                ),
+            }
+        )
+        with pa_ipc.new_file(str(p_ree_u), tbl_ree_u.schema) as writer:
+            writer.write_table(tbl_ree_u)
+        p_ree_u_by_size[n_rows] = p_ree_u
 
     n_10 = 10
     p_small_null_ree = tmp_path / "small_null_ree_10.arrow"
@@ -7064,6 +7136,8 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
         spark.read.format("arrow").load(str(p_null_40k)).createOrReplaceTempView("v_null_40k")
         spark.read.format("arrow").load(str(p_concat_null_40k)).createOrReplaceTempView("v_concat_null_40k")
         spark.read.format("arrow").load(str(p_ree_dict)).createOrReplaceTempView("v_ree_dict")
+        spark.read.format("arrow").load(str(p_ree_u_by_size[n_500])).createOrReplaceTempView("v_ree_u_500")
+        spark.read.format("arrow").load(str(p_ree_u_by_size[n_50])).createOrReplaceTempView("v_ree_u_50")
         spark.read.format("arrow").load(str(p_small_null_ree)).createOrReplaceTempView("v_small_null_ree")
 
         for q, expected in [
@@ -7138,6 +7212,10 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
                 "SELECT COUNT(c) FROM (SELECT dict_list_null_10 AS c FROM v_small_null_ree UNION ALL SELECT plain_st_ree16_reord_10 AS c FROM v_small_null_ree)",
                 2 * n_10,
             ),
+            (
+                "SELECT COUNT(c) FROM (SELECT plain_list_null_50 AS c FROM v_ree_u_50 UNION ALL SELECT plain_ree_u_fsl_reord_50 AS c FROM v_ree_u_50)",
+                2 * n_50,
+            ),
         ]:
             assert spark.sql(q).first()[0] == expected, q
 
@@ -7181,6 +7259,18 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
             "SELECT COUNT(c) FROM (SELECT dict_list_null_7k AS c FROM v_ree_dict UNION ALL SELECT plain_st_ree16_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(CASE WHEN flag THEN dict_list_null_7k ELSE plain_fsl_ree16_reord END) FROM v_ree_dict",
             "SELECT COUNT(c) FROM (SELECT dict_list_null_7k AS c FROM v_ree_dict UNION ALL SELECT plain_fsl_ree16_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_list_null_7k AS c FROM v_ree_dict UNION ALL SELECT plain_list_fsl_7k AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT dict_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_fsl_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT dict_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_fsl_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_fsl_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_fsl_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_du_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_du_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_su_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_su_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_ree_su_fsl_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_ree_su_fsl_reord AS c FROM v_ree_dict)",
+            "SELECT COUNT(c) FROM (SELECT plain_list_null_500 AS c FROM v_ree_u_500 UNION ALL SELECT plain_ree_u_fsl_reord_500 AS c FROM v_ree_u_500)",
             "SELECT COUNT(concat(list_null, list_ree16)) FROM v_concat_null_40k",
         ]:
             with pytest.raises(Exception, match="overflows Int16"):

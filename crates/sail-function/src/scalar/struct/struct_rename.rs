@@ -241,6 +241,29 @@ fn data_type_contains_struct(dt: &DataType) -> bool {
     }
 }
 
+fn has_null_to_ree_pair(from: &DataType, to: &DataType) -> bool {
+    match (from, to) {
+        (DataType::Dictionary(_, a), DataType::Dictionary(_, b)) => has_null_to_ree_pair(a, b),
+        (DataType::RunEndEncoded(_, a), DataType::RunEndEncoded(_, b)) => {
+            has_null_to_ree_pair(a.data_type(), b.data_type())
+        }
+        (DataType::Dictionary(_, a), b) => has_null_to_ree_pair(a, b),
+        (DataType::RunEndEncoded(_, a), b) => has_null_to_ree_pair(a.data_type(), b),
+        (DataType::Null, dst) => null_array_contains_run_end_encoded(dst),
+        (a, DataType::Dictionary(_, b)) => has_null_to_ree_pair(a, b),
+        (a, DataType::RunEndEncoded(_, b)) => has_null_to_ree_pair(a, b.data_type()),
+        (DataType::Union(a, am), DataType::Union(b, bm)) if am == bm && a.len() == b.len() => {
+            a.iter().zip(b.iter()).any(|((ta, fa), (tb, fb))| {
+                ta == tb && has_null_to_ree_pair(fa.data_type(), fb.data_type())
+            })
+        }
+        (a, b) => match (list_element_field(a), list_element_field(b)) {
+            (Some(fa), Some(fb)) => has_null_to_ree_pair(fa.data_type(), fb.data_type()),
+            _ => false,
+        },
+    }
+}
+
 fn all_nested_structs_native_castable(
     from: &DataType,
     to: &DataType,
@@ -262,6 +285,7 @@ fn all_nested_structs_native_castable(
         return false;
     }
     match (from, to) {
+        (DataType::Null, to) if null_array_contains_run_end_encoded(to) => false,
         (DataType::Struct(a), DataType::Struct(b)) => {
             if !allow_reorder_by_name || struct_names_aligned_and_unique(a, b) {
                 struct_names_aligned_and_unique(a, b)
@@ -319,6 +343,18 @@ fn all_nested_structs_native_castable(
                     )
             }
         }
+        (DataType::Union(a, am), DataType::Union(b, bm)) => {
+            am == bm
+                && a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|((tid_a, fa), (tid_b, fb))| {
+                    tid_a == tid_b
+                        && all_nested_structs_native_castable(
+                            fa.data_type(),
+                            fb.data_type(),
+                            allow_reorder_by_name,
+                        )
+                })
+        }
         _ => true,
     }
 }
@@ -326,16 +362,20 @@ fn all_nested_structs_native_castable(
 /// Returns `true` when every `Struct` pair at matching nesting positions has identical,
 /// unique field names (and neither side introduces a `Struct` where the other does not).
 pub fn all_nested_structs_aligned_and_unique(from: &DataType, to: &DataType) -> bool {
-    (!data_type_contains_struct(from) && !data_type_contains_struct(to))
-        || all_nested_structs_native_castable(from, to, false)
+    if !data_type_contains_struct(from) && !data_type_contains_struct(to) {
+        return !has_null_to_ree_pair(from, to);
+    }
+    all_nested_structs_native_castable(from, to, false)
 }
 
 /// Returns `true` when Arrow's native name-based `cast` can coerce `from` to `to` directly without
 /// `StructRename` (i.e. every `Struct` pair shares the exact same unique field name set, whether
 /// aligned or reordered).
 pub fn all_nested_structs_coercible_by_name(from: &DataType, to: &DataType) -> bool {
-    (!data_type_contains_struct(from) && !data_type_contains_struct(to))
-        || all_nested_structs_native_castable(from, to, true)
+    if !data_type_contains_struct(from) && !data_type_contains_struct(to) {
+        return !has_null_to_ree_pair(from, to);
+    }
+    all_nested_structs_native_castable(from, to, true)
 }
 
 /// Replaces duplicate struct field names at any nesting level with temporary unique positional
