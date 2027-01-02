@@ -6,12 +6,13 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, FixedSizeListArray,
     GenericListArray, GenericListViewArray, Int32Array, MapArray, OffsetSizeTrait, PrimitiveArray,
     RunArray, StructArray, UnionArray, downcast_dictionary_array, make_array, new_empty_array,
+    new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{CastOptions, cast_with_options, take};
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Field, FieldRef,
-    RunEndIndexType,
+    RunEndIndexType, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result, ScalarValue};
@@ -547,10 +548,27 @@ pub(crate) fn make_take_safe(
         return Ok(Arc::clone(array));
     }
     match array.data_type() {
-        DataType::RunEndEncoded(_, _) => {
-            let unpacked = unpack_encoded_array(array)?;
-            make_take_safe(&unpacked, has_null_indices, take_len)
-        }
+        DataType::RunEndEncoded(src_re, src_v) => dispatch_run_end!(src_re.data_type(), |K| {
+            let run_array = array
+                .as_any()
+                .downcast_ref::<RunArray<K>>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast RunArray".to_string())
+                })?;
+            if run_array.is_empty() {
+                let empty_values = new_empty_array(src_v.data_type());
+                return make_take_safe(&empty_values, has_null_indices, take_len);
+            }
+            let active_values = run_array.values_slice();
+            let safe_values = make_take_safe(
+                &active_values,
+                has_null_indices,
+                run_array.len().max(take_len),
+            )?;
+            let (_, indices) = scan_run_array_runs(run_array, None, true)?;
+            let idx_array = Int32Array::from(indices.unwrap_or_default());
+            Ok(take(safe_values.as_ref(), &idx_array, None)?)
+        }),
         DataType::Dictionary(k, _) => dispatch_dict_key!(k.as_ref(), |K| {
             let dict = array
                 .as_any()
@@ -692,6 +710,77 @@ pub(crate) fn rebuild_dictionary_keys<K: ArrowDictionaryKeyType>(
             )?))
         })
     }
+}
+
+fn validate_new_null_array(data_type: &DataType, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    match data_type {
+        DataType::RunEndEncoded(r, v) => {
+            let fits = match r.data_type() {
+                DataType::Int16 => i16::try_from(len).is_ok(),
+                DataType::Int32 => i32::try_from(len).is_ok(),
+                DataType::Int64 => i64::try_from(len).is_ok(),
+                _ => false,
+            };
+            if !fits {
+                return Err(ArrowError::CastError(format!(
+                    "RunEndEncoded run end {len} overflows {}",
+                    r.data_type()
+                ))
+                .into());
+            }
+            validate_new_null_array(v.data_type(), 1)
+        }
+        DataType::Union(fields, mode) => {
+            if fields.is_empty() || (*mode == UnionMode::Dense && i32::try_from(len).is_err()) {
+                return Err(ArrowError::CastError(format!(
+                    "Cannot construct null array of length {len} for {data_type}"
+                ))
+                .into());
+            }
+            for (idx, (_, f)) in fields.iter().enumerate() {
+                if idx == 0 || *mode == UnionMode::Sparse {
+                    validate_new_null_array(f.data_type(), len)?;
+                }
+            }
+            Ok(())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .try_for_each(|f| validate_new_null_array(f.data_type(), len)),
+        DataType::FixedSizeList(f, list_len) => {
+            let child_len = usize::try_from(*list_len)
+                .ok()
+                .and_then(|n| n.checked_mul(len))
+                .ok_or_else(|| {
+                    ArrowError::CastError(format!(
+                        "FixedSizeList({list_len}) null array length {len} overflows"
+                    ))
+                })?;
+            validate_new_null_array(f.data_type(), child_len)
+        }
+        DataType::FixedSizeBinary(w) if *w < 0 => Err(ArrowError::CastError(format!(
+            "Cannot construct null array for {data_type}"
+        ))
+        .into()),
+        DataType::Dictionary(k, _) if k.primitive_width().is_none() => {
+            Err(ArrowError::CastError(format!("Unsupported Dictionary key type: {k}")).into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Fallible wrapper around `arrow::array::new_null_array` that checks run-end capacity and
+/// container invariants before delegating, returning an `ArrowError::CastError` instead of
+/// panicking.
+pub fn try_new_null_array(data_type: &DataType, len: usize) -> Result<ArrayRef> {
+    if len == 0 {
+        return Ok(new_empty_array(data_type));
+    }
+    validate_new_null_array(data_type, len)?;
+    Ok(new_null_array(data_type, len))
 }
 
 /// Peels outer `Dictionary` and `RunEndEncoded` wrappers from a `ScalarValue`.

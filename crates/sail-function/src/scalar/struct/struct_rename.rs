@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, new_empty_array, new_null_array};
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UnionFields};
 use datafusion::arrow::util::display::FormatOptions;
@@ -16,6 +16,7 @@ use datafusion_expr::{
 use sail_common_datafusion::array::container_walk::{
     StructMatchMode, WalkConfig, mask_inactive_slots, walk_arrow_array,
 };
+use sail_common_datafusion::array::encoding::try_new_null_array;
 use sail_common_datafusion::data_type::{
     has_unique_field_names, list_element_field, struct_names_aligned_and_unique,
     struct_names_same_unique_set, unwrap_dictionary_and_ree,
@@ -200,15 +201,11 @@ fn rename_positionally(
             if !prepare_for_cast && src == dst {
                 return Ok(Some(Arc::clone(child)));
             }
-            if src.is_null() {
-                return Ok(Some(if child.is_empty() {
-                    new_empty_array(dst)
-                } else {
-                    new_null_array(dst, child.len())
-                }));
-            }
             if is_walkable_rename_pair(src, dst) {
                 return Ok(None);
+            }
+            if src.is_null() {
+                return Ok(Some(try_new_null_array(dst, child.len())?));
             }
             if src == dst {
                 if prepare_for_cast && let Some(active) = active_mask.filter(|n| n.null_count() > 0)

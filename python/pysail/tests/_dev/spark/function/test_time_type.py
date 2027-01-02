@@ -6729,7 +6729,7 @@ def test_encoded_map_key_small_ree_nullif_and_listview_regressions(spark, tmp_pa
 
 @pytest.mark.spark(
     skip_if_jvm=True,
-    reason="Covers duplicate-field struct REE16 take safety, sparse/unreferenced REE16 re-wrapping, masked NULL inner spans, and 7k NULL UNION ALL encoded columns",
+    reason="Covers duplicate-field struct REE16 take safety, sparse/unreferenced REE16 re-wrapping, masked NULL inner spans, REE16(Dict) single-layer unpack, Null->REE16 fallible overflow, and NULL UNION ALL encoded columns",
 )
 def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_path):
     orig_tz = spark.conf.get("spark.sql.session.timeZone")
@@ -6913,24 +6913,73 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
     with pa_ipc.new_file(str(p_8k_masked), tbl_8k_masked.schema) as writer:
         writer.write_table(tbl_8k_masked)
 
-    # 4. 7,000-row SELECT NULL AS c UNION ALL SELECT d_map5 / ree_map5 / d_list5 / ree_list5 AS c.
-    map5 = pa.MapArray.from_arrays(
-        pa.array([0, 5, 10], type=pa.int32()), pa.array([1, 2, 3, 4, 5, 1, 2, 3, 4, 5], type=pa.int64()), ree16_10
-    )
-    list5 = pa.ListArray.from_arrays(pa.array([0, 5, 10], type=pa.int32()), ree16_10)
-    keys_7k = pa.array([i % 2 for i in range(n_7k)], type=pa.int8())
-    ends_7k = pa.array([3_500, n_7k], type=pa.int32())
-    p_7k_union = tmp_path / "union_null_7k.arrow"
-    tbl_7k_union = pa.table(
+    # 4. NULL UNION ALL encoded (ree16, d_list, d_st + 40k NULL batch), Dict/REE32(Struct<List<REE16(Dict)>>) k=5/50,
+    #    and 7k x 10 Dict(Struct<List<REE16(Null)>>) overflow error (zero worker panic).
+    p_union_null = tmp_path / "union_null_encoded.arrow"
+    tbl_union_null = pa.table(
         {
-            "d_map5": pa.DictionaryArray.from_arrays(keys_7k, map5),
-            "ree_map5": pa.RunEndEncodedArray.from_arrays(ends_7k, map5),
-            "d_list5": pa.DictionaryArray.from_arrays(keys_7k, list5),
-            "ree_list5": pa.RunEndEncodedArray.from_arrays(ends_7k, list5),
+            "ree16_i64": pa.RunEndEncodedArray.from_arrays(
+                pa.array([2, 4], type=pa.int16()), pa.array([10, 20], type=pa.int64())
+            ),
+            "d_list": pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, 0, 1], type=pa.int8()),
+                pa.ListArray.from_arrays(pa.array([0, 2, 3], type=pa.int32()), pa.array([3, 1, 2], type=pa.int64())),
+            ),
+            "d_st": pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, 0, 1], type=pa.int8()),
+                pa.StructArray.from_arrays([pa.array([10, 20], type=pa.int64())], names=["k"]),
+            ),
         }
     )
-    with pa_ipc.new_file(str(p_7k_union), tbl_7k_union.schema) as writer:
-        writer.write_table(tbl_7k_union)
+    with pa_ipc.new_file(str(p_union_null), tbl_union_null.schema) as writer:
+        writer.write_table(tbl_union_null)
+
+    p_null_40k = tmp_path / "null_40k.arrow"
+    tbl_null_40k = pa.table({"c": pa.array([None] * 40_000, type=pa.null())})
+    with pa_ipc.new_file(str(p_null_40k), tbl_null_40k.schema) as writer:
+        writer.write_table(tbl_null_40k)
+
+    ree16_dict_10 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([5, 10], type=pa.int16()),
+        pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), pa.array([100, 200], type=pa.int64())),
+    )
+    list_rd_vals = pa.ListArray.from_arrays(pa.array([0, 10, 10], type=pa.int32()), ree16_dict_10)
+    st_rd_vals = pa.StructArray.from_arrays([pa.array([1, 2], type=pa.int32()), list_rd_vals], names=["a", "b"])
+    plain_rd_list = pa.ListArray.from_arrays(pa.array([0] + [10] * n_7k, type=pa.int32()), ree16_dict_10)
+    plain_rd_reord = pa.StructArray.from_arrays(
+        [plain_rd_list, pa.array([1] * n_7k, type=pa.int64())], names=["b", "a"]
+    )
+    ree16_null_10 = pa.RunEndEncodedArray.from_arrays(pa.array([10], type=pa.int16()), pa.array([None], type=pa.null()))
+    st_null_vals = pa.StructArray.from_arrays(
+        [pa.array([1], type=pa.int32()), pa.ListArray.from_arrays(pa.array([0, 10], type=pa.int32()), ree16_null_10)],
+        names=["a", "b"],
+    )
+    plain_null_reord = pa.StructArray.from_arrays(
+        [
+            pa.ListArray.from_arrays(pa.array([0] + [10] * n_7k, type=pa.int32()), ree16_null_10),
+            pa.array([1] * n_7k, type=pa.int64()),
+        ],
+        names=["b", "a"],
+    )
+    p_ree_dict = tmp_path / "ree16_dict_and_null.arrow"
+    tbl_ree_dict = pa.table(
+        {
+            "flag": pa.array([i % 2 == 0 for i in range(n_7k)], type=pa.bool_()),
+            "dict_rd_5": pa.DictionaryArray.from_arrays(
+                pa.array([0 if i < 5 else 1 for i in range(n_7k)], type=pa.int8()), st_rd_vals
+            ),
+            "ree32_rd_5": pa.RunEndEncodedArray.from_arrays(pa.array([5, n_7k], type=pa.int32()), st_rd_vals),
+            "dict_rd_50": pa.DictionaryArray.from_arrays(
+                pa.array([0 if i < 50 else 1 for i in range(n_7k)], type=pa.int8()), st_rd_vals
+            ),
+            "ree32_rd_50": pa.RunEndEncodedArray.from_arrays(pa.array([50, n_7k], type=pa.int32()), st_rd_vals),
+            "plain_rd_reord": plain_rd_reord,
+            "dict_null_overflow": pa.DictionaryArray.from_arrays(pa.array([0] * n_7k, type=pa.int8()), st_null_vals),
+            "plain_null_reord": plain_null_reord,
+        }
+    )
+    with pa_ipc.new_file(str(p_ree_dict), tbl_ree_dict.schema) as writer:
+        writer.write_table(tbl_ree_dict)
 
     try:
         spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
@@ -6940,7 +6989,9 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
         spark.read.format("arrow").load(str(p_skew)).createOrReplaceTempView("v_skew")
         spark.read.format("arrow").load(str(p_sparse)).createOrReplaceTempView("v_sparse")
         spark.read.format("arrow").load(str(p_8k_masked)).createOrReplaceTempView("v_8k_masked")
-        spark.read.format("arrow").load(str(p_7k_union)).createOrReplaceTempView("v_7k_union")
+        spark.read.format("arrow").load(str(p_union_null)).createOrReplaceTempView("v_union_null")
+        spark.read.format("arrow").load(str(p_null_40k)).createOrReplaceTempView("v_null_40k")
+        spark.read.format("arrow").load(str(p_ree_dict)).createOrReplaceTempView("v_ree_dict")
 
         for q, expected in [
             ("SELECT COUNT(CAST(dict_dup AS STRUCT<f1: ARRAY<BIGINT>, f2: ARRAY<BIGINT>>)) FROM v_dup_500", 500),
@@ -6969,12 +7020,75 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
             ("SELECT COUNT(COALESCE(d_ll_ntz, d_ll_ts)) FROM v_8k_masked", n_8k),
             ("SELECT COUNT(COALESCE(d_llv_ntz, d_llv_ts)) FROM v_8k_masked", n_8k),
             ("SELECT COUNT(COALESCE(d_lm_ntz, d_lm_ts)) FROM v_8k_masked", n_8k),
-            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT d_map5 AS c FROM v_7k_union)", n_7k),
-            ("SELECT COUNT(c) FROM (SELECT d_map5 AS c FROM v_7k_union UNION ALL SELECT NULL AS c)", n_7k),
-            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT ree_map5 AS c FROM v_7k_union)", n_7k),
-            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT d_list5 AS c FROM v_7k_union)", n_7k),
-            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT ree_list5 AS c FROM v_7k_union)", n_7k),
+            ("SELECT SUM(c.k) FROM (SELECT d_st AS c FROM v_union_null UNION ALL SELECT NULL AS c)", 60),
+            (
+                "SELECT typeof(c) FROM (SELECT d_st AS c FROM v_union_null UNION ALL SELECT NULL AS c) LIMIT 1",
+                "struct<k:bigint>",
+            ),
+            (
+                "SELECT typeof(c) FROM (SELECT ree16_i64 AS c FROM v_union_null UNION ALL SELECT NULL AS c) LIMIT 1",
+                "bigint",
+            ),
+            ("SELECT COUNT(CASE WHEN flag THEN dict_rd_5 ELSE plain_rd_reord END) FROM v_ree_dict", n_7k),
+            ("SELECT COUNT(CASE WHEN flag THEN ree32_rd_5 ELSE plain_rd_reord END) FROM v_ree_dict", n_7k),
+            ("SELECT COUNT(CASE WHEN flag THEN dict_rd_50 ELSE plain_rd_reord END) FROM v_ree_dict", n_7k),
+            ("SELECT COUNT(CASE WHEN flag THEN ree32_rd_50 ELSE plain_rd_reord END) FROM v_ree_dict", n_7k),
+            (
+                "SELECT COUNT(c) FROM (SELECT dict_rd_5 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
+                2 * n_7k,
+            ),
+            (
+                "SELECT COUNT(c) FROM (SELECT ree32_rd_5 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
+                2 * n_7k,
+            ),
+            (
+                "SELECT COUNT(c) FROM (SELECT dict_rd_50 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
+                2 * n_7k,
+            ),
+            (
+                "SELECT COUNT(c) FROM (SELECT ree32_rd_50 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
+                2 * n_7k,
+            ),
         ]:
             assert spark.sql(q).first()[0] == expected, q
+
+        assert tuple(
+            spark.sql(
+                "SELECT COUNT(*), COUNT(c) FROM (SELECT ree16_i64 AS c FROM v_union_null UNION ALL SELECT c FROM v_null_40k)"
+            ).first()
+        ) == (40_004, 4)
+        assert tuple(
+            spark.sql(
+                "SELECT COUNT(*), COUNT(c) FROM (SELECT c FROM v_null_40k UNION ALL SELECT ree16_i64 AS c FROM v_union_null)"
+            ).first()
+        ) == (40_004, 4)
+
+        assert [
+            r[0]
+            for r in spark.sql(
+                "SELECT c FROM (SELECT ree16_i64 AS c FROM v_union_null UNION ALL SELECT NULL AS c) ORDER BY c NULLS LAST"
+            ).collect()
+        ] == [10, 10, 20, 20, None]
+        assert sorted(
+            (r[0], r[1])
+            for r in spark.sql(
+                "SELECT c, COUNT(*) FROM (SELECT ree16_i64 AS c FROM v_union_null UNION ALL SELECT NULL AS c) GROUP BY c"
+            ).collect()
+            if r[0] is not None
+        ) == [(10, 2), (20, 2)]
+        assert [
+            r[0]
+            for r in spark.sql(
+                "SELECT c FROM (SELECT d_list AS c FROM v_union_null UNION ALL SELECT NULL AS c) ORDER BY c NULLS LAST"
+            ).collect()
+        ] == [[2], [2], [3, 1], [3, 1], None]
+
+        for err_q in [
+            "SELECT COUNT(CASE WHEN flag THEN dict_null_overflow ELSE plain_null_reord END) FROM v_ree_dict",
+            "SELECT COUNT(c) FROM (SELECT dict_null_overflow AS c FROM v_ree_dict UNION ALL SELECT plain_null_reord AS c FROM v_ree_dict)",
+        ]:
+            with pytest.raises(Exception, match="overflows Int16"):
+                spark.sql(err_q).collect()
+        assert spark.sql("SELECT 1").first()[0] == 1
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)

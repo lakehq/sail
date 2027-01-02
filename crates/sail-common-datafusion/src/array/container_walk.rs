@@ -7,7 +7,7 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, FixedSizeListArray,
     GenericListArray, GenericListViewArray, Int32Array, MapArray, NullBufferBuilder,
     OffsetSizeTrait, PrimitiveArray, RunArray, StructArray, UInt64Array, UnionArray,
-    downcast_dictionary_array, make_array, new_empty_array, new_null_array,
+    downcast_dictionary_array, make_array, new_empty_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{CastOptions, cast_with_options, concat, interleave, take};
@@ -23,7 +23,7 @@ use sail_common::datetime::calendar::{MILLIS_PER_DAY, unit_rank, unit_scale_fact
 use crate::array::encoding::{
     active_dictionary_mask, build_identity_dictionary_typed, build_run_array_for_end_type,
     dispatch_dict_key, dispatch_run_end, make_take_safe, rebuild_dictionary_keys,
-    scan_run_array_runs, target_needs_narrow_ree_for_take,
+    scan_run_array_runs, target_needs_narrow_ree_for_take, try_new_null_array,
 };
 use crate::array::placeholder::placeholder_array;
 use crate::array::relabel::relabel_array;
@@ -778,6 +778,36 @@ where
                 other => Err(DataFusionError::Internal(format!("Not a DictionaryArray: {other}"))),
             }
         }
+        (DataType::RunEndEncoded(src_re, _), dst) => {
+            let preserve_dst = match dst {
+                DataType::RunEndEncoded(dst_re, dst_v) => Some((dst_re, dst_v)),
+                _ => None,
+            };
+            dispatch_run_end!(src_re.data_type(), |K| {
+                walk_run_array::<K, _>(
+                    array,
+                    source_field,
+                    target_field,
+                    preserve_dst,
+                    active_mask,
+                    cfg,
+                    leaf_fn,
+                )
+            })
+        }
+        (_, DataType::RunEndEncoded(dst_re, dst_v)) => {
+            let owned_target = merge_outer_field_metadata(target_field, dst_v.as_ref());
+            let val_target = owned_target.as_ref().unwrap_or(dst_v.as_ref());
+            let mut values =
+                walk_arrow_array(array, source_field, val_target, active_mask, cfg, leaf_fn)?;
+            if !dst_v.is_nullable()
+                && let Some(vn) = values.logical_nulls().filter(|n| n.null_count() > 0)
+                && active_mask.is_some_and(|mask| mask.contains(&vn))
+            {
+                values = fill_nulls_with_placeholder(values)?;
+            }
+            build_run_array_for_end_type(None, &values, target_field.data_type(), dst_re, dst_v)
+        }
         (DataType::Dictionary(_, sv), dst) => {
             downcast_dictionary_array! {
                 array => {
@@ -789,7 +819,6 @@ where
                         .with_metadata(source_field.metadata().clone());
                     let has_null_keys = array.keys().null_count() > 0;
                     let can_transform_values_first = array.values().len() < array.len()
-                        && !matches!(dst, DataType::RunEndEncoded(_, _))
                         && (!has_null_keys || can_take_null_indices(dst))
                         && !target_needs_narrow_ree_for_take(
                             dst,
@@ -847,23 +876,6 @@ where
                 other => Err(DataFusionError::Internal(format!("Not a DictionaryArray: {other}"))),
             }
         }
-        (DataType::RunEndEncoded(src_re, _), dst) => {
-            let preserve_dst = match dst {
-                DataType::RunEndEncoded(dst_re, dst_v) => Some((dst_re, dst_v)),
-                _ => None,
-            };
-            dispatch_run_end!(src_re.data_type(), |K| {
-                walk_run_array::<K, _>(
-                    array,
-                    source_field,
-                    target_field,
-                    preserve_dst,
-                    active_mask,
-                    cfg,
-                    leaf_fn,
-                )
-            })
-        }
         (_, DataType::Dictionary(dk, dv)) => {
             let val_target = Field::new("value", dv.as_ref().clone(), true)
                 .with_metadata(target_field.metadata().clone());
@@ -872,19 +884,6 @@ where
             dispatch_dict_key!(dk.as_ref(), |K| {
                 build_identity_dictionary_typed::<K>(values)
             })
-        }
-        (_, DataType::RunEndEncoded(dst_re, dst_v)) => {
-            let owned_target = merge_outer_field_metadata(target_field, dst_v.as_ref());
-            let val_target = owned_target.as_ref().unwrap_or(dst_v.as_ref());
-            let mut values =
-                walk_arrow_array(array, source_field, val_target, active_mask, cfg, leaf_fn)?;
-            if !dst_v.is_nullable()
-                && let Some(vn) = values.logical_nulls().filter(|n| n.null_count() > 0)
-                && active_mask.is_some_and(|mask| mask.contains(&vn))
-            {
-                values = fill_nulls_with_placeholder(values)?;
-            }
-            build_run_array_for_end_type(None, &values, target_field.data_type(), dst_re, dst_v)
         }
         (src_dt, dst_dt)
             if let (Some(_), Some(tf)) =
@@ -1297,7 +1296,7 @@ where
                     );
                     walk_arrow_array(c, &sf, tf, child_nulls.as_ref(), cfg, leaf_fn)
                 } else if tf.is_nullable() {
-                    Ok(new_null_array(tf.data_type(), s.len()))
+                    try_new_null_array(tf.data_type(), s.len())
                 } else {
                     Err(DataFusionError::Plan(format!(
                         "Missing required field '{}' in nested struct",
@@ -1955,9 +1954,8 @@ where
         .downcast_ref::<RunArray<K>>()
         .ok_or_else(|| DataFusionError::Internal("Failed to downcast RunArray".to_string()))?;
     let logical_len = run_array.len();
-    let mask_for_runs = cfg.mask_inactive.then_some(active_mask).flatten();
     let (active_runs, expand_indices) =
-        scan_run_array_runs(run_array, mask_for_runs, preserve_dst.is_none())?;
+        scan_run_array_runs(run_array, active_mask, preserve_dst.is_none())?;
     if logical_len == 0 && preserve_dst.is_none() {
         return Ok(new_empty_array(target_field.data_type()));
     }
