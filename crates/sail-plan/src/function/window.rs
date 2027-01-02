@@ -15,13 +15,23 @@ use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{NullTreatment, WindowFunctionParams};
 use datafusion_expr::{
-    AggregateUDF, ExprSchemable, ScalarUDF, WindowFrame, WindowFunctionDefinition, cast, expr, lit,
-    when,
+    AggregateUDF, ExprSchemable, ScalarUDF, WindowFrame, WindowFunctionDefinition, WindowUDF, cast,
+    expr, lit, when,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lazy_static::lazy_static;
 use sail_common::spec::SAIL_LIST_FIELD_NAME;
+use sail_common_datafusion::array::container_walk::StructMatchMode;
+use sail_common_datafusion::data_type::data_types_have_aligned_struct_names;
+use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::metadata::{
+    cast_expr_to_field, data_type_contains_time, field_with_type_metadata,
+    unwrap_field_time_encodings,
+};
 use sail_common_datafusion::min_max::min_max_agg::{Max, Min};
+use sail_common_datafusion::session::plan::PlanFormatter as _;
+use sail_common_datafusion::string_to_time::field_has_string_to_time_leaf;
+use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::aggregate::approx_percentile::ApproxPercentileCont;
 use sail_function::aggregate::array_agg::ArrayAgg;
@@ -47,14 +57,19 @@ use sail_function::scalar::conditional::coalesce::CoalesceFunc;
 use sail_function::window::{
     spark_first_value_udwf, spark_last_value_udwf, spark_nth_value_udwf, spark_ntile_udwf,
 };
+use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::error::{PlanError, PlanResult};
+use crate::formatter::SparkPlanFormatter;
 use crate::function::aggregate::coerce_string_sum_arguments;
 use crate::function::common::{
     WinFunction, WinFunctionInput, coalesce_to_empty_array, count_min_sketch_args,
     get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
     hll_union_args_with_default_allow_different_lg, normalize_distinct_floats,
     theta_args_with_default_lg,
+};
+use crate::function::datetime_utils::{
+    can_implicit_cast_with_time, field_has_ansi_time_precision_narrowing,
 };
 use crate::function::transform_count_star_wildcard_expr;
 
@@ -98,6 +113,139 @@ fn nth_value(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     let ignore_nulls = matches!(null_treatment, Some(NullTreatment::IgnoreNulls));
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::WindowUDF(spark_nth_value_udwf(ignore_nulls)),
+        params: WindowFunctionParams {
+            args,
+            partition_by,
+            order_by,
+            window_frame,
+            filter: None,
+            null_treatment,
+            distinct,
+        },
+    })))
+}
+
+fn lead_or_lag(
+    input: WinFunctionInput,
+    udwf: Arc<WindowUDF>,
+    name: &'static str,
+) -> PlanResult<expr::Expr> {
+    let WinFunctionInput {
+        arguments,
+        partition_by,
+        order_by,
+        window_frame,
+        ignore_nulls,
+        distinct,
+        function_context,
+    } = input;
+    let mut args = arguments;
+    let null_treatment = get_null_treatment(if args.len() == 4 {
+        args.pop()
+            .map(|e| match e {
+                expr::Expr::Literal(ScalarValue::Boolean(value), _) => Ok(value),
+                _ => Err(PlanError::InvalidArgument(format!(
+                    "{name} fourth argument should be boolean scalar"
+                ))),
+            })
+            .transpose()?
+            .flatten()
+    } else {
+        ignore_nulls
+    });
+    let schema = function_context.schema.as_ref();
+    if let Some(input_expr) = args.first_mut() {
+        let (_, input_field) = input_expr.to_field(schema)?;
+        let unwrapped = unwrap_field_time_encodings(&input_field);
+        if unwrapped.data_type() != input_field.data_type() {
+            *input_expr =
+                cast_expr_to_field(input_expr.clone(), input_field.as_ref(), unwrapped.as_ref());
+        }
+    }
+    if let [input_expr, _, default_expr] = args.as_mut_slice() {
+        let (_, input_field) = input_expr.to_field(schema)?;
+        let (_, default_field) = default_expr.to_field(schema)?;
+        if !input_field.data_type().is_null()
+            && !default_field.data_type().is_null()
+            && (data_type_contains_time(input_field.data_type())
+                || data_type_contains_time(default_field.data_type()))
+        {
+            let ansi_mode = function_context.plan_config.ansi_mode;
+            let target_field = field_with_type_metadata("default", input_field.as_ref(), true);
+            if (ansi_mode
+                && field_has_ansi_time_precision_narrowing(default_field.as_ref(), &target_field))
+                || !can_implicit_cast_with_time(default_field.as_ref(), &target_field)
+            {
+                let req_ty = SparkPlanFormatter
+                    .field_to_simple_string(&target_field)?
+                    .to_ascii_uppercase();
+                let got_ty = SparkPlanFormatter
+                    .field_to_simple_string(default_field.as_ref())?
+                    .to_ascii_uppercase();
+                let default_display = function_context
+                    .argument_display_names
+                    .get(2)
+                    .map_or("default", String::as_str);
+                return Err(PlanError::AnalysisError(format!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}\" due to \
+                     data type mismatch: The third parameter requires the (\"{req_ty}\" or \
+                     \"VOID\") type, however \"{default_display}\" has the type \"{got_ty}\"."
+                )));
+            }
+            let has_str_to_time = field_has_string_to_time_leaf(
+                default_field.as_ref(),
+                &target_field,
+                StructMatchMode::Coercion,
+            );
+            let mut coerced_default = if !ansi_mode
+                && has_str_to_time
+                && data_types_have_aligned_struct_names(
+                    default_field.data_type(),
+                    target_field.data_type(),
+                ) {
+                let field = Arc::new(target_field.clone());
+                let casted = expr::Expr::TryCast(expr::TryCast::new_from_field(
+                    Box::new(default_expr.clone()),
+                    field,
+                ));
+                truncate_time_expr_for_coercion_if_needed(
+                    casted,
+                    Some(default_field.as_ref()),
+                    &target_field,
+                )
+            } else {
+                coerce_expr_to_target_field(
+                    default_expr.clone(),
+                    default_field.as_ref(),
+                    &target_field,
+                    schema,
+                )?
+            };
+            if ansi_mode
+                && has_str_to_time
+                && coerced_default.column_refs().is_empty()
+                && !coerced_default.is_volatile()
+            {
+                match LiteralEvaluator::new()
+                    .with_ansi_mode(true)
+                    .evaluate(&coerced_default)
+                {
+                    Ok(scalar) => {
+                        let meta = (!target_field.metadata().is_empty())
+                            .then(|| target_field.metadata().clone().into());
+                        coerced_default = expr::Expr::Literal(scalar, meta);
+                    }
+                    Err(e) if e.to_string().contains("CAST_INVALID_INPUT") => {
+                        return Err(e.into());
+                    }
+                    Err(_) => {}
+                }
+            }
+            *default_expr = coerced_default;
+        }
+    }
+    Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(udwf),
         params: WindowFunctionParams {
             args,
             partition_by,
@@ -745,8 +893,14 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ("counter_diff", F::unknown("counter_diff")),
         ("cume_dist", F::window(cume_dist_udwf)),
         ("dense_rank", F::window(dense_rank_udwf)),
-        ("lag", F::window(lag_udwf)),
-        ("lead", F::window(lead_udwf)),
+        (
+            "lag",
+            F::custom(|input| lead_or_lag(input, lag_udwf(), "lag")),
+        ),
+        (
+            "lead",
+            F::custom(|input| lead_or_lag(input, lead_udwf(), "lead")),
+        ),
         ("nth_value", F::custom(nth_value)),
         ("ntile", F::window(spark_ntile_udwf)),
         ("rank", F::window(rank_udwf)),

@@ -7301,3 +7301,230 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
         assert spark.sql("SELECT 1").first()[0] == 1
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+def test_lead_lag_time_default_coercion(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.sql(
+        "SELECT 1 AS id, CAST(TIME '01:02:03.12' AS TIME(2)) AS t2, "
+        "CAST(TIME '01:02:03.1234567' AS TIME(7)) AS t7, 'a' AS s "
+        "UNION ALL "
+        "SELECT 2 AS id, CAST(TIME '02:03:04.34' AS TIME(2)) AS t2, "
+        "CAST(TIME '02:03:04.7654321' AS TIME(7)) AS t7, 'b' AS s"
+    ).createOrReplaceTempView("v_ll_time_def")
+    try:
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+
+            # Lossless TIME(q) -> TIME(p) widening works in both ANSI and non-ANSI modes.
+            rows = spark.sql(
+                "SELECT typeof(lead(t7, 1, CAST(TIME '04:05:06.78' AS TIME(2))) OVER (ORDER BY id)) AS ty, "
+                "CAST(lead(t7, 1, CAST(TIME '04:05:06.78' AS TIME(2))) OVER (ORDER BY id) AS STRING) AS ld, "
+                "CAST(lag(t7, 1, CAST(TIME '04:05:06.7' AS TIME(1))) OVER (ORDER BY id) AS STRING) AS lg "
+                "FROM v_ll_time_def ORDER BY id"
+            ).collect()
+            assert rows == [
+                Row(ty="time(7)", ld="02:03:04.7654321", lg="04:05:06.7"),
+                Row(ty="time(7)", ld="04:05:06.78", lg="01:02:03.1234567"),
+            ]
+
+            # Valid STRING -> TIME(p) default truncates sub-precision digits in both modes.
+            rows = spark.sql(
+                "SELECT typeof(lead(t2, 1, '04:05:06.789') OVER (ORDER BY id)) AS ty, "
+                "CAST(lead(t2, 1, '04:05:06.789') OVER (ORDER BY id) AS STRING) AS ld, "
+                "CAST(lag(t2, 1, '04:05:06.789') OVER (ORDER BY id) AS STRING) AS lg "
+                "FROM v_ll_time_def ORDER BY id"
+            ).collect()
+            assert rows == [
+                Row(ty="time(2)", ld="02:03:04.34", lg="04:05:06.78"),
+                Row(ty="time(2)", ld="04:05:06.78", lg="01:02:03.12"),
+            ]
+
+            # TIME(p) -> STRING default formats without trailing zeros in both modes.
+            rows = spark.sql(
+                "SELECT lead(s, 1, CAST(TIME '04:05:06.78' AS TIME(2))) OVER (ORDER BY id) AS ld, "
+                "lag(s, 1, CAST(TIME '04:05:06.70' AS TIME(2))) OVER (ORDER BY id) AS lg "
+                "FROM v_ll_time_def ORDER BY id"
+            ).collect()
+            assert rows == [
+                Row(ld="b", lg="04:05:06.7"),
+                Row(ld="04:05:06.78", lg="a"),
+            ]
+
+            # Incompatible INT <-> TIME default is rejected in both modes.
+            for bad_q in (
+                "SELECT lead(1, 1, TIME '04:05:06') OVER (ORDER BY 1)",
+                "SELECT lag(TIME '04:05:06', 1, 1) OVER (ORDER BY 1)",
+            ):
+                with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE"):
+                    spark.sql(bad_q).collect()
+
+            if ansi == "true":
+                # Narrowing TIME(q) -> TIME(p) (q > p) is rejected in ANSI mode.
+                for narrow_q in (
+                    "SELECT lead(t2, 1, TIME '04:05:06.789') OVER (ORDER BY id) FROM v_ll_time_def",
+                    "SELECT lag(t2, 1, CAST(TIME '04:05:06.789' AS TIME(8))) OVER (ORDER BY id) FROM v_ll_time_def",
+                ):
+                    with pytest.raises(Exception, match=r"DATATYPE_MISMATCH\.UNEXPECTED_INPUT_TYPE"):
+                        spark.sql(narrow_q).collect()
+
+                # Malformed STRING -> TIME(p) raises CAST_INVALID_INPUT (even on empty input).
+                for invalid_str_q in (
+                    "SELECT lead(t2, 1, 'not_a_time') OVER (ORDER BY id) FROM v_ll_time_def",
+                    "SELECT lag(t2, 1, 'not_a_time') OVER (ORDER BY id) FROM v_ll_time_def WHERE false",
+                ):
+                    with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+                        spark.sql(invalid_str_q).collect()
+            else:
+                # In non-ANSI mode, narrowing TIME(q) -> TIME(p) truncates and invalid STRING -> NULL.
+                rows = spark.sql(
+                    "SELECT typeof(lead(t2, 1, TIME '04:05:06.789') OVER (ORDER BY id)) AS ty, "
+                    "CAST(lead(t2, 1, TIME '04:05:06.789') OVER (ORDER BY id) AS STRING) AS ld, "
+                    "CAST(lag(t2, 1, CAST(TIME '04:05:06.78912345' AS TIME(8))) OVER (ORDER BY id) AS STRING) AS lg, "
+                    "CAST(lead(t2, 1, 'not_a_time') OVER (ORDER BY id) AS STRING) AS bad_str "
+                    "FROM v_ll_time_def ORDER BY id"
+                ).collect()
+                assert rows == [
+                    Row(ty="time(2)", ld="02:03:04.34", lg="04:05:06.78", bad_str="02:03:04.34"),
+                    Row(ty="time(2)", ld="04:05:06.78", lg="01:02:03.12", bad_str=None),
+                ]
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+@pytest.mark.spark(skip_if_jvm=True, reason="Covers Arrow Dictionary and RunEndEncoded TIME inputs to lead/lag")
+def test_lead_lag_encoded_time_arrow_inputs(spark, tmp_path):
+    ree_t2 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2, 3], type=pa.int32()),
+        pa.array([3_723_120_000, None, 7_384_340_000], type=pa.time64("us")),
+    )
+    dict_t7 = pa.DictionaryArray.from_arrays(
+        pa.array([0, None, 1], type=pa.int8()),
+        pa.array([3_723_123_456_700, 7_384_765_432_100], type=pa.time64("ns")),
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("ree_t2", ree_t2.type, nullable=True, metadata={"SPARK::time::precision": "2"}),
+            pa.field("dict_t7", dict_t7.type, nullable=True, metadata={"SPARK::time::precision": "7"}),
+        ]
+    )
+    arrow_path = tmp_path / "lead_lag_encoded_time.arrow"
+    tbl = pa.Table.from_arrays([pa.array([1, 2, 3], type=pa.int32()), ree_t2, dict_t7], schema=schema)
+    with pa_ipc.new_file(str(arrow_path), tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    spark.read.format("arrow").load(str(arrow_path)).createOrReplaceTempView("v_ll_enc_time")
+    rows = spark.sql(
+        "SELECT id, "
+        "typeof(lead(ree_t2) OVER (ORDER BY id)) AS ty_ree, "
+        "CAST(lead(ree_t2, 2) OVER (ORDER BY id) AS STRING) AS ld_ree_two, "
+        "CAST(lead(ree_t2, 1, '09:08:07.659') OVER (ORDER BY id) AS STRING) AS ld_ree_def, "
+        "typeof(lag(dict_t7, 1, CAST(TIME '09:08:07.65' AS TIME(2))) OVER (ORDER BY id)) AS ty_dict, "
+        "CAST(lag(dict_t7, 1, CAST(TIME '09:08:07.65' AS TIME(2))) OVER (ORDER BY id) AS STRING) AS lg_dict_def "
+        "FROM v_ll_enc_time ORDER BY id"
+    ).collect()
+    assert rows == [
+        Row(
+            id=1,
+            ty_ree="time(2)",
+            ld_ree_two="02:03:04.34",
+            ld_ree_def=None,
+            ty_dict="time(7)",
+            lg_dict_def="09:08:07.65",
+        ),
+        Row(
+            id=2,
+            ty_ree="time(2)",
+            ld_ree_two=None,
+            ld_ree_def="02:03:04.34",
+            ty_dict="time(7)",
+            lg_dict_def="01:02:03.1234567",
+        ),
+        Row(
+            id=3,
+            ty_ree="time(2)",
+            ld_ree_two=None,
+            ld_ree_def="09:08:07.65",
+            ty_dict="time(7)",
+            lg_dict_def=None,
+        ),
+    ]
+
+
+def test_collection_time_widening_without_string_promotion(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+
+            row = spark.sql(
+                "SELECT "
+                "element_at(map(CAST(TIME '01:02:03.1' AS TIME(1)), 42), CAST(TIME '01:02:03.1000000' AS TIME(7))) AS m_hit, "
+                "try_element_at(map(CAST(TIME '01:02:03.1' AS TIME(1)), 42), CAST(TIME '01:02:03.1000007' AS TIME(7))) AS m_miss, "
+                "element_at(map(named_struct('t', CAST(TIME '01:02:03.1' AS TIME(1))), 99), named_struct('t', CAST(TIME '01:02:03.1000000' AS TIME(7)))) AS ms_hit, "
+                "array_contains(array(CAST(TIME '01:02:03.1' AS TIME(1))), CAST(TIME '01:02:03.1000000' AS TIME(7))) AS ac_hit, "
+                "array_contains(array(CAST(TIME '01:02:03.1' AS TIME(1))), CAST(TIME '01:02:03.1000007' AS TIME(7))) AS ac_miss, "
+                "array_position(array(CAST(TIME '01:02:03.1' AS TIME(1))), CAST(TIME '01:02:03.1000000' AS TIME(7))) AS ap_hit, "
+                "array_position(array(CAST(TIME '01:02:03.1' AS TIME(1))), CAST(TIME '01:02:03.1000007' AS TIME(7))) AS ap_miss, "
+                "arrays_overlap(array(CAST(TIME '01:02:03.1' AS TIME(1))), array(CAST(TIME '01:02:03.1000007' AS TIME(7)))) AS ao_miss, "
+                "arrays_overlap(array(CAST(TIME '01:02:03.1' AS TIME(1))), array(CAST(TIME '01:02:03.1000000' AS TIME(7)))) AS ao_hit, "
+                "typeof(array_intersect(array(CAST(TIME '01:02:03.1' AS TIME(1))), array(CAST(TIME '01:02:03.1000000' AS TIME(7))))) AS ai_ty, "
+                "CAST(array_intersect(array(CAST(TIME '01:02:03.1' AS TIME(1))), array(CAST(TIME '01:02:03.1000000' AS TIME(7)))) AS STRING) AS ai_val, "
+                "typeof(array_intersect(array(named_struct('t', CAST(TIME '01:02:03.1' AS TIME(1)))), array(named_struct('t', CAST(TIME '01:02:03.1000000' AS TIME(7)))))) AS ais_ty"
+            ).first()
+            assert row == Row(
+                m_hit=42,
+                m_miss=None,
+                ms_hit=99,
+                ac_hit=True,
+                ac_miss=False,
+                ap_hit=1,
+                ap_miss=0,
+                ao_miss=False,
+                ao_hit=True,
+                ai_ty="array<time(7)>",
+                ai_val="[01:02:03.1]",
+                ais_ty="array<struct<t:time(7)>>",
+            )
+
+            # ArrayIntersect preserves `containsNull = leftContainsNull && rightContainsNull`.
+            ai_df = spark.sql(
+                "SELECT "
+                "array_intersect(array(CAST(TIME '01:02:03.1' AS TIME(1))), array(CAST(TIME '01:02:03.1000000' AS TIME(7)), NULL)) AS non_null_elem, "
+                "array_intersect(array(CAST(TIME '01:02:03.1' AS TIME(1)), NULL), array(CAST(TIME '01:02:03.1000000' AS TIME(7)), NULL)) AS null_elem"
+            )
+            assert ai_df.schema["non_null_elem"].dataType.containsNull is False
+            assert ai_df.schema["null_elem"].dataType.containsNull is True
+
+            # STRING + TIME must be rejected in BOTH ANSI and non-ANSI modes across all 6 functions.
+            for bad_q, err_pat in (
+                (
+                    "SELECT element_at(map(CAST(TIME '01:02:03.1' AS TIME(1)), 42), '01:02:03.1')",
+                    r"DATATYPE_MISMATCH\.MAP_FUNCTION_DIFF_TYPES",
+                ),
+                (
+                    "SELECT try_element_at(map(CAST(TIME '01:02:03.1' AS TIME(1)), 42), '01:02:03.1')",
+                    r"DATATYPE_MISMATCH\.MAP_FUNCTION_DIFF_TYPES",
+                ),
+                (
+                    "SELECT array_contains(array(CAST(TIME '01:02:03.1' AS TIME(1))), '01:02:03.1')",
+                    r"DATATYPE_MISMATCH\.ARRAY_FUNCTION_DIFF_TYPES",
+                ),
+                (
+                    "SELECT array_position(array(CAST(TIME '01:02:03.1' AS TIME(1))), '01:02:03.1')",
+                    r"DATATYPE_MISMATCH\.ARRAY_FUNCTION_DIFF_TYPES",
+                ),
+                (
+                    "SELECT arrays_overlap(array(CAST(TIME '01:02:03.1' AS TIME(1))), array('01:02:03.1'))",
+                    r"DATATYPE_MISMATCH\.BINARY_ARRAY_DIFF_TYPES",
+                ),
+                (
+                    "SELECT array_intersect(array(CAST(TIME '01:02:03.1' AS TIME(1))), array('01:02:03.1'))",
+                    r"DATATYPE_MISMATCH\.BINARY_ARRAY_DIFF_TYPES",
+                ),
+            ):
+                with pytest.raises(Exception, match=err_pat):
+                    spark.sql(bad_q).collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

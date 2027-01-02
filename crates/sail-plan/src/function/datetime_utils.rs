@@ -18,6 +18,7 @@ use sail_common_datafusion::metadata::{
     cast_output_nullable, coerce_nested_type, coerced_type_field, data_type_contains_time,
     explicit_cast_target_field, field_time_precision, field_with_type_metadata,
     fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
+    unwrap_field_time_encodings,
 };
 use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
@@ -1108,7 +1109,7 @@ pub(crate) fn coerce_time_comparison_operands_with_schemas(
     Ok((left, right, left_changed, right_changed))
 }
 
-fn field_has_ansi_time_precision_narrowing(from: &Field, to: &Field) -> bool {
+pub(crate) fn field_has_ansi_time_precision_narrowing(from: &Field, to: &Field) -> bool {
     let from_leaf = unwrap_encoded_field(from);
     let to_leaf = unwrap_encoded_field(to);
     if let (Some(fp), Some(tp)) = (
@@ -1753,4 +1754,190 @@ pub(crate) fn coerce_time_values(
             )?)
         })
         .collect()
+}
+
+fn can_implicit_cast_with_time_inner(from: &Field, to: &Field, is_map_key: bool) -> bool {
+    let from_leaf = unwrap_encoded_field(from);
+    let to_leaf = unwrap_encoded_field(to);
+    if from_leaf.data_type().is_null() {
+        return true;
+    }
+    let is_time = |dt: &DataType| matches!(dt, DataType::Time32(_) | DataType::Time64(_));
+    match (from_leaf.data_type(), to_leaf.data_type()) {
+        (f, t) if is_time(f) && is_time(t) => true,
+        (f, t) if f.is_string() && is_time(t) => !is_map_key,
+        (f, t) if is_time(f) && t.is_string() => true,
+        (f, DataType::Timestamp(u, _)) if is_time(f) => {
+            !(field_time_precision(&from_leaf).is_some_and(|p| p > 6) && *u != TimeUnit::Nanosecond)
+        }
+        (DataType::Timestamp(u, _), t) if is_time(t) => {
+            !(*u == TimeUnit::Nanosecond && field_time_precision(&to_leaf).is_some_and(|p| p < 9))
+        }
+        (f_list, t_list)
+            if let (Some(f), Some(t)) =
+                (list_element_field(f_list), list_element_field(t_list)) =>
+        {
+            (t.is_nullable()
+                || (!f.is_nullable()
+                    && !is_nullable_string_key_promotion(f.data_type(), t.data_type())))
+                && can_implicit_cast_with_time_inner(f, t, false)
+        }
+        (DataType::Map(fe, _), DataType::Map(te, _)) => {
+            if let (DataType::Struct(fkv), DataType::Struct(tkv)) = (fe.data_type(), te.data_type())
+                && let ([fk, fv], [tk, tv]) = (fkv.as_ref(), tkv.as_ref())
+            {
+                (tv.is_nullable()
+                    || (!fv.is_nullable()
+                        && !is_nullable_string_key_promotion(fv.data_type(), tv.data_type())))
+                    && can_implicit_cast_with_time_inner(fk, tk, true)
+                    && can_implicit_cast_with_time_inner(fv, tv, false)
+            } else {
+                false
+            }
+        }
+        (DataType::Struct(ff), DataType::Struct(tf))
+            if ff.len() == tf.len()
+                && can_cast_struct_for_coercion(from_leaf.data_type(), to_leaf.data_type()) =>
+        {
+            if let Some(by_name) = struct_fields_by_name(tf, ff, has_unique_field_names(tf)) {
+                tf.iter().all(|t| {
+                    by_name
+                        .get(t.name().as_str())
+                        .is_some_and(|f| can_implicit_cast_with_time_inner(f, t, false))
+                })
+            } else {
+                ff.iter()
+                    .zip(tf.iter())
+                    .all(|(f, t)| can_implicit_cast_with_time_inner(f, t, false))
+            }
+        }
+        (f, t) if !is_time(f) && !is_time(t) => f.equals_datatype(t),
+        _ => false,
+    }
+}
+
+/// Returns `true` when Spark's `ImplicitTypeCasts` permits implicitly casting `from` to `to`
+/// where at least one side contains `TIME(p)` (after ANSI precision-narrowing checks).
+pub(crate) fn can_implicit_cast_with_time(from: &Field, to: &Field) -> bool {
+    can_implicit_cast_with_time_inner(from, to, false)
+}
+
+/// Widens a map and lookup key (`element_at` / `try_element_at`) to their common `TIME(p)` key
+/// type without string promotion, preserving non-nullable map keys and rejecting incompatible
+/// key types (such as `STRING + TIME`) with `[DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES]`.
+pub(crate) fn widen_time_map_element(
+    map: expr::Expr,
+    key: expr::Expr,
+    schema: &DFSchema,
+    session_timezone: Option<&str>,
+    fn_name: &str,
+) -> PlanResult<(expr::Expr, expr::Expr)> {
+    let (_, map_field) = map.to_field(schema)?;
+    let (_, key_field) = key.to_field(schema)?;
+    let map_dt = unwrap_dictionary_and_ree(map_field.data_type());
+    let DataType::Map(entries, sorted) = map_dt else {
+        return Ok((map, key));
+    };
+    let DataType::Struct(kv) = entries.data_type() else {
+        return Ok((map, key));
+    };
+    let [map_key_field, map_val_field] = kv.as_ref() else {
+        return Ok((map, key));
+    };
+    if !data_type_contains_time(map_key_field.data_type())
+        && !data_type_contains_time(key_field.data_type())
+    {
+        return Ok((map, key));
+    }
+    if map_key_field.data_type().is_null()
+        || key_field.data_type().is_null()
+        || map_key_field.data_type() == key_field.data_type()
+    {
+        return Ok((map, key));
+    }
+    let Some(common_key_dt) = widen_time_types(
+        map_key_field.data_type(),
+        key_field.data_type(),
+        TimeStringCoercion::RejectString,
+        session_timezone,
+    ) else {
+        return Err(PlanError::analysis(format!(
+            "[DATATYPE_MISMATCH.MAP_FUNCTION_DIFF_TYPES] Input to `{fn_name}` has incompatible \
+             types: [{}, {}]",
+            map_field.data_type(),
+            key_field.data_type()
+        )));
+    };
+    let target_map_key = Arc::new(
+        coerced_type_field(
+            &Field::new(map_key_field.name(), common_key_dt.clone(), false),
+            &[map_key_field.as_ref(), key_field.as_ref()],
+        )?
+        .with_nullable(false),
+    );
+    let target_lookup_key = coerced_type_field(
+        &Field::new(
+            key_field.name(),
+            common_key_dt,
+            key_field.is_nullable() || unpacked_values_nullable(key_field.data_type()),
+        ),
+        &[map_key_field.as_ref(), key_field.as_ref()],
+    )?;
+    let target_map_val = unwrap_field_time_encodings(map_val_field);
+    let target_entries = Arc::new(
+        entries
+            .as_ref()
+            .clone()
+            .with_data_type(DataType::Struct(
+                vec![Arc::clone(&target_map_key), Arc::clone(&target_map_val)].into(),
+            ))
+            .with_nullable(false),
+    );
+    let target_map_dt = DataType::Map(target_entries, *sorted);
+    let map = if map_field.data_type() != &target_map_dt
+        && can_cast_struct_for_coercion(map_field.data_type(), &target_map_dt)
+    {
+        let native_map_cast_ok = if datafusion_common::nested_struct::requires_nested_struct_cast(
+            map_field.data_type(),
+            &target_map_dt,
+        ) {
+            datafusion_common::nested_struct::validate_data_type_compatibility(
+                "",
+                map_field.data_type(),
+                &target_map_dt,
+            )
+            .is_ok()
+        } else {
+            datafusion::arrow::compute::can_cast_types(map_field.data_type(), &target_map_dt)
+        };
+        if native_map_cast_ok {
+            cast_expr_preserving_structs(map, target_map_dt, schema)?
+        } else {
+            use sail_common_datafusion::udf::{MetadataPreservingScalarUdf, MetadataShape};
+            use sail_function::scalar::map::map_from::MapFromArrays;
+            use sail_function::scalar::map::map_keys::MapKeys;
+
+            let keys = ScalarUDF::from(MapKeys::new()).call(vec![map.clone()]);
+            let keys_elem = Arc::new(target_map_key.as_ref().clone().with_nullable(true));
+            let keys = cast_expr_preserving_structs(keys, DataType::List(keys_elem), schema)?;
+            let vals = MetadataPreservingScalarUdf::wrap(
+                datafusion::functions_nested::map_values::map_values_udf(),
+                MetadataShape::MapValues,
+            )
+            .call(vec![map]);
+            let vals_elem = Arc::new(target_map_val.as_ref().clone().with_nullable(true));
+            let vals = cast_expr_preserving_structs(vals, DataType::List(vals_elem), schema)?;
+            ScalarUDF::from(MapFromArrays::new(false)).call(vec![keys, vals])
+        }
+    } else {
+        map
+    };
+    let key = if key_field.data_type() != target_lookup_key.data_type()
+        && can_cast_struct_for_coercion(key_field.data_type(), target_lookup_key.data_type())
+    {
+        coerce_expr_to_target_field(key, key_field.as_ref(), &target_lookup_key, schema)?
+    } else {
+        key
+    };
+    Ok((map, key))
 }
