@@ -1482,8 +1482,19 @@ pub(crate) fn widen_common_type(
         if !unions.is_empty() && !non_unions.is_empty() {
             let mut target = widen_common_type(&non_unions, string_mode, session_timezone, true)?;
             if matches!(target, DataType::Time32(_) | DataType::Time64(_)) {
-                for u in &unions {
-                    target = widen_time_with_union_variants(&target, u)?;
+                // Widen all unions in lockstep against the current target until fixed point
+                // (at most 4 iterations across `s < ms < us < ns`) so n-ary coercion is
+                // permutation-invariant and never truncates a selected TIME variant.
+                loop {
+                    let mut next = target.clone();
+                    for u in &unions {
+                        let widened = widen_time_with_union_variants(&target, u)?;
+                        next = time_coercion(&next, &widened)?;
+                    }
+                    if next == target {
+                        break;
+                    }
+                    target = next;
                 }
             }
             return unions

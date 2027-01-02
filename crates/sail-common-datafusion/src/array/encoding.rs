@@ -446,6 +446,63 @@ pub fn unpack_encoded_array(array: &ArrayRef) -> Result<ArrayRef> {
     Ok(cast(array.as_ref(), leaf)?)
 }
 
+/// Extracts the single variant selected by Arrow's `union_extract_by_type` for `target_type`
+/// from a `Union` (or `Dictionary`/`RunEndEncoded`-wrapped `Union`), recursing through nested
+/// `Union` variants while preserving outer `Dictionary` null keys and `RunEndEncoded` runs.
+pub fn extract_union_cast_array(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Union(fields, _) => {
+            let union_array = array.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
+                DataFusionError::Internal(format!("Expected UnionArray, got {}", array.data_type()))
+            })?;
+            let (type_id, _) = crate::data_type::resolve_union_cast_variant(fields, target_type)
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "Cannot cast Union {} to {target_type}",
+                        array.data_type()
+                    ))
+                })?;
+            let extracted = arrow_select::union_extract::union_extract_by_id(union_array, type_id)?;
+            extract_union_cast_array(&extracted, target_type)
+        }
+        DataType::RunEndEncoded(src_re, values)
+            if matches!(
+                unwrap_dictionary_and_ree(values.data_type()),
+                DataType::Union(_, _)
+            ) =>
+        {
+            let step = dispatch_run_end!(src_re.data_type(), |K| {
+                unpack_run_array_typed::<K>(array)
+            })?;
+            extract_union_cast_array(&step, target_type)
+        }
+        DataType::Dictionary(_, values)
+            if matches!(
+                unwrap_dictionary_and_ree(values.as_ref()),
+                DataType::Union(_, _)
+            ) =>
+        {
+            downcast_dictionary_array! {
+                array => {
+                    let extracted_values = extract_union_cast_array(array.values(), target_type)?;
+                    let take_src = if array.keys().null_count() > 0
+                        && !can_take_null_indices(extracted_values.data_type())
+                    {
+                        unpack_encoded_array(&extracted_values)?
+                    } else {
+                        extracted_values
+                    };
+                    Ok(take(take_src.as_ref(), array.keys(), None)?)
+                }
+                other => Err(DataFusionError::Plan(format!(
+                    "Unsupported Dictionary key type: {other}"
+                ))),
+            }
+        }
+        _ => Ok(Arc::clone(array)),
+    }
+}
+
 /// Unpacks outer `Dictionary` and `RunEndEncoded` layers on a [`ColumnarValue`].
 pub fn unpack_encoded_columnar(arg: ColumnarValue) -> Result<ColumnarValue> {
     match arg {

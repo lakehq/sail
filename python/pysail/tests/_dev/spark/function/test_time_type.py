@@ -6411,7 +6411,7 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
                 "{1 -> {{t=12:00:00.12}, 1}, 2 -> {{t=12:00:00.1234}, 300}}",
                 "[{t=12:00:00.12}, {t=12:00:00.1234}]",
                 "{1 -> {t=12:00:00.12}, 2 -> {t=12:00:00.1234}}",
-                "{t=12:00:00.1234}",
+                "12:00:00.1234",
                 "[{t=12:00:00.12}, {t=12:00:00.1234}]",
                 "[{t=12:00:00.12}, {t=12:00:00.1234}]",
             )
@@ -6464,8 +6464,8 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
                 "FROM union_coercion_v ORDER BY id"
             ).collect()
             assert [(r.id, r.mk, r.arr, r.coal) for r in ree_rows] == [
-                (0, "{{t=12:00:00.1} -> 1, {t=13:00:00.2} -> 2}", "[{t=12:00:00.1}, {t=13:00:00.2}]", "{t=12:00:00.1}"),
-                (1, "{{i=77} -> 1, {i=88} -> 2}", "[{i=77}, {i=88}]", "{i=77}"),
+                (0, "{{t=12:00:00.1} -> 1, {t=13:00:00.2} -> 2}", "[{t=12:00:00.1}, {t=13:00:00.2}]", "12:00:00.1"),
+                (1, "{{i=77} -> 1, {i=88} -> 2}", "[{i=77}, {i=88}]", None),
             ]
 
             # Union<TIME, INT> + scalar/struct succeeds in array() and map() for both Dense & Sparse unions.
@@ -6501,11 +6501,11 @@ def test_arrow_union_collection_and_map_concat_coercion(spark, tmp_path):
 
         # Non-ANSI Union<TIME, INT> + STRING and Struct<t: TIME(2), u: Union> + Struct<t: STRING, u: INT>.
         spark.conf.set("spark.sql.ansi.enabled", "false")
-        for col, int_val in (("u_t6_int", 10), ("su_t6_int", 20)):
+        for col in ("u_t6_int", "su_t6_int"):
             str_rows = df.selectExpr("id", f"CAST(array({col}, 'abc') AS STRING) AS s").orderBy("id").collect()
             assert [(r.id, r.s) for r in str_rows] == [
-                (0, "[{t=12:00:00.1}, abc]"),
-                (1, f"[{{i={int_val}}}, abc]"),
+                (0, "[12:00:00.1, abc]"),
+                (1, "[null, abc]"),
             ]
         st_rows = spark.sql(
             "SELECT id, "
@@ -6749,13 +6749,13 @@ def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tm
             ).collect()
             assert tuple(cmp_rows[0]) == (
                 0,
-                "{t=12:00:00.1204}",
+                "12:00:00.1204",
                 False,
                 True,
                 False,
                 False,
                 False,
-                "{t=12:00:00.120000001}",
+                "12:00:00.120000001",
                 False,
                 True,
                 False,
@@ -6926,43 +6926,43 @@ def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tm
             assert [tuple(r) for r in str_rows] == [
                 (
                     0,
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{T=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    "{t=12:00:00.12}",
-                    f"{{ts={ts0}}}",
-                    f"{{ts={ts0}}}",
-                    f"{{ts={ts0}}}",
-                    f"{{ts={ts0}}}",
-                    "{ts=2024-03-10 12:00:00}",
-                    "{ts=2024-03-10 12:00:00}",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    "12:00:00.12",
+                    ts0,
+                    ts0,
+                    ts0,
+                    ts0,
+                    "2024-03-10 12:00:00",
+                    "2024-03-10 12:00:00",
                 ),
                 (
                     1,
-                    "{i=7}",
-                    "{i=7}",
-                    "{i=7}",
-                    "{i=7}",
-                    "{I=7}",
-                    "{i=7}",
-                    "{i=7}",
-                    "{i=7}",
-                    "{i=7}",
-                    "{i=7}",
-                    "{i=7}",
-                    "{i=9}",
-                    "{i=9}",
-                    "{i=9}",
-                    "{i=9}",
-                    "{i=11}",
-                    "{i=11}",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                 ),
                 (
                     2,
@@ -6971,14 +6971,14 @@ def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tm
                     None,
                     None,
                     None,
-                    "{t=12:00:00.34}",
-                    "{t=12:00:00.34}",
+                    "12:00:00.34",
+                    "12:00:00.34",
                     None,
                     None,
                     None,
                     None,
-                    f"{{ts={ts2}}}",
-                    f"{{ts={ts2}}}",
+                    ts2,
+                    ts2,
                     None,
                     None,
                     None,
@@ -6998,6 +6998,383 @@ def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tm
             (1, None, True, "[null, 12:00:00.56]"),
             (2, True, None, "[12:00:00.34, 12:00:00.34]"),
         ]
+
+        # Fix 6 (Commit 8l): Unified Arrow resolve_child_array semantics across Union string casts,
+        # TIME widening, precision metadata, and identical Union explicit unit-default metadata.
+        base_s = 12 * 3_600
+        base_ms = base_s * 1_000
+        du_ts_str = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([ts_us, ts_us + 3_600_000_000], type=pa.timestamp("us", tz="UTC")),
+                pa.array(["hello"], type=pa.string()),
+            ],
+            field_names=["ts", "s"],
+        )
+        du_ts_world = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([ts_us, ts_us + 3_600_000_000], type=pa.timestamp("us", tz="UTC")),
+                pa.array(["world"], type=pa.string()),
+            ],
+            field_names=["ts", "s"],
+        )
+        du_time_str = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_us + 120_000, base_us + 340_000], type=pa.time64("us")),
+                pa.array(["hello"], type=pa.string()),
+            ],
+            field_names=["t", "s"],
+        )
+        du_int_ts = pa.UnionArray.from_dense(
+            pa.array([0, 1, 1], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([9], type=pa.int32()),
+                pa.array([ts_us, ts_us + 3_600_000_000], type=pa.timestamp("us", tz="UTC")),
+            ],
+            field_names=["i", "ts"],
+        )
+        du_struct_ts_int = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 0], type=pa.int32()),
+            [
+                pa.StructArray.from_arrays([pa.array([ts_us], type=pa.timestamp("us", tz="UTC"))], names=["ts"]),
+                pa.array([9], type=pa.int32()),
+            ],
+            field_names=["st", "i"],
+        )
+        du_ree_ns_plain_ns = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([1, 2], type=pa.int32()),
+                    pa.array([base_ns + 120_000_000, base_ns + 340_000_000], type=pa.time64("ns")),
+                ),
+                pa.array([base_ns + 990_000_000], type=pa.time64("ns")),
+            ],
+            field_names=["rt", "pt"],
+        )
+        du_dict_ns_plain_ns = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.DictionaryArray.from_arrays(
+                    pa.array([0, 1], type=pa.int8()),
+                    pa.array([base_ns + 120_000_000, base_ns + 340_000_000], type=pa.time64("ns")),
+                ),
+                pa.array([base_ns + 990_000_000], type=pa.time64("ns")),
+            ],
+            field_names=["dt", "pt"],
+        )
+        u_ns_dictus = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_ns + 1, base_ns + 2], type=pa.time64("ns")),
+                pa.DictionaryArray.from_arrays(
+                    pa.array([0], type=pa.int8()), pa.array([base_us], type=pa.time64("us"))
+                ),
+            ],
+            field_names=["tns", "dus"],
+        )
+        u_ns_reeus = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_ns + 1, base_ns + 2], type=pa.time64("ns")),
+                pa.RunEndEncodedArray.from_arrays(
+                    pa.array([1], type=pa.int32()), pa.array([base_us], type=pa.time64("us"))
+                ),
+            ],
+            field_names=["tns", "rus"],
+        )
+        u_str_dictus_ns = pa.UnionArray.from_dense(
+            pa.array([0, 1, 2], type=pa.int8()),
+            pa.array([0, 0, 0], type=pa.int32()),
+            [
+                pa.array(["12:00:00"], type=pa.string()),
+                pa.DictionaryArray.from_arrays(
+                    pa.array([0], type=pa.int8()), pa.array([base_us], type=pa.time64("us"))
+                ),
+                pa.array([base_ns], type=pa.time64("ns")),
+            ],
+            field_names=["s", "dus", "tns"],
+        )
+        du_s_ns = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_s, base_s + 1], type=pa.time32("s")),
+                pa.array([base_ns + 999], type=pa.time64("ns")),
+            ],
+            field_names=["ts", "tns"],
+        )
+        du_ms_ns = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_ms, base_ms + 500], type=pa.time32("ms")),
+                pa.array([base_ns + 999], type=pa.time64("ns")),
+            ],
+            field_names=["tms", "tns"],
+        )
+        du_ms_us = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_ms, base_ms + 500], type=pa.time32("ms")),
+                pa.array([base_us + 123_456], type=pa.time64("us")),
+            ],
+            field_names=["tms", "tus"],
+        )
+        du_i_t6 = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_ms, base_ms + 1_000], type=pa.int32()),
+                pa.array([base_us], type=pa.time64("us")),
+            ],
+            field_names=["i", "tus"],
+        )
+        du_dictns_ns = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.DictionaryArray.from_arrays(
+                    pa.array([0, 1], type=pa.int8()),
+                    pa.array([base_ns, base_ns + 1_000_000_000], type=pa.time64("ns")),
+                ),
+                pa.array([base_ns + 5_000_000_000], type=pa.time64("ns")),
+            ],
+            field_names=["dns", "pns"],
+        )
+        u_ns_s = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_ns + 1, base_ns + 2], type=pa.time64("ns")),
+                pa.array([base_s], type=pa.time32("s")),
+            ],
+            field_names=["tns", "ts"],
+        )
+        du_p2_ns_type = pa.dense_union(
+            [
+                pa.field("t2", pa.time64("us"), nullable=True, metadata={b"SPARK::time::precision": b"2"}),
+                pa.field("tns", pa.time64("ns"), nullable=True),
+            ]
+        )
+        du_p2_ns = pa.UnionArray.from_buffers(
+            du_p2_ns_type,
+            3,
+            [
+                None,
+                pa.array([0, 1, 0], type=pa.int8()).buffers()[1],
+                pa.array([0, 0, 1], type=pa.int32()).buffers()[1],
+            ],
+            children=[
+                pa.array([base_us + 120_000, base_us + 340_000], type=pa.time64("us")),
+                pa.array([base_ns + 1], type=pa.time64("ns")),
+            ],
+        )
+        du_t2_t4_type = pa.dense_union(
+            [
+                pa.field("t2", pa.time64("us"), nullable=True, metadata={b"SPARK::time::precision": b"2"}),
+                pa.field("t4", pa.time64("us"), nullable=True, metadata={b"SPARK::time::precision": b"4"}),
+            ]
+        )
+        du_t2_t4 = pa.UnionArray.from_buffers(
+            du_t2_t4_type,
+            3,
+            [
+                None,
+                pa.array([0, 1, 0], type=pa.int8()).buffers()[1],
+                pa.array([0, 0, 1], type=pa.int32()).buffers()[1],
+            ],
+            children=[
+                pa.array([base_us + 120_000, base_us + 340_000], type=pa.time64("us")),
+                pa.array([base_us + 123_400], type=pa.time64("us")),
+            ],
+        )
+        du_p9_meta_type = pa.dense_union(
+            [
+                pa.field("t", pa.time64("ns"), nullable=True, metadata={b"SPARK::time::precision": b"9"}),
+                pa.field("i", pa.int32(), nullable=True),
+            ]
+        )
+        du_p9_meta = pa.UnionArray.from_buffers(
+            du_p9_meta_type,
+            3,
+            [
+                None,
+                pa.array([0, 1, 0], type=pa.int8()).buffers()[1],
+                pa.array([0, 0, 1], type=pa.int32()).buffers()[1],
+            ],
+            children=[
+                pa.array([base_ns + 1, base_ns + 2], type=pa.time64("ns")),
+                pa.array([42], type=pa.int32()),
+            ],
+        )
+        su_p9_meta_type = pa.sparse_union(
+            [
+                pa.field("t", pa.time64("ns"), nullable=True, metadata={b"SPARK::time::precision": b"9"}),
+                pa.field("i", pa.int32(), nullable=True),
+            ]
+        )
+        su_p9_meta = pa.UnionArray.from_buffers(
+            su_p9_meta_type,
+            3,
+            [None, pa.array([0, 1, 0], type=pa.int8()).buffers()[1]],
+            children=[
+                pa.array([base_ns + 1, None, base_ns + 2], type=pa.time64("ns")),
+                pa.array([None, 42, None], type=pa.int32()),
+            ],
+        )
+        ree_du_p9_meta = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), du_p9_meta)
+        tbl_l = pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int32()),
+                "du_ts_str": du_ts_str,
+                "ree_du_ts_str": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), du_ts_str),
+                "ree_du_ts_world": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2, 3], type=pa.int32()), du_ts_world),
+                "large_s": pa.array(["hello", "hello", "hello"], type=pa.large_string()),
+                "view_s": pa.array(["hello", "hello", "hello"], type=pa.string_view()),
+                "du_time_str": du_time_str,
+                "du_int_ts": du_int_ts,
+                "du_struct_ts_int": du_struct_ts_int,
+                "du_ree_ns_plain_ns": du_ree_ns_plain_ns,
+                "du_dict_ns_plain_ns": du_dict_ns_plain_ns,
+                "u_ns_dictus": u_ns_dictus,
+                "u_ns_reeus": u_ns_reeus,
+                "u_str_dictus_ns": u_str_dictus_ns,
+                "du_us_ns": du_us_ns,
+                "du_s_ns": du_s_ns,
+                "du_ms_ns": du_ms_ns,
+                "du_ms_us": du_ms_us,
+                "du_i_t6": du_i_t6,
+                "du_dictns_ns": du_dictns_ns,
+                "u_ns_s": u_ns_s,
+                "du_p2_ns": du_p2_ns,
+                "du_t2_t4": du_t2_t4,
+                "du_p9_1": du_p9_meta,
+                "du_p9_2": du_p9_meta,
+                "su_p9_1": su_p9_meta,
+                "su_p9_2": su_p9_meta,
+                "ree_p9_1": ree_du_p9_meta,
+                "ree_p9_2": ree_du_p9_meta,
+                "t0_col": pa.array([base_s, base_s, base_s + 1], type=pa.time32("s")),
+                "t3_col": pa.array([base_ms, base_ms, base_ms + 1_000], type=pa.time32("ms")),
+                "t3_us_match": pa.array([base_ms + 120, base_ms + 560, base_ms + 340], type=pa.time32("ms")),
+                "t6_col": pa.array([base_us, base_us, base_us + 1_000_000], type=pa.time64("us")),
+                "t6_other": pa.array(
+                    [base_us + 2_000_000, base_us + 2_000_000, base_us + 2_000_000], type=pa.time64("us")
+                ),
+            }
+        )
+        arrow_path_l = tmp_path / "union_8l.arrow"
+        with pa_ipc.new_file(arrow_path_l, tbl_l.schema) as writer:
+            writer.write_table(tbl_l)
+        spark.read.format("arrow").load(str(arrow_path_l)).createOrReplaceTempView("v_8l")
+
+        str_8l_rows = spark.sql(
+            "SELECT id, "
+            "(du_ts_str = 'hello'), (du_ts_str IN ('hello')), (ree_du_ts_str = 'hello'), "
+            "(du_ts_str = large_s), (du_ts_str = view_s), "
+            "(du_time_str = 'hello'), (du_time_str IN ('hello')), "
+            "(CASE du_time_str WHEN 'hello' THEN 1 ELSE 0 END), "
+            "upper(ree_du_ts_world), "
+            "CAST(du_ts_str AS STRING), CAST(du_int_ts AS STRING), (du_struct_ts_int = '9'), "
+            "CAST(du_ree_ns_plain_ns AS STRING), CAST(du_dict_ns_plain_ns AS STRING) "
+            "FROM v_8l ORDER BY id"
+        ).collect()
+        assert [tuple(r) for r in str_8l_rows] == [
+            (0, None, None, None, None, None, None, None, 0, None, None, "9", None, "12:00:00.12", "12:00:00.12"),
+            (1, True, True, True, True, True, True, True, 1, "WORLD", "hello", None, True, None, None),
+            (2, None, None, None, None, None, None, None, 0, None, None, None, None, "12:00:00.34", "12:00:00.34"),
+        ]
+
+        widen_8l_rows = spark.sql(
+            "SELECT id, "
+            "(u_ns_dictus = t6_col), (u_ns_reeus = t6_col), (u_str_dictus_ns = t6_col), "
+            "(du_us_ns = t3_us_match), (du_s_ns = t6_col), (du_ms_ns = t6_col), "
+            "(du_ms_us = t0_col), (du_i_t6 = t3_col), (du_dictns_ns = t6_col) "
+            "FROM v_8l ORDER BY id"
+        ).collect()
+        assert [tuple(r) for r in widen_8l_rows] == [
+            (0, False, False, True, True, True, True, True, True, True),
+            (1, None, None, None, None, None, None, None, None, None),
+            (2, False, False, None, True, True, False, False, True, True),
+        ]
+        assert [
+            tuple(r)
+            for r in spark.sql(
+                "SELECT a.id, b.id FROM v_8l a JOIN v_8l b ON a.du_s_ns = b.t6_col ORDER BY a.id, b.id"
+            ).collect()
+        ] == [(0, 0), (0, 1), (2, 2)]
+        assert spark.sql("SELECT CAST(map(du_s_ns, 1, t6_other, 2) AS STRING) FROM v_8l WHERE id = 0").collect() == [
+            ("{12:00:00 -> 1, 12:00:02 -> 2}",)
+        ]
+
+        comm_rows = spark.sql(
+            "SELECT id, "
+            "typeof(array(u_ns_s, du_ms_us, t0_col)), CAST(array(u_ns_s, du_ms_us, t0_col) AS STRING), "
+            "typeof(array(du_ms_us, u_ns_s, t0_col)), CAST(array(du_ms_us, u_ns_s, t0_col) AS STRING) "
+            "FROM v_8l ORDER BY id"
+        ).collect()
+        assert [tuple(r) for r in comm_rows] == [
+            (
+                0,
+                "array<time(9)>",
+                "[12:00:00.000000001, 12:00:00, 12:00:00]",
+                "array<time(9)>",
+                "[12:00:00, 12:00:00.000000001, 12:00:00]",
+            ),
+            (
+                1,
+                "array<time(9)>",
+                "[null, null, 12:00:00]",
+                "array<time(9)>",
+                "[null, null, 12:00:00]",
+            ),
+            (
+                2,
+                "array<time(9)>",
+                "[12:00:00.000000002, 12:00:00.5, 12:00:01]",
+                "array<time(9)>",
+                "[12:00:00.5, 12:00:00.000000002, 12:00:01]",
+            ),
+        ]
+
+        prec_row = spark.sql(
+            "SELECT "
+            "typeof(array(du_p2_ns, CAST(t6_col AS TIME(2)))), "
+            "typeof(array(du_t2_t4, CAST(t6_col AS TIME(1)))) "
+            "FROM v_8l WHERE id = 0"
+        ).collect()[0]
+        assert tuple(prec_row) == ("array<time(2)>", "array<time(2)>")
+
+        for meta_sql in (
+            "SELECT a.id, (a.du_p9_1 = a.du_p9_2), (a.du_p9_1 > a.du_p9_2), "
+            "(a.du_p9_1 != a.du_p9_2), (a.du_p9_1 <=> a.du_p9_2), (a.du_p9_1 IN (a.du_p9_2)), b.id "
+            "FROM v_8l a JOIN v_8l b ON a.du_p9_1 = b.du_p9_1 ORDER BY a.id, b.id",
+            "SELECT a.id, (a.su_p9_1 = a.su_p9_2), (a.su_p9_1 > a.su_p9_2), "
+            "(a.su_p9_1 != a.su_p9_2), (a.su_p9_1 <=> a.su_p9_2), (a.su_p9_1 IN (a.su_p9_2)), b.id "
+            "FROM v_8l a JOIN v_8l b ON a.su_p9_1 = b.su_p9_1 ORDER BY a.id, b.id",
+            "SELECT a.id, (a.ree_p9_1 = a.ree_p9_2), (a.ree_p9_1 > a.ree_p9_2), "
+            "(a.ree_p9_1 != a.ree_p9_2), (a.ree_p9_1 <=> a.ree_p9_2), (a.ree_p9_1 IN (a.ree_p9_2)), b.id "
+            "FROM v_8l a JOIN v_8l b ON a.ree_p9_1 = b.ree_p9_1 ORDER BY a.id, b.id",
+        ):
+            meta_rows = spark.sql(meta_sql).collect()
+            assert [tuple(r) for r in meta_rows] == [
+                (0, True, False, False, True, True, 0),
+                (1, True, False, False, True, True, 1),
+                (2, True, False, False, True, True, 2),
+            ]
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)

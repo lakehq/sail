@@ -1135,6 +1135,9 @@ where
 
 /// Retain physical coercion while resolving nested logical identity from both inputs.
 fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
+    if lhs == rhs && target == *lhs {
+        return Some(target);
+    }
     let lhs = Field::new("", lhs.clone(), true);
     let rhs = Field::new("", rhs.clone(), true);
     if !crate::uuid::contains_uuid(&lhs)
@@ -1742,33 +1745,25 @@ where
     }
 }
 
-/// Widens a `Time32`/`Time64` target type against any `Time32`/`Time64` variant inside
-/// `data_type` (recursing through `Dictionary`, `RunEndEncoded`, and nested `Union` layers) so
-/// coercing a `Union` with a narrower `TIME` type never truncates higher-precision `TIME`
-/// variants. When a `Union` already has a variant matching `target`'s physical type, `target` is
-/// preserved so Arrow's single-variant union extraction continues to select that variant instead
-/// of switching to a different one.
+/// Widens a `Time32`/`Time64` target type against the single variant that Arrow's
+/// `union_extract_by_type` selects from `data_type` (recursing through `Dictionary`,
+/// `RunEndEncoded`, and nested `Union` layers) so coercing a `Union` with a narrower `TIME` type
+/// never truncates the selected higher-precision `TIME` variant and never switches to a different
+/// union variant.
 pub fn widen_time_with_union_variants(target: &DataType, data_type: &DataType) -> Option<DataType> {
     match crate::data_type::unwrap_dictionary_and_ree(data_type) {
         leaf @ (DataType::Time32(_) | DataType::Time64(_)) => time_coercion(target, leaf),
         DataType::Union(fields, _) => {
-            if fields.iter().any(|(_, variant)| {
-                crate::data_type::unwrap_dictionary_and_ree(variant.data_type())
-                    .equals_datatype(target)
-            }) {
-                return Some(target.clone());
+            let (selected_id, selected_field) =
+                crate::data_type::resolve_union_cast_variant(fields, target)?;
+            let widened = widen_time_with_union_variants(target, selected_field.data_type())?;
+            if crate::data_type::resolve_union_cast_variant(fields, &widened)
+                .is_some_and(|(id, _)| id == selected_id)
+            {
+                Some(widened)
+            } else {
+                Some(target.clone())
             }
-            let mut widened = target.clone();
-            for (_, variant) in fields.iter() {
-                let leaf = crate::data_type::unwrap_dictionary_and_ree(variant.data_type());
-                if matches!(
-                    leaf,
-                    DataType::Time32(_) | DataType::Time64(_) | DataType::Union(_, _)
-                ) {
-                    widened = widen_time_with_union_variants(&widened, leaf)?;
-                }
-            }
-            Some(widened)
         }
         _ => Some(target.clone()),
     }

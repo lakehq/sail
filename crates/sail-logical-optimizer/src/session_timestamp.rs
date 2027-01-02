@@ -23,7 +23,8 @@ use sail_common_datafusion::array::container_walk::{
     StructMatchMode, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
 };
 use sail_common_datafusion::data_type::{
-    has_aligned_field_names, list_element_field, unwrap_dictionary_and_ree,
+    has_aligned_field_names, list_element_field, resolve_union_cast_variant,
+    unwrap_dictionary_and_ree,
 };
 use sail_common_datafusion::metadata::{data_type_contains_time, effective_cast_target_field};
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
@@ -200,7 +201,7 @@ impl Rewriter<'_> {
         let value_type = source_field.data_type();
         let value_leaf = unwrap_dictionary_and_ree(value_type);
         let unpack_top = |value: Expr| {
-            if value_type == value_leaf || matches!(value_leaf, DataType::Union(_, _)) {
+            if value_type == value_leaf {
                 value
             } else {
                 cast(value, value_leaf.clone())
@@ -214,26 +215,44 @@ impl Rewriter<'_> {
         // resolver has handled explicit casts. Render timestamps in the session time zone (falling
         // back to the array's own zone when no session time zone is configured, e.g. Flight SQL
         // prior to `SET timezone`) and format `TIME(0..9)` and `TIMESTAMP_NTZ` with Spark's
-        // canonical string representation.
-        if field.data_type().is_string()
-            && (data_type_contains_time(value_type) || has_any_timestamp(value_type))
-        {
-            let timezone = self
-                .session_tz
-                .as_ref()
-                .map(|tz| Arc::from(tz.session_timezone));
-            let udf = match field.data_type() {
-                DataType::LargeUtf8 => ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone)),
-                DataType::Utf8View => ScalarUDF::from(ToUtf8View::new().with_timezone(timezone)),
-                _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
-            };
-            let str_expr = udf.call(vec![value]);
-            let out = if target_meta.is_empty() {
-                str_expr
+        // canonical string representation. For top-level `Union` inputs, only route through the
+        // Spark string formatter when Arrow's `union_extract_by_type` selects a temporal variant;
+        // otherwise leave `cast(value, target)` to Arrow's single-variant extraction.
+        if field.data_type().is_string() {
+            let should_format = if matches!(value_leaf, DataType::Union(_, _)) {
+                union_resolves_to_temporal_for_string(value_type, field.data_type())
             } else {
-                cast_or_try_cast_field(str_expr, effective_field, is_try)
+                data_type_contains_time(value_type) || has_any_timestamp(value_type)
             };
-            return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
+            if should_format {
+                let timezone = self
+                    .session_tz
+                    .as_ref()
+                    .map(|tz| Arc::from(tz.session_timezone));
+                let udf = match field.data_type() {
+                    DataType::LargeUtf8 => {
+                        ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
+                    }
+                    DataType::Utf8View => {
+                        ScalarUDF::from(ToUtf8View::new().with_timezone(timezone))
+                    }
+                    _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
+                };
+                let str_expr = udf.call(vec![value]);
+                let out = if target_meta.is_empty() {
+                    str_expr
+                } else {
+                    let target = if !effective_field.is_nullable()
+                        && matches!(value_leaf, DataType::Union(fields, _) if fields.len() > 1)
+                    {
+                        Arc::new(effective_field.as_ref().clone().with_nullable(true))
+                    } else {
+                        effective_field
+                    };
+                    cast_or_try_cast_field(str_expr, target, is_try)
+                };
+                return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
+            }
         }
 
         if let Some(tz) = &self.session_tz {
@@ -516,6 +535,28 @@ fn has_any_string(data_type: &DataType) -> bool {
             .iter()
             .any(|(_, field)| has_any_string(field.data_type())),
         _ => false,
+    }
+}
+
+/// Returns `true` when Arrow's `union_extract_by_type` (recursing through nested `Union`
+/// layers) selects a `Time32`, `Time64`, or `Timestamp` variant for casting `data_type` to
+/// `target_string`.
+fn union_resolves_to_temporal_for_string(
+    mut data_type: &DataType,
+    target_string: &DataType,
+) -> bool {
+    loop {
+        match unwrap_dictionary_and_ree(data_type) {
+            DataType::Union(fields, _) => {
+                let Some((_, resolved_field)) = resolve_union_cast_variant(fields, target_string)
+                else {
+                    return false;
+                };
+                data_type = resolved_field.data_type();
+            }
+            DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(_, _) => return true,
+            _ => return false,
+        }
     }
 }
 

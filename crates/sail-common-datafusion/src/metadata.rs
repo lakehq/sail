@@ -192,18 +192,19 @@ pub fn field_time_precision(field: &Field) -> Option<u8> {
     Some(p)
 }
 
-/// Returns the widest Spark `TIME(p)` precision contributed by `field`, recursing into
-/// `DataType::Union` variant fields (through `Dictionary`, `RunEndEncoded`, and nested `Union`
-/// layers) so coercing `Union<TIME(p), ...>` with a scalar `TIME(q)` preserves `max(p, q)`.
-fn field_widest_time_precision(field: &Field) -> Option<u8> {
+/// Returns the Spark `TIME(p)` precision contributed by `field` when coerced to `target_dt`,
+/// querying only the single variant selected by Arrow's `union_extract_by_type` for
+/// `DataType::Union` sources (recursing through `Dictionary`, `RunEndEncoded`, and nested `Union`
+/// layers).
+fn field_widest_time_precision(field: &Field, target_dt: &DataType) -> Option<u8> {
     if let Some(p) = field_time_precision(field) {
         return Some(p);
     }
     match crate::data_type::unwrap_dictionary_and_ree(field.data_type()) {
-        DataType::Union(fields, _) => fields
-            .iter()
-            .filter_map(|(_, variant)| field_widest_time_precision(variant.as_ref()))
-            .max(),
+        DataType::Union(fields, _) => {
+            let (_, selected) = crate::data_type::resolve_union_cast_variant(fields, target_dt)?;
+            field_widest_time_precision(selected.as_ref(), target_dt)
+        }
         _ => None,
     }
 }
@@ -761,14 +762,12 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         }
     }
     metadata.remove(SPARK_TIME_PRECISION_METADATA_KEY);
-    let widest_time_precision = time_precision_for_data_type(
-        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
-    )
-    .and_then(|_| {
+    let target_leaf = crate::data_type::unwrap_dictionary_and_ree(target.data_type());
+    let widest_time_precision = time_precision_for_data_type(target_leaf).and_then(|_| {
         sources
             .iter()
             .copied()
-            .filter_map(field_widest_time_precision)
+            .filter_map(|source| field_widest_time_precision(source, target_leaf))
             .max()
     });
     if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)
@@ -895,6 +894,13 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
                             .iter()
                             .filter_map(|source| source.get(&id).copied())
                             .collect::<Vec<_>>();
+                        if !children.is_empty()
+                            && source_unions.len() == sources.len()
+                            && children.len() == source_unions.len()
+                            && children.iter().all(|child| *child == field.as_ref())
+                        {
+                            return Ok((id, Arc::clone(field)));
+                        }
                         Ok((id, Arc::new(coerced_type_field(field, &children)?)))
                     })
                     .collect::<Result<Vec<_>, DataFusionError>>()?;
