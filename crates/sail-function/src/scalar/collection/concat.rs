@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray, StringArray, new_empty_array, new_null_array};
+use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
 use datafusion::arrow::compute::kernels::boolean::{is_null, or};
 use datafusion::arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use datafusion::arrow::compute::kernels::nullif::nullif;
@@ -22,7 +22,7 @@ use datafusion_functions_nested::concat::ArrayConcat;
 use sail_common_datafusion::array::container_walk::{
     StructMatchMode, WalkConfig, walk_arrow_array,
 };
-use sail_common_datafusion::array::encoding::invoke_lifted_columnar;
+use sail_common_datafusion::array::encoding::{invoke_lifted_columnar, try_new_null_array};
 use sail_common_datafusion::data_type::{
     data_types_have_aligned_struct_names, logical_values_nullable, unwrap_dictionary_and_ree,
 };
@@ -426,11 +426,7 @@ fn cast_array_to_type(array: &ArrayRef, target_type: &DataType) -> Result<ArrayR
         },
         &mut |arr, _, tf, _| {
             if arr.data_type().is_null() {
-                return Ok(Some(if arr.is_empty() {
-                    new_empty_array(tf.data_type())
-                } else {
-                    new_null_array(tf.data_type(), arr.len())
-                }));
+                return Ok(Some(try_new_null_array(tf.data_type(), arr.len())?));
             }
             Ok(None)
         },

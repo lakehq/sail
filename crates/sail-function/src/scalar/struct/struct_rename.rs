@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UnionFields};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UnionFields, UnionMode};
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::expr::{Cast, TryCast};
@@ -403,6 +403,21 @@ pub fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
     build_rename_target_type_with_mode(from, to, to, StructCastMode::Positional)
 }
 
+fn null_array_contains_run_end_encoded(dt: &DataType) -> bool {
+    match dt {
+        DataType::RunEndEncoded(..) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| null_array_contains_run_end_encoded(f.data_type())),
+        DataType::FixedSizeList(f, _) => null_array_contains_run_end_encoded(f.data_type()),
+        DataType::Union(fields, mode) => fields.iter().enumerate().any(|(idx, (_, f))| {
+            (idx == 0 || *mode == UnionMode::Sparse)
+                && null_array_contains_run_end_encoded(f.data_type())
+        }),
+        _ => false,
+    }
+}
+
 fn build_rename_target_type_with_mode(
     from: &DataType,
     orig_to: &DataType,
@@ -430,6 +445,13 @@ fn build_rename_target_type_with_mode(
         Arc::new(Field::new(name, child_dt, nullable).with_metadata(src.metadata().clone()))
     };
     match (from, orig_to, unique_to) {
+        (DataType::Null, orig_tgt, uniq_tgt) => {
+            if null_array_contains_run_end_encoded(orig_tgt) {
+                uniq_tgt.clone()
+            } else {
+                DataType::Null
+            }
+        }
         (
             DataType::Dictionary(k, src_val),
             DataType::Dictionary(_, orig_tgt_val),

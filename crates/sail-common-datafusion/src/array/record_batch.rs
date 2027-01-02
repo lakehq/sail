@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
-    Array, ArrayRef, RecordBatch, RecordBatchOptions, new_empty_array, new_null_array,
-};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use datafusion::arrow::compute::CastOptions;
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit, UnionFields,
@@ -19,6 +17,7 @@ pub use crate::array::container_walk::{
     mask_inactive_slots, prepare_list_values_and_offsets, restore_inactive_nulls_after_mask,
     transform_arrow_array_with_fields, visible_offset_slice, walk_arrow_array,
 };
+use crate::array::encoding::try_new_null_array;
 pub use crate::array::ipc::{read_record_batches, record_batch_with_schema, write_record_batches};
 pub use crate::array::relabel::{
     can_relabel_allowing_dropped_type_metadata, can_relabel_zero_copy,
@@ -386,11 +385,7 @@ pub fn cast_array_for_coercion(
         },
         &mut |arr, _, tf, active_mask| {
             if arr.data_type().is_null() {
-                return Ok(Some(if arr.is_empty() {
-                    new_empty_array(tf.data_type())
-                } else {
-                    new_null_array(tf.data_type(), arr.len())
-                }));
+                return Ok(Some(try_new_null_array(tf.data_type(), arr.len())?));
             }
             if matches!(
                 arr.data_type(),

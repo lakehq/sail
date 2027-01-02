@@ -38,7 +38,9 @@ use sail_common_datafusion::array::container_walk::{
     StructMatchMode, WalkConfig, cast_with_options_euclid, mask_inactive_slots,
     restore_inactive_nulls_after_mask, walk_arrow_array,
 };
-use sail_common_datafusion::array::encoding::{unpack_encoded_array, unpack_encoded_scalar_ref};
+use sail_common_datafusion::array::encoding::{
+    try_new_null_array, unpack_encoded_array, unpack_encoded_scalar_ref,
+};
 use sail_common_datafusion::array::timestamp_shift::{
     TimestampShiftDirection, cast_date_to_timestamp_masked,
     cast_timestamp_array_tz_and_unit_masked, shift_timestamp_array_ticks_masked,
@@ -672,11 +674,7 @@ impl ConvertTz {
                 },
                 &mut |arr, _, tf, active_mask| {
                     if arr.data_type().is_null() {
-                        return Ok(Some(if arr.is_empty() {
-                            new_empty_array(tf.data_type())
-                        } else {
-                            new_null_array(tf.data_type(), arr.len())
-                        }));
+                        return Ok(Some(try_new_null_array(tf.data_type(), arr.len())?));
                     }
                     match (arr.data_type(), tf.data_type()) {
                         (
