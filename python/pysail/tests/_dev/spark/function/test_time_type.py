@@ -6338,3 +6338,145 @@ def test_encoded_union_struct_fsl_ree16_33k_rows_and_passthrough(spark, tmp_path
         assert total_rows == 4
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers narrow REE16 inside List/LargeList/ListView/LargeListView/Map/Dict and 33k COALESCE/UNION",
+)
+def test_encoded_nested_list_map_dict_ree16_and_coalesce_33k(spark, tmp_path):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+
+    # 1. Default-batch-size 4,000-row Dictionary(List/LargeList/ListView/LargeListView/Map/Struct-Dict-List(REE16))
+    #    where 4,000 * 10 = 40,000 > i16::MAX (32,767).
+    n_list = 4_000
+    ree16_20 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([10, 20], type=pa.int16()),
+        pa.array([100, 200], type=pa.int64()),
+    )
+    list_ree16 = pa.ListArray.from_arrays(pa.array([0, 10, 20], type=pa.int32()), ree16_20)
+    large_list_ree16 = pa.LargeListArray.from_arrays(pa.array([0, 10, 20], type=pa.int64()), ree16_20)
+    list_view_ree16 = pa.ListViewArray.from_arrays(
+        pa.array([0, 10], type=pa.int32()),
+        pa.array([10, 10], type=pa.int32()),
+        ree16_20,
+    )
+    large_list_view_ree16 = pa.LargeListViewArray.from_arrays(
+        pa.array([0, 10], type=pa.int64()),
+        pa.array([10, 10], type=pa.int64()),
+        ree16_20,
+    )
+    map_keys_20 = pa.array(list(range(20)), type=pa.int64())
+    map_ree16 = pa.MapArray.from_arrays(pa.array([0, 10, 20], type=pa.int32()), map_keys_20, ree16_20)
+    st_list_ree16 = pa.StructArray.from_arrays([list_ree16], names=["xs"])
+    st_llist_ree16 = pa.StructArray.from_arrays([large_list_ree16], names=["xs"])
+    st_dict_list_ree16 = pa.StructArray.from_arrays(
+        [pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), list_ree16)],
+        names=["d"],
+    )
+    keys_4k = pa.array([i % 2 for i in range(n_list)], type=pa.int8())
+    keys_4k_null = pa.array([None if i % 10 == 0 else (i % 2) for i in range(n_list)], type=pa.int8())
+
+    path_4k = tmp_path / "encoded_list_map_4k.arrow"
+    tbl_4k = pa.table(
+        {
+            "dl": pa.DictionaryArray.from_arrays(keys_4k, list_ree16),
+            "dl_null": pa.DictionaryArray.from_arrays(keys_4k_null, list_ree16),
+            "dll": pa.DictionaryArray.from_arrays(keys_4k, large_list_ree16),
+            "dlv": pa.DictionaryArray.from_arrays(keys_4k, list_view_ree16),
+            "dllv": pa.DictionaryArray.from_arrays(keys_4k, large_list_view_ree16),
+            "dmp": pa.DictionaryArray.from_arrays(keys_4k, map_ree16),
+            "dmp_null": pa.DictionaryArray.from_arrays(keys_4k_null, map_ree16),
+            "dsl": pa.DictionaryArray.from_arrays(keys_4k, st_list_ree16),
+            "dsll": pa.DictionaryArray.from_arrays(keys_4k, st_llist_ree16),
+            "dsdl": pa.DictionaryArray.from_arrays(keys_4k, st_dict_list_ree16),
+        }
+    )
+    with pa_ipc.new_file(str(path_4k), tbl_4k.schema) as writer:
+        writer.write_table(tbl_4k)
+
+    # 2. 33,000-row Dict(Struct<d: Dict(REE16)>) and REE32/Dict(Struct<ts: NTZ/TS, k: REE16>) COALESCE/UNION.
+    n_33k = 33_000
+    ts_us = 1_704_067_200_000_000  # 2024-01-01 00:00:00
+    ree16_2 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int16()),
+        pa.array([10, 20], type=pa.int64()),
+    )
+    st_dict_ree16 = pa.StructArray.from_arrays(
+        [pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), ree16_2)],
+        names=["d"],
+    )
+    st_ntz = pa.StructArray.from_arrays(
+        [pa.array([ts_us, ts_us], type=pa.timestamp("us")), ree16_2],
+        names=["ts", "k"],
+    )
+    st_utc = pa.StructArray.from_arrays(
+        [pa.array([ts_us, ts_us], type=pa.timestamp("us", tz="UTC")), ree16_2],
+        names=["ts", "k"],
+    )
+    st_ntz_i32 = pa.StructArray.from_arrays(
+        [pa.array([ts_us, ts_us], type=pa.timestamp("us")), pa.array([1, 2], type=pa.int32()), ree16_2],
+        names=["ts", "x", "k"],
+    )
+    st_utc_i64 = pa.StructArray.from_arrays(
+        [pa.array([ts_us, ts_us], type=pa.timestamp("us", tz="UTC")), pa.array([1, 2], type=pa.int64()), ree16_2],
+        names=["ts", "x", "k"],
+    )
+    keys_33k = pa.array([i % 2 for i in range(n_33k)], type=pa.int8())
+    keys_33k_null = pa.array([None if i % 10 == 0 else (i % 2) for i in range(n_33k)], type=pa.int8())
+
+    path_33k = tmp_path / "encoded_coalesce_33k.arrow"
+    tbl_33k = pa.table(
+        {
+            "dsd": pa.DictionaryArray.from_arrays(keys_33k, st_dict_ree16),
+            "ree_ntz": pa.RunEndEncodedArray.from_arrays(pa.array([16_500, n_33k], type=pa.int32()), st_ntz),
+            "ree_ts": pa.RunEndEncodedArray.from_arrays(pa.array([16_500, n_33k], type=pa.int32()), st_utc),
+            "dict_ntz": pa.DictionaryArray.from_arrays(keys_33k, st_ntz),
+            "dict_ntz_null": pa.DictionaryArray.from_arrays(keys_33k_null, st_ntz),
+            "dict_ts": pa.DictionaryArray.from_arrays(keys_33k, st_utc),
+            "dict_ntz_i32": pa.DictionaryArray.from_arrays(keys_33k, st_ntz_i32),
+            "dict_ts_i64": pa.DictionaryArray.from_arrays(keys_33k, st_utc_i64),
+        }
+    )
+    with pa_ipc.new_file(str(path_33k), tbl_33k.schema) as writer:
+        writer.write_table(tbl_33k)
+
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        spark.read.format("arrow").load(str(path_4k)).createOrReplaceTempView("v_enc_4k")
+        assert spark.sql("SELECT COUNT(CAST(dl AS ARRAY<BIGINT>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dl AS STRING)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dl_null AS ARRAY<BIGINT>)) FROM v_enc_4k").first()[0] == 3_600
+        assert spark.sql("SELECT COUNT(CAST(dll AS ARRAY<BIGINT>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dlv AS ARRAY<BIGINT>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dllv AS ARRAY<BIGINT>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dmp AS MAP<BIGINT, BIGINT>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dmp AS STRING)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dmp_null AS MAP<BIGINT, BIGINT>)) FROM v_enc_4k").first()[0] == 3_600
+        assert spark.sql("SELECT COUNT(CAST(dsl AS STRUCT<xs: ARRAY<BIGINT>>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dsl AS STRING)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dsll AS STRUCT<xs: ARRAY<BIGINT>>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dsdl AS STRUCT<d: ARRAY<BIGINT>>)) FROM v_enc_4k").first()[0] == n_list
+        assert spark.sql("SELECT COUNT(CAST(dsdl AS STRING)) FROM v_enc_4k").first()[0] == n_list
+
+        spark.read.format("arrow").load(str(path_33k)).createOrReplaceTempView("v_enc_c33k")
+        assert spark.sql("SELECT COUNT(CAST(dsd AS STRUCT<d: BIGINT>)) FROM v_enc_c33k").first()[0] == n_33k
+        assert spark.sql("SELECT COUNT(CAST(dsd AS STRING)) FROM v_enc_c33k").first()[0] == n_33k
+        assert spark.sql("SELECT COUNT(COALESCE(ree_ntz, ree_ts)) FROM v_enc_c33k").first()[0] == n_33k
+        assert spark.sql("SELECT COUNT(COALESCE(dict_ntz, dict_ts)) FROM v_enc_c33k").first()[0] == n_33k
+        assert spark.sql("SELECT COUNT(COALESCE(dict_ntz_null, dict_ts)) FROM v_enc_c33k").first()[0] == n_33k
+        assert spark.sql("SELECT COUNT(COALESCE(dict_ntz_i32, dict_ts_i64)) FROM v_enc_c33k").first()[0] == n_33k
+        assert sorted(
+            r[0]
+            for r in spark.sql(
+                "SELECT DISTINCT CAST(COALESCE(dict_ntz_null, dict_ts).ts AS STRING) FROM v_enc_c33k"
+            ).collect()
+        ) == ["2023-12-31 16:00:00", "2024-01-01 00:00:00"]
+        assert (
+            spark.sql(
+                "SELECT COUNT(*) FROM (SELECT ree_ntz AS s FROM v_enc_c33k UNION ALL SELECT ree_ts AS s FROM v_enc_c33k)"
+            ).first()[0]
+            == n_33k * 2
+        )
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)

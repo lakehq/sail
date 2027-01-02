@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields,
+    DataType, Field, FieldRef, Fields, IntervalUnit, Metadata, TimeUnit, UnionFields,
 };
 use datafusion_common::{DFSchema, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
@@ -12,7 +12,7 @@ use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::data_type::{
     data_types_have_aligned_struct_names, has_aligned_field_names, has_unique_field_names,
     list_element_field, struct_fields_by_name, struct_names_same_unique_set,
-    unwrap_dictionary_and_ree, unwrap_encoded_field,
+    unpacked_values_nullable, unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
 use sail_common_datafusion::metadata::{
     cast_output_nullable, coerce_nested_type, coerced_type_field, data_type_contains_time,
@@ -402,6 +402,70 @@ pub(crate) fn common_timestamp_ntz_type(
     }
 }
 
+fn merge_ree_metadata(dt: &DataType, metadata: &mut Metadata) {
+    if let DataType::RunEndEncoded(_, v) = dt {
+        for (k, val) in v.metadata() {
+            if !metadata.contains_key(k) {
+                metadata.insert(k.clone(), val.clone());
+            }
+        }
+        merge_ree_metadata(v.data_type(), metadata);
+    }
+}
+
+/// Unwraps `RunEndEncoded` wrappers recursively while preserving `Dictionary` wrappers,
+/// metadata, and widened nullability so unpacked common timestamp targets never retain
+/// narrow `RunEndEncoded` children that cannot hold expanded logical batch lengths.
+fn unwrap_ree_data_type(dt: &DataType) -> DataType {
+    let map_field = |f: &FieldRef| {
+        let inner = unwrap_ree_data_type(f.data_type());
+        if &inner == f.data_type() {
+            Arc::clone(f)
+        } else {
+            let mut metadata = f.metadata().clone();
+            merge_ree_metadata(f.data_type(), &mut metadata);
+            let nullable = f.is_nullable()
+                || (!matches!(
+                    inner,
+                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                ) && unpacked_values_nullable(f.data_type()));
+            Arc::new(
+                f.as_ref()
+                    .clone()
+                    .with_data_type(inner)
+                    .with_nullable(nullable)
+                    .with_metadata(metadata),
+            )
+        }
+    };
+    match dt {
+        DataType::RunEndEncoded(_, v) => unwrap_ree_data_type(v.data_type()),
+        DataType::Dictionary(k, v) => {
+            let inner = unwrap_ree_data_type(v);
+            if &inner == v.as_ref() {
+                dt.clone()
+            } else {
+                DataType::Dictionary(k.clone(), Box::new(inner))
+            }
+        }
+        DataType::List(f) => DataType::List(map_field(f)),
+        DataType::LargeList(f) => DataType::LargeList(map_field(f)),
+        DataType::ListView(f) => DataType::ListView(map_field(f)),
+        DataType::LargeListView(f) => DataType::LargeListView(map_field(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(map_field(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(map_field(f), *sorted),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(map_field).collect()),
+        DataType::Union(fields, mode) => {
+            let (ids, new_fields): (Vec<i8>, Vec<FieldRef>) =
+                fields.iter().map(|(id, f)| (id, map_field(f))).unzip();
+            UnionFields::try_new(ids, new_fields)
+                .map(|uf| DataType::Union(uf, *mode))
+                .unwrap_or_else(|_| dt.clone())
+        }
+        _ => dt.clone(),
+    }
+}
+
 /// The common type of two types whose TIMESTAMP values are in the session time zone, and whether
 /// a position mixes TIMESTAMP_NTZ and TIMESTAMP.
 fn common_timestamp_type(
@@ -412,11 +476,16 @@ fn common_timestamp_type(
     let field = |left: &FieldRef, right: &FieldRef| {
         let (data_type, mixed) =
             common_timestamp_type(left.data_type(), right.data_type(), session_timezone)?;
-        let target = Field::new(
-            left.name(),
-            data_type,
-            left.is_nullable() || right.is_nullable(),
-        );
+        let nullable = left.is_nullable()
+            || right.is_nullable()
+            || (!matches!(
+                data_type,
+                DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+            ) && ((&data_type != left.data_type()
+                && unpacked_values_nullable(left.data_type()))
+                || (&data_type != right.data_type()
+                    && unpacked_values_nullable(right.data_type()))));
+        let target = Field::new(left.name(), data_type, nullable);
         let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()]).ok()?;
         Some((
             Arc::new(overlay_type_metadata(left.as_ref(), &merged)),
@@ -424,7 +493,7 @@ fn common_timestamp_type(
         ))
     };
     if left == right {
-        return Some((left.clone(), false));
+        return Some((unwrap_ree_data_type(left), false));
     }
     match (
         unwrap_dictionary_and_ree(left),
@@ -501,6 +570,7 @@ fn common_timestamp_type(
                 mixed,
             ))
         }
+        (a, b) if a == b => Some((a.clone(), false)),
         _ => None,
     }
 }
@@ -624,15 +694,19 @@ fn with_session_timestamps(
     session_timezone: &Arc<str>,
 ) -> DataType {
     let field = |field: &FieldRef, others: &[&DataType]| {
+        let data_type = with_session_timestamps(field.data_type(), others, session_timezone);
+        let nullable = field.is_nullable()
+            || (!matches!(
+                data_type,
+                DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+            ) && &data_type != field.data_type()
+                && unpacked_values_nullable(field.data_type()));
         Arc::new(
             field
                 .as_ref()
                 .clone()
-                .with_data_type(with_session_timestamps(
-                    field.data_type(),
-                    others,
-                    session_timezone,
-                )),
+                .with_data_type(data_type)
+                .with_nullable(nullable),
         )
     };
     fn elements<'a>(others: &[&'a DataType]) -> Vec<&'a DataType> {
@@ -723,7 +797,7 @@ fn with_session_timestamps(
                 })
                 .collect(),
         ),
-        _ => data_type.clone(),
+        _ => unwrap_ree_data_type(data_type),
     }
 }
 

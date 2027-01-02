@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, FixedSizeListArray,
-    Int32Array, PrimitiveArray, RunArray, StructArray, UnionArray, downcast_dictionary_array,
-    make_array, new_empty_array,
+    GenericListArray, GenericListViewArray, Int32Array, MapArray, OffsetSizeTrait, PrimitiveArray,
+    RunArray, StructArray, UnionArray, downcast_dictionary_array, make_array, new_empty_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{CastOptions, cast_with_options, take};
 use datafusion::arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Field, RunEndIndexType,
+    ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Field, FieldRef,
+    RunEndIndexType,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result, ScalarValue};
@@ -247,9 +248,17 @@ pub(crate) fn contains_narrow_ree_for_take(dt: &DataType, take_len: usize) -> bo
             (re.data_type() == &DataType::Int16 && take_len > i16::MAX as usize)
                 || contains_narrow_ree_for_take(values.data_type(), take_len)
         }
+        DataType::Dictionary(_, values) => contains_narrow_ree_for_take(values, take_len),
         DataType::Struct(fields) => fields
             .iter()
             .any(|f| contains_narrow_ree_for_take(f.data_type(), take_len)),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => {
+            take_len > 0 && contains_narrow_ree_for_take(field.data_type(), usize::MAX)
+        }
         DataType::FixedSizeList(field, len) if *len > 0 => {
             let expanded = usize::try_from(*len).map_or(usize::MAX, |n| take_len.saturating_mul(n));
             contains_narrow_ree_for_take(field.data_type(), expanded)
@@ -259,6 +268,58 @@ pub(crate) fn contains_narrow_ree_for_take(dt: &DataType, take_len: usize) -> bo
             .any(|(_, f)| contains_narrow_ree_for_take(f.data_type(), take_len)),
         _ => false,
     }
+}
+
+fn update_field_for_safe_child(field: &FieldRef, child: &ArrayRef) -> FieldRef {
+    if child.data_type() == field.data_type() && (field.is_nullable() || child.null_count() == 0) {
+        Arc::clone(field)
+    } else {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(child.data_type().clone())
+                .with_nullable(field.is_nullable() || child.null_count() > 0),
+        )
+    }
+}
+
+fn make_take_safe_list<O: OffsetSizeTrait>(array: &ArrayRef, field: &FieldRef) -> Result<ArrayRef> {
+    let list = array
+        .as_any()
+        .downcast_ref::<GenericListArray<O>>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(format!("Failed to downcast {}ListArray", O::PREFIX))
+        })?;
+    let safe_vals = make_take_safe(list.values(), false, usize::MAX)?;
+    let nf = update_field_for_safe_child(field, &safe_vals);
+    Ok(Arc::new(GenericListArray::<O>::try_new(
+        nf,
+        list.offsets().clone(),
+        safe_vals,
+        list.nulls().cloned(),
+    )?))
+}
+
+fn make_take_safe_list_view<O: OffsetSizeTrait>(
+    array: &ArrayRef,
+    field: &FieldRef,
+) -> Result<ArrayRef> {
+    let lv = array
+        .as_any()
+        .downcast_ref::<GenericListViewArray<O>>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(format!("Failed to downcast {}ListViewArray", O::PREFIX))
+        })?;
+    let safe_vals = make_take_safe(lv.values(), false, usize::MAX)?;
+    let nf = update_field_for_safe_child(field, &safe_vals);
+    Ok(Arc::new(GenericListViewArray::<O>::try_new(
+        nf,
+        lv.offsets().clone(),
+        lv.sizes().clone(),
+        safe_vals,
+        lv.nulls().cloned(),
+    )?))
 }
 
 pub(crate) fn make_take_safe(
@@ -276,6 +337,19 @@ pub(crate) fn make_take_safe(
             let unpacked = unpack_encoded_array(array)?;
             make_take_safe(&unpacked, has_null_indices, take_len)
         }
+        DataType::Dictionary(k, _) => dispatch_dict_key!(k.as_ref(), |K| {
+            let dict = array
+                .as_any()
+                .downcast_ref::<DictionaryArray<K>>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast DictionaryArray".to_string())
+                })?;
+            let safe_vals = make_take_safe(dict.values(), false, take_len)?;
+            Ok(Arc::new(DictionaryArray::<K>::try_new(
+                dict.keys().clone(),
+                safe_vals,
+            )?))
+        }),
         DataType::Struct(fields) => {
             let s = array.as_struct_opt().ok_or_else(|| {
                 DataFusionError::Internal("Failed to downcast StructArray".to_string())
@@ -290,16 +364,7 @@ pub(crate) fn make_take_safe(
                     ))
                 })?;
                 let safe_c = make_take_safe(c, has_null_indices, take_len)?;
-                let nf = if safe_c.data_type() == f.data_type() {
-                    Arc::clone(f)
-                } else {
-                    Arc::new(
-                        f.as_ref()
-                            .clone()
-                            .with_data_type(safe_c.data_type().clone()),
-                    )
-                };
-                new_fields.push(nf);
+                new_fields.push(update_field_for_safe_child(f, &safe_c));
                 new_cols.push(safe_c);
             }
             Ok(Arc::new(StructArray::try_new_with_length(
@@ -307,6 +372,28 @@ pub(crate) fn make_take_safe(
                 new_cols,
                 s.nulls().cloned(),
                 s.len(),
+            )?))
+        }
+        DataType::List(field) => make_take_safe_list::<i32>(array, field),
+        DataType::LargeList(field) => make_take_safe_list::<i64>(array, field),
+        DataType::ListView(field) => make_take_safe_list_view::<i32>(array, field),
+        DataType::LargeListView(field) => make_take_safe_list_view::<i64>(array, field),
+        DataType::Map(field, ordered) => {
+            let map = array.as_map_opt().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast MapArray".to_string())
+            })?;
+            let entries_ref: ArrayRef = Arc::new(map.entries().clone());
+            let safe_entries_ref = make_take_safe(&entries_ref, false, usize::MAX)?;
+            let safe_entries = safe_entries_ref.as_struct_opt().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast Map entries StructArray".to_string())
+            })?;
+            let nf = update_field_for_safe_child(field, &safe_entries_ref);
+            Ok(Arc::new(MapArray::try_new(
+                nf,
+                map.offsets().clone(),
+                safe_entries.clone(),
+                map.nulls().cloned(),
+                *ordered,
             )?))
         }
         DataType::FixedSizeList(field, len) if *len > 0 => {
@@ -318,16 +405,7 @@ pub(crate) fn make_take_safe(
                 })?;
             let expanded = usize::try_from(*len).map_or(usize::MAX, |n| take_len.saturating_mul(n));
             let safe_vals = make_take_safe(fsl.values(), has_null_indices, expanded)?;
-            let nf = if safe_vals.data_type() == field.data_type() {
-                Arc::clone(field)
-            } else {
-                Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(safe_vals.data_type().clone()),
-                )
-            };
+            let nf = update_field_for_safe_child(field, &safe_vals);
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 nf,
                 *len,
@@ -358,12 +436,7 @@ pub(crate) fn make_take_safe(
                     new_children.push(safe_child);
                 } else if contains_narrow_ree_for_take(f.data_type(), take_len) {
                     let safe_child = make_take_safe(child, false, take_len)?;
-                    let nf = Arc::new(
-                        f.as_ref()
-                            .clone()
-                            .with_data_type(safe_child.data_type().clone()),
-                    );
-                    new_fields.push((type_id, nf));
+                    new_fields.push((type_id, update_field_for_safe_child(f, &safe_child)));
                     new_children.push(safe_child);
                 } else {
                     new_fields.push((type_id, Arc::clone(f)));

@@ -1895,11 +1895,7 @@ where
         ) => coerce_fn(lhs_value_type, rhs_value_type),
         (d @ Dictionary(_, value_type), other_type)
         | (other_type, d @ Dictionary(_, value_type))
-            if preserve_dictionaries
-                && (value_type.as_ref() == other_type
-                    || (other_type.is_null()
-                        && !crate::metadata::data_type_contains_ree_time(d)
-                        && can_cast_types(&DataType::Null, d))) =>
+            if preserve_dictionaries && value_type.as_ref() == other_type =>
         {
             Some(d.clone())
         }

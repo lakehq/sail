@@ -264,7 +264,7 @@ fn all_nested_structs_native_castable(
     {
         return false;
     }
-    match (from, unwrap_dictionary_and_ree(to)) {
+    match (from, to) {
         (DataType::Struct(a), DataType::Struct(b)) => {
             if !allow_reorder_by_name || struct_names_aligned_and_unique(a, b) {
                 struct_names_aligned_and_unique(a, b)

@@ -1962,6 +1962,29 @@ where
         Some((_, dst_v)) => owned_target.as_ref().unwrap_or(dst_v.as_ref()),
         None => target_field,
     };
+    if preserve_dst.is_none() && contains_narrow_ree_for_take(target_field.data_type(), logical_len)
+    {
+        let take_src = make_take_safe(&active_values, false, logical_len)?;
+        let idx_array = Int32Array::from(expand_indices.unwrap_or_default());
+        let unpacked = take(take_src.as_ref(), &idx_array, None)?;
+        let unpacked_source = if unpacked.data_type() == val_source.data_type() {
+            val_source
+        } else {
+            Cow::Owned(
+                val_source
+                    .into_owned()
+                    .with_data_type(unpacked.data_type().clone()),
+            )
+        };
+        return walk_arrow_array(
+            &unpacked,
+            &unpacked_source,
+            target_field,
+            active_mask,
+            cfg,
+            leaf_fn,
+        );
+    }
     let mut converted = walk_arrow_array(
         &active_values,
         &val_source,
@@ -2000,8 +2023,9 @@ where
             dst_v,
         )
     } else {
+        let take_src = make_take_safe(&converted, false, logical_len)?;
         let idx_array = Int32Array::from(expand_indices.unwrap_or_default());
-        let unpacked = take(converted.as_ref(), &idx_array, None)?;
+        let unpacked = take(take_src.as_ref(), &idx_array, None)?;
         if cfg.mask_inactive
             && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
         {

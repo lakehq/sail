@@ -8,7 +8,8 @@ use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_with_type_metadata, widen_mixed_time_arguments,
+    TYPE_METADATA_KEYS, cast_with_type_metadata, data_type_contains_ree_time,
+    widen_mixed_time_arguments,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::conditional::coalesce::CoalesceFunc;
@@ -208,7 +209,19 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         ));
     }
     let condition = build_nullif_condition(left.clone(), right, schema, &function_context)?;
-    let case_expr = when(condition, lit(ScalarValue::Null)).otherwise(left)?;
+    let null_expr = match ScalarValue::try_from(&left_type) {
+        Ok(scalar)
+            if matches!(left_type, DataType::Dictionary(_, _))
+                && !data_type_contains_ree_time(&left_type)
+                && scalar.to_array_of_size(1).is_ok() =>
+        {
+            let metadata = (!left_return_field.metadata().is_empty())
+                .then(|| left_return_field.metadata().clone().into());
+            expr::Expr::Literal(scalar, metadata)
+        }
+        _ => lit(ScalarValue::Null),
+    };
+    let case_expr = when(condition, null_expr).otherwise(left)?;
     Ok(preserve_left_type_metadata(case_expr, &left_return_field))
 }
 
