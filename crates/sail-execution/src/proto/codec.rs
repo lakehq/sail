@@ -248,6 +248,7 @@ use sail_function::scalar::math::bround::BRound;
 use sail_function::scalar::math::ceil_floor::{Ceil, Floor};
 use sail_function::scalar::math::conv::Conv;
 use sail_function::scalar::math::div::Div;
+use sail_function::scalar::math::greatest_least::{Greatest, Least};
 use sail_function::scalar::math::negative::Negative;
 use sail_function::scalar::math::pmod::Pmod;
 use sail_function::scalar::math::rand_poisson::RandPoisson;
@@ -5161,8 +5162,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "rtrim" => Ok(Arc::new(ScalarUDF::from(RtrimFunc::new()))),
             "replace" => Ok(Arc::new(ScalarUDF::from(ReplaceFunc::new()))),
             "format_string" => Ok(Arc::new(ScalarUDF::from(FormatStringFunc::new()))),
-            "greatest" => Ok(Arc::new(ScalarUDF::from(GreatestFunc::new()))),
-            "least" => Ok(Arc::new(ScalarUDF::from(LeastFunc::new()))),
+            "greatest" => Ok(Arc::new(ScalarUDF::from(Greatest::new()))),
+            "least" => Ok(Arc::new(ScalarUDF::from(Least::new()))),
             "length" => Ok(Arc::new(ScalarUDF::from(SparkLengthFunc::new()))),
             "levenshtein" => Ok(Arc::new(ScalarUDF::from(Levenshtein::new()))),
             "make_valid_utf8" => Ok(Arc::new(ScalarUDF::from(MakeValidUtf8::new()))),
@@ -5426,6 +5427,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MixedNumeric>()
             || node_inner.is::<CorrelationCast>()
             || node_inner.is::<FormatStringFunc>()
+            || node_inner.is::<Greatest>()
+            || node_inner.is::<Least>()
             || node_inner.is::<GreatestFunc>()
             || node_inner.is::<LeastFunc>()
             || node_inner.is::<FormatNumber>()

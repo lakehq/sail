@@ -3379,11 +3379,73 @@ def test_set_op_nullable_struct_temporal_widening_and_mismatched_struct_names(sp
             "named_struct('x', TIMESTAMP '2024-07-15 12:00:00', 'y', 2)) FROM range(2)",
             "SELECT array(named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'b', 1), "
             "named_struct('x', TIMESTAMP '2024-07-15 12:00:00', 'y', 2))",
+            "SELECT GREATEST(named_struct('a', 1, 'b', 10), named_struct('x', 2, 'y', 20))",
+            "SELECT LEAST(named_struct('a', 1, 'b', 10), named_struct('x', 2, 'y', 20))",
+            "SELECT GREATEST(named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'b', 1), "
+            "named_struct('x', TIMESTAMP '2024-07-15 12:00:00', 'y', 2))",
+            "SELECT LEAST(named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'b', 1), "
+            "named_struct('x', TIMESTAMP '2024-07-15 12:00:00', 'y', 2))",
+            "SELECT GREATEST(named_struct('a', DATE '2024-07-15'), named_struct('x', TIMESTAMP '2024-07-15 12:00:00'))",
+            "SELECT LEAST(named_struct('a', DATE '2024-07-15'), named_struct('x', TIMESTAMP '2024-07-15 12:00:00'))",
+            "SELECT GREATEST(array(named_struct('a', 1)), array(named_struct('x', 2)))",
+            "SELECT GREATEST(named_struct('s', named_struct('a', 1)), named_struct('s', named_struct('x', 2)))",
+            "SELECT GREATEST(CAST(NULL AS STRUCT<a: INT>), named_struct('x', 2))",
+            "SELECT element_at(map(named_struct('a', 1), 10), named_struct('x', 1))",
+            "SELECT try_element_at(map(named_struct('a', 1), 10), named_struct('x', 1))",
         ]:
-            if is_jvm_spark():
-                continue
             with pytest.raises(Exception):  # noqa: B017, PT011
                 spark.sql(sql).collect()
+
+        # Matching struct field names in GREATEST/LEAST and positional UNION/CAST stay intact.
+        matching = spark.sql(
+            """
+            SELECT
+                CAST(GREATEST(named_struct('a', 1, 'b', 10), named_struct('a', 2L, 'b', 5)) AS STRING),
+                typeof(GREATEST(named_struct('a', 1, 'b', 10), named_struct('a', 2L, 'b', 5))),
+                CAST(LEAST(named_struct('a', 1, 'b', 10), named_struct('a', 2L, 'b', 5)) AS STRING),
+                CAST(GREATEST(
+                    named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'b', 1),
+                    named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 2)
+                ) AS STRING),
+                typeof(GREATEST(
+                    named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'b', 1),
+                    named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 2)
+                )),
+                CAST(LEAST(
+                    named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'b', 1),
+                    named_struct('a', TIMESTAMP '2024-07-15 12:00:00', 'b', 2)
+                ) AS STRING),
+                CAST(GREATEST(named_struct('a', 1, 'a', 10), named_struct('a', 1L, 'a', 20)) AS STRING),
+                typeof(GREATEST(named_struct('a', 1, 'a', 10), named_struct('a', 1L, 'a', 20))),
+                CAST(CAST(named_struct('a', 1) AS STRUCT<x: BIGINT>) AS STRING),
+                typeof(CAST(named_struct('a', 1) AS STRUCT<x: BIGINT>))
+            """
+        ).first()
+        assert tuple(matching) == (
+            "{2, 5}",
+            "struct<a:bigint,b:int>",
+            "{1, 10}",
+            "{2024-07-15 12:00:00, 2}",
+            "struct<a:timestamp,b:int>",
+            "{2024-07-15 12:00:00, 1}",
+            "{1, 20}",
+            "struct<a:bigint,a:int>",
+            "{1}",
+            "struct<x:bigint>",
+        )
+
+        union_pos_df = spark.sql(
+            """
+            SELECT named_struct('a', 1, 'b', 10) AS s
+            UNION ALL
+            SELECT named_struct('x', 2, 'y', 20) AS s
+            """
+        )
+        assert union_pos_df.schema["s"].dataType.simpleString() == "struct<a:int,b:int>"
+        assert sorted(r[0] for r in union_pos_df.selectExpr("CAST(s AS STRING)").collect()) == [
+            "{1, 10}",
+            "{2, 20}",
+        ]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
         spark.conf.set("spark.sql.ansi.enabled", prev_ansi)

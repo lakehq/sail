@@ -18,8 +18,8 @@ use sail_common_datafusion::array::container_walk::{
 };
 use sail_common_datafusion::array::encoding::try_new_null_array;
 use sail_common_datafusion::data_type::{
-    has_unique_field_names, list_element_field, struct_names_aligned_and_unique,
-    struct_names_same_unique_set, unwrap_dictionary_and_ree,
+    has_aligned_field_names, has_unique_field_names, list_element_field,
+    struct_names_aligned_and_unique, struct_names_same_unique_set, unwrap_dictionary_and_ree,
 };
 
 /// Returns whether two Arrow data types are compatible physical representations of
@@ -378,6 +378,61 @@ pub fn all_nested_structs_coercible_by_name(from: &DataType, to: &DataType) -> b
     all_nested_structs_native_castable(from, to, true)
 }
 
+/// Returns `true` when every `Struct` pair at matching nesting positions either shares the same
+/// unique set of field names (aligned or reordered) or has identically aligned field names
+/// (covering duplicate-name structs). Mismatched struct field names return `false`.
+fn all_nested_structs_have_coercible_names(from: &DataType, to: &DataType) -> bool {
+    match (
+        unwrap_dictionary_and_ree(from),
+        unwrap_dictionary_and_ree(to),
+    ) {
+        (DataType::Null, _) | (_, DataType::Null) => true,
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            if struct_names_same_unique_set(a, b) {
+                let b_by_name: BTreeMap<&str, &FieldRef> =
+                    b.iter().map(|f| (f.name().as_str(), f)).collect();
+                a.iter().all(|fa| {
+                    b_by_name.get(fa.name().as_str()).is_some_and(|fb| {
+                        all_nested_structs_have_coercible_names(fa.data_type(), fb.data_type())
+                    })
+                })
+            } else if has_aligned_field_names(a, b) {
+                a.iter().zip(b.iter()).all(|(fa, fb)| {
+                    all_nested_structs_have_coercible_names(fa.data_type(), fb.data_type())
+                })
+            } else {
+                false
+            }
+        }
+        (DataType::Struct(_), _) | (_, DataType::Struct(_)) => false,
+        (from_list, to_list)
+            if let (Some(a), Some(b)) =
+                (list_element_field(from_list), list_element_field(to_list)) =>
+        {
+            all_nested_structs_have_coercible_names(a.data_type(), b.data_type())
+        }
+        (DataType::Map(a, _), DataType::Map(b, _)) => {
+            if let (DataType::Struct(akv), DataType::Struct(bkv)) = (a.data_type(), b.data_type())
+                && let ([ak, av], [bk, bv]) = (akv.as_ref(), bkv.as_ref())
+            {
+                all_nested_structs_have_coercible_names(ak.data_type(), bk.data_type())
+                    && all_nested_structs_have_coercible_names(av.data_type(), bv.data_type())
+            } else {
+                all_nested_structs_have_coercible_names(a.data_type(), b.data_type())
+            }
+        }
+        (DataType::Union(a, am), DataType::Union(b, bm)) => {
+            am == bm
+                && a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|((tid_a, fa), (tid_b, fb))| {
+                    tid_a == tid_b
+                        && all_nested_structs_have_coercible_names(fa.data_type(), fb.data_type())
+                })
+        }
+        _ => true,
+    }
+}
+
 /// Replaces duplicate struct field names at any nesting level with temporary unique positional
 /// names so Arrow's name-based struct `cast` preserves every field independently.
 pub fn unique_struct_field_names(data_type: &DataType) -> DataType {
@@ -566,7 +621,9 @@ fn build_rename_target_type_with_mode(
                         })
                         .collect(),
                 )
-            } else {
+            } else if mode == StructCastMode::Positional
+                || has_aligned_field_names(src_fields, orig_tgt_fields)
+            {
                 DataType::Struct(
                     src_fields
                         .iter()
@@ -576,6 +633,8 @@ fn build_rename_target_type_with_mode(
                         })
                         .collect(),
                 )
+            } else {
+                from.clone()
             }
         }
         (DataType::List(src), orig_to_list, uniq_to_list)
@@ -792,9 +851,31 @@ pub fn cast_struct_positionally(expr: Expr, from: &DataType, to: &DataType, is_t
     cast_struct_with_mode(expr, from, to, None, is_try, StructCastMode::Positional)
 }
 
+/// Casts `expr` from `from` to `target_field` positionally across nested `Struct` containers,
+/// preserving top-level metadata and nullability from `target_field`.
+pub fn cast_struct_positionally_to_field(
+    expr: Expr,
+    from: &DataType,
+    target_field: FieldRef,
+    is_try: bool,
+) -> Expr {
+    let to = target_field.data_type();
+    cast_struct_with_mode(
+        expr,
+        from,
+        to,
+        Some(&target_field),
+        is_try,
+        StructCastMode::Positional,
+    )
+}
+
 /// Returns whether `from` can be coerced to `to` via [`cast_struct_for_coercion`] (requiring
-/// matching field counts and Arrow-castable child types after positional/by-name alignment).
+/// matching struct field names — aligned or same unique set — and Arrow-castable child types).
 pub fn can_cast_struct_for_coercion(from: &DataType, to: &DataType) -> bool {
+    if !all_nested_structs_have_coercible_names(from, to) {
+        return false;
+    }
     let unique_to = unique_struct_field_names(to);
     let renamed_type =
         build_rename_target_type_with_mode(from, to, &unique_to, StructCastMode::Coercion);
@@ -953,8 +1034,8 @@ fn unpacked_source_struct_type_for_target(from: &DataType, to: &DataType) -> (Da
 }
 
 /// Casts `expr` from `from` to `to` for implicit type coercion: reorders unique-field structs
-/// sharing the same field name set by name, while casting duplicate-field or renamed structs
-/// positionally.
+/// sharing the same field name set by name, while handling aligned duplicate-field structs
+/// positionally without renaming mismatched struct field names.
 pub fn cast_struct_for_coercion(expr: Expr, from: &DataType, to: &DataType, is_try: bool) -> Expr {
     if all_nested_structs_coercible_by_name(from, to) {
         return if is_try {
@@ -967,8 +1048,8 @@ pub fn cast_struct_for_coercion(expr: Expr, from: &DataType, to: &DataType, is_t
 }
 
 /// Casts `expr` from `from` to `target_field` for implicit type coercion, reordering unique-field
-/// structs sharing the same field name set by name while handling duplicate-field or renamed
-/// structs positionally.
+/// structs sharing the same field name set by name while handling aligned duplicate-field structs
+/// positionally without renaming mismatched struct field names.
 pub fn cast_struct_for_coercion_to_field(
     expr: Expr,
     from: &DataType,

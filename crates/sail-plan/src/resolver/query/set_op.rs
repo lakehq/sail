@@ -22,9 +22,9 @@ use sail_common_datafusion::data_type::{
     struct_names_same_unique_set, unwrap_dictionary_and_ree,
 };
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
-    field_time_precision, fields_have_same_logical_type, overlay_type_metadata,
-    sync_top_level_type_metadata,
+    TYPE_METADATA_KEYS, cast_output_nullable, cast_with_type_metadata, coerce_nested_type,
+    coerced_type_field, explicit_cast_target_field, field_time_precision,
+    fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
 };
 use sail_common_datafusion::schema::is_opaque_storage_field;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
@@ -36,7 +36,9 @@ use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use sail_function::scalar::map::transform_keys::TransformKeys;
 use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{
+    StructRename, cast_struct_positionally_to_field,
+};
 use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_expr_to_target_field};
 
 use crate::error::{PlanError, PlanResult};
@@ -397,49 +399,60 @@ impl PlanResolver<'_> {
     ) -> PlanResult<(LogicalPlan, LogicalPlan, Vec<Field>)> {
         let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
         let timezone = self.config.session_timezone_label();
-        let fields = left
-            .schema()
-            .fields()
-            .iter()
-            .zip(right.schema().fields())
-            .map(|(left_field, right_field)| {
-                let raw_data_type = set_operation_coercion(
-                    left_field.data_type(),
-                    right_field.data_type(),
-                    self.config.ansi_mode,
-                    &timezone,
-                )
-                .or_else(|| {
-                    if is_union {
-                        merge_structurally_equal_union_type(left_field, right_field)
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| {
-                    PlanError::analysis(format!(
-                        "incompatible set operation types: {} and {}",
+        let (fields, positional_renames): (Vec<Field>, Vec<bool>) =
+            left.schema()
+                .fields()
+                .iter()
+                .zip(right.schema().fields())
+                .map(|(left_field, right_field)| {
+                    let (raw_data_type, positional_rename) = match set_operation_coercion(
                         left_field.data_type(),
-                        right_field.data_type()
+                        right_field.data_type(),
+                        self.config.ansi_mode,
+                        &timezone,
+                    ) {
+                        Some(dt) => (dt, false),
+                        None if is_union => (
+                            merge_structurally_equal_union_type(left_field, right_field)
+                                .ok_or_else(|| {
+                                    PlanError::analysis(format!(
+                                        "incompatible set operation types: {} and {}",
+                                        left_field.data_type(),
+                                        right_field.data_type()
+                                    ))
+                                })?,
+                            true,
+                        ),
+                        None => {
+                            return Err(PlanError::analysis(format!(
+                                "incompatible set operation types: {} and {}",
+                                left_field.data_type(),
+                                right_field.data_type()
+                            )));
+                        }
+                    };
+                    let nullable = left_field.is_nullable() || right_field.is_nullable();
+                    let mut metadata = left_field.metadata().clone();
+                    if is_union {
+                        metadata.extend(right_field.metadata().clone());
+                    }
+                    let preserved = Field::new(left_field.name(), raw_data_type.clone(), nullable)
+                        .with_metadata(metadata);
+                    let data_type = coerce_nested_type(
+                        raw_data_type,
+                        &[left_field.data_type(), right_field.data_type()],
+                    )?;
+                    let target = Field::new(left_field.name(), data_type, nullable);
+                    let coerced =
+                        coerced_type_field(&target, &[left_field.as_ref(), right_field.as_ref()])?;
+                    Ok((
+                        overlay_type_metadata(&preserved, &coerced),
+                        positional_rename,
                     ))
-                })?;
-                let nullable = left_field.is_nullable() || right_field.is_nullable();
-                let mut metadata = left_field.metadata().clone();
-                if is_union {
-                    metadata.extend(right_field.metadata().clone());
-                }
-                let preserved = Field::new(left_field.name(), raw_data_type.clone(), nullable)
-                    .with_metadata(metadata);
-                let data_type = coerce_nested_type(
-                    raw_data_type,
-                    &[left_field.data_type(), right_field.data_type()],
-                )?;
-                let target = Field::new(left_field.name(), data_type, nullable);
-                let coerced =
-                    coerced_type_field(&target, &[left_field.as_ref(), right_field.as_ref()])?;
-                Ok(overlay_type_metadata(&preserved, &coerced))
-            })
-            .collect::<PlanResult<Vec<_>>>()?;
+                })
+                .collect::<PlanResult<Vec<_>>>()?
+                .into_iter()
+                .unzip();
 
         struct RewrittenBranchColumn {
             column: Column,
@@ -502,8 +515,8 @@ impl PlanResolver<'_> {
             let mut changed = false;
             let exprs = cols
                 .into_iter()
-                .zip(&fields)
-                .map(|(col, target_field)| {
+                .zip(fields.iter().zip(&positional_renames))
+                .map(|(col, (target_field, &positional_rename))| {
                     let expected_meta = sync_top_level_type_metadata(
                         col.col_field.metadata(),
                         target_field.metadata(),
@@ -524,12 +537,29 @@ impl PlanResolver<'_> {
                         } else {
                             Cow::Borrowed(col.source_field.as_ref())
                         };
-                        coerce_expr_to_target_field(
-                            col.expr,
-                            source_with_meta.as_ref(),
-                            target_field,
-                            plan.schema(),
-                        )?
+                        if positional_rename {
+                            let target = explicit_cast_target_field(
+                                target_field.data_type().clone(),
+                                cast_output_nullable(
+                                    source_with_meta.as_ref(),
+                                    target_field.data_type(),
+                                ),
+                                expected_meta,
+                            );
+                            cast_struct_positionally_to_field(
+                                col.expr,
+                                source_with_meta.data_type(),
+                                target,
+                                false,
+                            )
+                        } else {
+                            coerce_expr_to_target_field(
+                                col.expr,
+                                source_with_meta.as_ref(),
+                                target_field,
+                                plan.schema(),
+                            )?
+                        }
                     } else {
                         col.expr
                     };

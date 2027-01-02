@@ -7438,3 +7438,42 @@ def test_union_nullable_struct_date_timestamp_and_mixed_time_precision(spark):
         ]
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_greatest_least_struct_time_field_names(spark):
+    for fn in ("GREATEST", "LEAST"):
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(
+                f"SELECT {fn}("
+                f"  named_struct('a', CAST(TIME '01:02:03.12' AS TIME(2))),"
+                f"  named_struct('x', TIME '01:02:03.123456')"
+                f")"
+            ).collect()
+
+    row = spark.sql(
+        """
+        SELECT
+            CAST(GREATEST(
+                named_struct('a', CAST(TIME '01:02:03.12' AS TIME(2))),
+                named_struct('a', TIME '01:02:03.123456')
+            ) AS STRING),
+            typeof(GREATEST(
+                named_struct('a', CAST(TIME '01:02:03.12' AS TIME(2))),
+                named_struct('a', TIME '01:02:03.123456')
+            )),
+            CAST(LEAST(
+                named_struct('a', CAST(TIME '01:02:03.12' AS TIME(2))),
+                named_struct('a', TIME '01:02:03.123456')
+            ) AS STRING),
+            typeof(LEAST(
+                named_struct('a', CAST(TIME '01:02:03.12' AS TIME(2))),
+                named_struct('a', TIME '01:02:03.123456')
+            ))
+        """
+    ).first()
+    assert tuple(row) == (
+        "{01:02:03.123456}",
+        "struct<a:time(6)>",
+        "{01:02:03.12}",
+        "struct<a:time(6)>",
+    )

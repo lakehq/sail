@@ -47,12 +47,14 @@ use sail_common_datafusion::lakesource::{
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_with_type_metadata, fields_have_same_logical_type, type_metadata,
+    TYPE_METADATA_KEYS, cast_output_nullable, cast_with_type_metadata, explicit_cast_target_field,
+    fields_have_same_logical_type, sync_top_level_type_metadata, type_metadata,
 };
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::job::AccessCleanupNode;
+use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
@@ -61,7 +63,9 @@ use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
-use sail_function::scalar::r#struct::struct_rename::cast_struct_positionally;
+use sail_function::scalar::r#struct::struct_rename::{
+    can_cast_struct_for_coercion, cast_struct_positionally, cast_struct_positionally_to_field,
+};
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
 
@@ -2945,6 +2949,24 @@ impl PlanResolver<'_> {
             _ => expr,
         };
         let (_, current_field) = expr.to_field(schema)?;
+        if (current_field.data_type().is_nested() || field.data_type().is_nested())
+            && !can_cast_struct_for_coercion(current_field.data_type(), field.data_type())
+        {
+            let expected_meta =
+                sync_top_level_type_metadata(current_field.metadata(), field.metadata());
+            let target = explicit_cast_target_field(
+                field.data_type().clone(),
+                cast_output_nullable(current_field.as_ref(), field.data_type()),
+                expected_meta,
+            );
+            let casted =
+                cast_struct_positionally_to_field(expr, current_field.data_type(), target, false);
+            return Ok(truncate_time_expr_if_needed(
+                casted,
+                Some(current_field.as_ref()),
+                field,
+            ));
+        }
         Ok(coerce_expr_to_target_field(
             expr,
             current_field.as_ref(),

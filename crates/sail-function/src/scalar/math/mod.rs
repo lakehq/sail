@@ -6,6 +6,7 @@ pub mod bround;
 pub mod ceil_floor;
 pub mod conv;
 pub mod div;
+pub mod greatest_least;
 pub mod negative;
 pub mod pmod;
 pub mod rand_poisson;

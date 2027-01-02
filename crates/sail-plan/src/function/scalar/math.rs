@@ -24,6 +24,7 @@ use sail_function::scalar::math::bround::BRound;
 use sail_function::scalar::math::ceil_floor::{Ceil, Floor};
 use sail_function::scalar::math::conv::Conv;
 use sail_function::scalar::math::div::Div;
+use sail_function::scalar::math::greatest_least::{Greatest, Least};
 use sail_function::scalar::math::negative::Negative;
 use sail_function::scalar::math::pmod::Pmod;
 use sail_function::scalar::math::rand_poisson::RandPoisson;
@@ -856,13 +857,17 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
         (
             "greatest",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::greatest)),
+            F::custom(with_timestamp_ntz_coercion(|args| {
+                ScalarUDF::from(Greatest::new()).call(args)
+            })),
         ),
         ("hex", F::unary(math_fn::hex)),
         ("hypot", F::binary(hypot)),
         (
             "least",
-            F::custom(with_timestamp_ntz_coercion(expr_fn::least)),
+            F::custom(with_timestamp_ntz_coercion(|args| {
+                ScalarUDF::from(Least::new()).call(args)
+            })),
         ),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),

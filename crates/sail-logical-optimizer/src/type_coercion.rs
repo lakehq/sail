@@ -1910,6 +1910,7 @@ fn coerce_scalar_function_argument(
 
     if value.data_type() != *data_type
         && !cast_needs_session_timezone(&value.data_type(), data_type)
+        && all_nested_structs_coercible_by_name(&value.data_type(), data_type)
     {
         let mut src_field = Field::new("lit", value.data_type(), value.is_null());
         if let Some(meta) = &metadata {
