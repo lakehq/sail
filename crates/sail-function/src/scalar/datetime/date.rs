@@ -130,7 +130,7 @@ impl ScalarUDFImpl for Date {
                 if !self.is_try
                     && matches!(
                         unwrap_dictionary_and_ree(timestamp.data_type()),
-                        DataType::Timestamp(_, _)
+                        DataType::Timestamp(_, Some(_))
                     )
                     && {
                         let zone_leaf = unwrap_dictionary_and_ree(zone.data_type());
@@ -163,31 +163,16 @@ impl ScalarUDFImpl for Date {
         };
         let arg = unpack_encoded_columnar(arg)?;
         let format = format.map(unpack_encoded_columnar).transpose()?;
-        if let DataType::Timestamp(unit, _) = arg.data_type() {
-            return match &format {
-                Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(offset)))) => {
-                    self.spark_tz_date(arg, unit, SparkTimeZone::FixedOffset(*offset))
-                }
-                Some(ColumnarValue::Scalar(scalar)) if scalar.is_null() => match arg {
-                    ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(new_null_array(
-                        &DataType::Date32,
-                        arr.len(),
-                    ))),
-                    ColumnarValue::Scalar(_) => {
-                        Ok(ColumnarValue::Scalar(ScalarValue::Date32(None)))
-                    }
-                },
-                Some(ColumnarValue::Scalar(scalar))
-                    if let Some(Some(tz_str)) = scalar.try_as_str() =>
-                {
-                    let tz =
-                        SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?;
-                    self.spark_tz_date(arg, unit, tz)
-                }
-                _ => exec_err!(
-                    "spark_date expects a constant time zone argument for timestamp input"
-                ),
-            };
+        if let DataType::Timestamp(unit, Some(_)) = arg.data_type() {
+            if let Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(offset)))) = &format {
+                return self.spark_tz_date(arg, unit, SparkTimeZone::FixedOffset(*offset));
+            }
+            if let Some(ColumnarValue::Scalar(scalar)) = &format
+                && let Some(Some(tz_str)) = scalar.try_as_str()
+            {
+                let tz = SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?;
+                return self.spark_tz_date(arg, unit, tz);
+            }
         }
         let is_try = self.is_try;
         match (arg, format) {

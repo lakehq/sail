@@ -4399,20 +4399,228 @@ def test_cse_timestamp_and_ntz_cast_direction_and_date(spark):
 
         spark.conf.set("spark.sql.session.timeZone", "America/New_York")
         for cast_op in ("CAST", "TRY_CAST"):
-            q_date = f"""
-                SELECT id, {cast_op}(ntz AS DATE) AS ntz_d, {cast_op}(ts AS DATE) AS ts_d
+            # Both ntz-first and ts-first column orderings for DATE casts.
+            for expr_pair, expected_pair in [
+                (f"{cast_op}(ntz AS DATE) AS d1, {cast_op}(ts AS DATE) AS d2", (date(2024, 7, 15), date(2024, 7, 14))),
+                (f"{cast_op}(ts AS DATE) AS d1, {cast_op}(ntz AS DATE) AS d2", (date(2024, 7, 14), date(2024, 7, 15))),
+            ]:
+                q_date = f"""
+                    SELECT id, {expr_pair}
+                    FROM (
+                      SELECT
+                        id,
+                        IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 02:00:00', NULL) AS ntz,
+                        IF(id >= 0, TIMESTAMP '2024-07-15 02:00:00Z', NULL) AS ts
+                      FROM range(2)
+                    )
+                """  # noqa: S608
+                assert [tuple(r) for r in spark.sql(q_date).repartition(2).orderBy("id").collect()] == [
+                    (0, *expected_pair),
+                    (1, *expected_pair),
+                ]
+
+        # Both column orders for CAST(... AS TIME(6)), CAST(... AS STRING), and raw projection.
+        for q_time, expected_time in [
+            (
+                """
+                SELECT
+                  id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIME(6)) AS STRING) AS t1,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS TIME(6)) AS STRING) AS t2
+                FROM range(2)
+                """,
+                ("08:34:56", "12:34:56"),
+            ),
+            (
+                """
+                SELECT
+                  id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS TIME(6)) AS STRING) AS t1,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIME(6)) AS STRING) AS t2
+                FROM range(2)
+                """,
+                ("12:34:56", "08:34:56"),
+            ),
+        ]:
+            assert [tuple(r) for r in spark.sql(q_time).repartition(2).orderBy("id").collect()] == [
+                (0, *expected_time),
+                (1, *expected_time),
+            ]
+
+        for q_str, expected_str in [
+            (
+                """
+                SELECT
+                  id,
+                  CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS STRING) AS s1,
+                  CAST(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS STRING) AS s2
+                FROM range(2)
+                """,
+                ("2024-07-15 08:34:56", "2024-07-15 12:34:56"),
+            ),
+            (
+                """
+                SELECT
+                  id,
+                  CAST(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS STRING) AS s1,
+                  CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS STRING) AS s2
+                FROM range(2)
+                """,
+                ("2024-07-15 12:34:56", "2024-07-15 08:34:56"),
+            ),
+        ]:
+            assert [tuple(r) for r in spark.sql(q_str).repartition(2).orderBy("id").collect()] == [
+                (0, *expected_str),
+                (1, *expected_str),
+            ]
+
+        raw_df = spark.sql(
+            """
+            SELECT
+              id,
+              IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS ts,
+              IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS ntz
+            FROM range(2)
+            """
+        )
+        assert [r.ts_s for r in raw_df.selectExpr("id", "CAST(ts AS STRING) AS ts_s").orderBy("id").collect()] == [
+            "2024-07-15 08:34:56",
+            "2024-07-15 08:34:56",
+        ]
+        assert [r.ntz_s for r in raw_df.selectExpr("id", "CAST(ntz AS STRING) AS ntz_s").orderBy("id").collect()] == [
+            "2024-07-15 12:34:56",
+            "2024-07-15 12:34:56",
+        ]
+
+        # Nested STRUCT / ARRAY / MAP / ARRAY<STRUCT> and DST gap/overlap casts under CSE.
+        nested_cases = [
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(named_struct('a', IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL)) AS STRUCT<a: TIMESTAMP>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-07-15 08:34:56", "{2024-07-15 12:34:56}"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(named_struct('a', IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL)) AS STRUCT<a: TIMESTAMP>) AS STRING) AS c1,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("{2024-07-15 12:34:56}", "2024-07-15 08:34:56"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(array(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL)) AS ARRAY<TIMESTAMP>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-07-15 08:34:56", "[2024-07-15 12:34:56]"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(map('k', IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL)) AS MAP<STRING, TIMESTAMP>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-07-15 08:34:56", "{k -> 2024-07-15 12:34:56}"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(map(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL), 1) AS MAP<TIMESTAMP, INT>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-07-15 08:34:56", "{2024-07-15 12:34:56 -> 1}"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(array(named_struct('a', IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL))) AS ARRAY<STRUCT<a: TIMESTAMP>>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-07-15 08:34:56", "[{2024-07-15 12:34:56}]"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(ts AS DATE) AS STRING) AS c1,
+                  CAST(CAST(named_struct('a', ntz) AS STRUCT<a: TIMESTAMP>) AS STRING) AS c2
                 FROM (
                   SELECT
                     id,
-                    IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 02:00:00', NULL) AS ntz,
-                    IF(id >= 0, TIMESTAMP '2024-07-15 02:00:00Z', NULL) AS ts
+                    IF(id >= 0, TIMESTAMP '2024-07-15 02:00:00Z', NULL) AS ts,
+                    IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 02:00:00', NULL) AS ntz
                   FROM range(2)
                 )
-            """  # noqa: S608
-            assert [tuple(r) for r in spark.sql(q_date).repartition(2).orderBy("id").collect()] == [
-                (0, date(2024, 7, 15), date(2024, 7, 14)),
-                (1, date(2024, 7, 15), date(2024, 7, 14)),
+                """,
+                ("2024-07-14", "{2024-07-15 02:00:00}"),
+            ),
+            (
+                "Asia/Tokyo",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(named_struct('a', IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL)) AS STRUCT<a: TIMESTAMP>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-07-15 21:34:56", "{2024-07-15 12:34:56}"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-11-03 01:30:00Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(named_struct('a', IF(id >= 0, TIMESTAMP_NTZ '2024-11-03 01:30:00', NULL)) AS STRUCT<a: TIMESTAMP>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-11-02 21:30:00", "{2024-11-03 01:30:00}"),
+            ),
+            (
+                "America/New_York",
+                """
+                SELECT id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-03-10 02:30:00Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS c1,
+                  CAST(CAST(named_struct('a', IF(id >= 0, TIMESTAMP_NTZ '2024-03-10 02:30:00', NULL)) AS STRUCT<a: TIMESTAMP>) AS STRING) AS c2
+                FROM range(2)
+                """,
+                ("2024-03-09 21:30:00", "{2024-03-10 03:30:00}"),
+            ),
+        ]
+        for tz, sql, expected_pair in nested_cases:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            assert [tuple(r) for r in spark.sql(sql).repartition(2).orderBy("id").collect()] == [
+                (0, *expected_pair),
+                (1, *expected_pair),
             ]
+
+        # CSE must still deduplicate genuinely identical TIMESTAMP expressions (same timezone).
+        if not is_jvm_spark():
+            spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+            plan_text = spark.sql(
+                """
+                EXPLAIN EXTENDED
+                SELECT
+                  CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS DATE) AS d1,
+                  CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS STRING) AS s1
+                FROM range(2)
+                """
+            ).first()[0]
+            assert "__common_expr" in plan_text
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
 

@@ -7587,12 +7587,36 @@ def test_string_to_time_not_null_struct_cast_validation(spark, tmp_path):
             "AS ARRAY<STRUCT<a: TIME(6) NOT NULL>>) AS STRING)",
             "SELECT TRY_CAST(map(1, named_struct('a', CAST(NULL AS STRING))) AS MAP<INT, STRUCT<a: TIME(6) NOT NULL>>)",
             "SELECT TRY_CAST(named_struct('x', CAST(NULL AS STRING)) AS STRUCT<a: TIME(6) NOT NULL>)",
+            # Direct TIME(6) -> STRUCT<a: TIME(2) NOT NULL> and INT -> STRUCT<a: INT NOT NULL>
+            # must also reject nullable struct fields at plan time (even when NULLs are filtered).
+            "SELECT CAST(named_struct('a', t) AS STRUCT<a: TIME(2) NOT NULL>) "
+            "FROM VALUES (0, TIME '12:34:56'), (1, NULL) AS v(id, t) WHERE id = 0",
+            "SELECT TRY_CAST(named_struct('a', t) AS STRUCT<a: TIME(2) NOT NULL>) "
+            "FROM VALUES (0, TIME '12:34:56'), (1, NULL) AS v(id, t) WHERE id = 0",
+            "SELECT CAST(named_struct('x', t) AS STRUCT<a: TIME(2) NOT NULL>) "
+            "FROM VALUES (0, TIME '12:34:56'), (1, NULL) AS v(id, t) WHERE id = 0",
+            "SELECT CAST(array(named_struct('a', t)) AS ARRAY<STRUCT<a: TIME(2) NOT NULL>>) "
+            "FROM VALUES (0, TIME '12:34:56'), (1, NULL) AS v(id, t) WHERE id = 0",
+            "SELECT CAST(map(1, named_struct('a', t)) AS MAP<INT, STRUCT<a: TIME(2) NOT NULL>>) "
+            "FROM VALUES (0, TIME '12:34:56'), (1, NULL) AS v(id, t) WHERE id = 0",
+            "SELECT CAST(named_struct('a', x) AS STRUCT<a: INT NOT NULL>) "
+            "FROM VALUES (0, 1), (1, NULL) AS v(id, x) WHERE id = 0",
         ]
         for ansi in ("true", "false"):
             spark.conf.set("spark.sql.ansi.enabled", ansi)
             for sql in rejected_always:
                 with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
                     spark.sql(sql).collect()
+
+            # Non-nullable TIME(6) -> STRUCT<a: TIME(2) NOT NULL> remains allowed in CAST and TRY_CAST.
+            for cast_op in ("CAST", "TRY_CAST"):
+                assert (
+                    spark.sql(
+                        f"SELECT CAST({cast_op}(named_struct('a', TIME '12:34:56.789') "
+                        "AS STRUCT<a: TIME(2) NOT NULL>) AS STRING)"
+                    ).first()[0]
+                    == "{12:34:56.78}"
+                )
 
         # Non-nullable STRING -> NOT NULL TIME struct field: rejected in TRY_CAST and non-ANSI
         # CAST, allowed in ANSI CAST (truncating valid strings and throwing CAST_INVALID_INPUT on bad input).
@@ -7710,8 +7734,8 @@ def test_union_and_case_map_key_coercion_rejects_nullable_string_promotion(spark
         ]:
             assert {r[0] for r in spark.sql(sql).collect()} == {expected_type}
 
-        # Non-ANSI promotes STRING + INT/TIME/DATE/TIMESTAMP map keys to map<string,int>, while
-        # still rejecting STRING + BOOLEAN/BINARY.
+        # Non-ANSI promotes STRING + INT/TIME/DATE/TIMESTAMP/TIMESTAMP_NTZ map keys in UNION,
+        # CASE, IF, and NVL2 to map<string,int>, while still rejecting STRING + BOOLEAN/BINARY.
         spark.conf.set("spark.sql.ansi.enabled", "false")
         for sql in [
             "SELECT typeof(m) FROM (SELECT map('01', 10) AS m UNION ALL SELECT map(2, 20) AS m)",
@@ -7720,8 +7744,52 @@ def test_union_and_case_map_key_coercion_rejects_nullable_string_promotion(spark
             "SELECT typeof(m) FROM (SELECT map('2024-07-15', 10) AS m UNION ALL SELECT map(DATE '2024-07-16', 20) AS m)",
             "SELECT typeof(m) FROM (SELECT map('2024-07-15 00:00:00', 10) AS m "
             "UNION ALL SELECT map(TIMESTAMP '2024-07-16 00:00:00', 20) AS m)",
+            "SELECT typeof(CASE WHEN id = 0 THEN map('2024-01-01', 1) ELSE map(DATE '2024-01-02', 2) END) FROM range(2)",
+            "SELECT typeof(IF(id = 0, map('2024-01-01', 1), map(DATE '2024-01-02', 2))) FROM range(2)",
+            "SELECT typeof(NVL2(IF(id = 0, 1, NULL), map('2024-01-01 00:00:00', 1), "
+            "map(TIMESTAMP '2024-01-02 00:00:00', 2))) FROM range(2)",
+            "SELECT typeof(CASE WHEN id = 0 THEN map('2024-01-01 00:00:00', 1) "
+            "ELSE map(TIMESTAMP_NTZ '2024-01-02 00:00:00', 2) END) FROM range(2)",
+            "SELECT typeof(CASE WHEN id = 0 THEN map('01', 10) ELSE map(2, 20) END) FROM range(2)",
+            "SELECT typeof(CASE WHEN id = 0 THEN map('01:02:03.123', 10) "
+            "ELSE map(CAST(TIME '01:02:03.12' AS TIME(2)), 20) END) FROM range(2)",
         ]:
             assert {r[0] for r in spark.sql(sql).collect()} == {"map<string,int>"}
+
+        # Non-ANSI CASE with TIMESTAMP map keys in a non-UTC session timezone formats using session TZ.
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        assert [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT id, typeof(m), CAST(m AS STRING) FROM (
+                    SELECT id, CASE WHEN id = 0 THEN map('2024-07-15 00:00:00', 1)
+                    ELSE map(TIMESTAMP '2024-07-15 12:34:56Z', 2) END AS m FROM range(2)
+                ) ORDER BY id
+                """
+            ).collect()
+        ] == [
+            (0, "map<string,int>", "{2024-07-15 00:00:00 -> 1}"),
+            (1, "map<string,int>", "{2024-07-15 08:34:56 -> 2}"),
+        ]
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+
+        # Non-ANSI ARRAY / COALESCE / MAP with mixed map keys must not regress vs merge base.
+        for sql in [
+            "SELECT CAST(array(map('01', 10), map(2, 20)) AS STRING)",
+            "SELECT CAST(array(map('1.0', 10), map(2.5D, 20)) AS STRING)",
+            "SELECT CAST(array(map('1.5', 10), map(CAST(2.5 AS DECIMAL(4, 1)), 20)) AS STRING)",
+            "SELECT CAST(array(map('2024-01-01', 10), map(DATE '2024-01-02', 20)) AS STRING)",
+            "SELECT CAST(array(map('2024-01-01 00:00:00', 10), map(TIMESTAMP '2024-01-02 00:00:00', 20)) AS STRING)",
+            "SELECT CAST(array(map('2024-01-01 00:00:00', 10), map(TIMESTAMP_NTZ '2024-01-02 00:00:00', 20)) AS STRING)",
+            "SELECT CAST(array(map('01:02:03.123', 10), map(CAST(TIME '01:02:03.12' AS TIME(2)), 20)) AS STRING)",
+            "SELECT CAST(COALESCE(IF(id = 0, map('01', 10), NULL), map(2, 20)) AS STRING) FROM range(2)",
+            "SELECT CAST(COALESCE(IF(id = 0, map('1.0', 10), NULL), map(2.5D, 20)) AS STRING) FROM range(2)",
+            "SELECT CAST(COALESCE(IF(id = 0, map('01:02:03.123', 10), NULL), "
+            "map(CAST(TIME '01:02:03.12' AS TIME(2)), 20)) AS STRING) FROM range(2)",
+            "SELECT CAST(map(1, map('01', 10), 2, map(2, 20)) AS STRING)",
+        ]:
+            assert len(spark.sql(sql).collect()) >= 1
 
         for sql in [
             "SELECT map('true', 10) AS m UNION ALL SELECT map(false, 20) AS m",

@@ -597,9 +597,10 @@ fn validate_struct_cast_nullability_inner(
         (DataType::Struct(sf), DataType::Struct(tf)) => {
             let use_positional = struct_matching.uses_positional(sf, tf);
             if use_positional {
-                if struct_matching == StructMatchMode::ArrowCast
-                    && (sf.len() != tf.len()
-                        || (!arrow_fallback && !has_aligned_field_names(sf, tf)))
+                if sf.len() != tf.len()
+                    || (struct_matching == StructMatchMode::ArrowCast
+                        && !arrow_fallback
+                        && !has_aligned_field_names(sf, tf))
                 {
                     return Ok(());
                 }

@@ -8,6 +8,7 @@ use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownL
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
+mod common_subexpr_eliminate;
 mod correlated_limit;
 mod deduplicate;
 mod eliminate_sorts;
@@ -83,6 +84,12 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         if rule.name() == simplify_expressions::SimplifyExpressions::default().name() {
             custom.push(Arc::new(
                 simplify_expressions::SimplifyExpressions::default(),
+            ));
+            continue;
+        }
+        if rule.name() == common_subexpr_eliminate::CommonSubexprEliminate::new().name() {
+            custom.push(Arc::new(
+                common_subexpr_eliminate::CommonSubexprEliminate::new(),
             ));
             continue;
         }

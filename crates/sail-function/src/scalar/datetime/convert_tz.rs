@@ -652,10 +652,7 @@ impl ConvertTz {
             &fallback_dst
         };
 
-        let has_nested_or_encoded_target = self
-            .target_field
-            .as_ref()
-            .is_some_and(|tf| !matches!(tf.data_type(), DataType::Timestamp(_, _)));
+        let has_explicit_target = self.target_field.is_some();
         let needs_time_trunc = contains_time_precision_metadata(dst_field);
         let resolve_target_tz = |dst_tz: &Option<Arc<str>>| -> Result<SparkTimeZone> {
             match dst_tz {
@@ -738,7 +735,7 @@ impl ConvertTz {
                             DataType::Timestamp(to_unit, dst_tz),
                         ) => {
                             let target_tz = resolve_target_tz(dst_tz)?;
-                            if has_nested_or_encoded_target && to_zone.is_fixed_zero_offset() {
+                            if has_explicit_target && to_zone.is_fixed_zero_offset() {
                                 return Ok(Some(cast_timestamp_array_tz_and_unit_masked(
                                     arr,
                                     tf.data_type(),

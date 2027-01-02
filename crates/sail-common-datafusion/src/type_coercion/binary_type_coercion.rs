@@ -821,7 +821,7 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
         }
         _ => binary_numeric_coercion(lhs_type, rhs_type)
             .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
-            .or_else(|| map_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
+            .or_else(|| map_coercion(lhs_type, rhs_type, false, type_union_resolution_coercion))
             .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
             .or_else(|| string_coercion(lhs_type, rhs_type))
             .or_else(|| null_coercion(lhs_type, rhs_type))
@@ -943,12 +943,13 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
 /// [`comparison_coercion`], which prefers numeric types so that ordering and
 /// equality follow numeric semantics.
 pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    type_union_coercion_inner(lhs_type, rhs_type, type_union_coercion)
+    type_union_coercion_inner(lhs_type, rhs_type, false, type_union_coercion)
 }
 
-/// ANSI-aware variant of [`type_union_coercion`]: in non-ANSI mode, `TIME(0..9)` mixed with
-/// `STRING` (top-level or nested inside containers) promotes to `STRING` per Spark's
-/// `TypeCoercion.stringPromotion`, whereas in ANSI mode it promotes to `TIME(0..9)`.
+/// ANSI-aware variant of [`type_union_coercion`]: in non-ANSI mode, temporal types (`DATE`,
+/// `TIME(0..9)`, `TIMESTAMP`, `TIMESTAMP_NTZ`) mixed with `STRING` (top-level or nested inside
+/// containers) promote to `STRING` per Spark's `TypeCoercion.stringPromotion`, whereas in ANSI
+/// mode they promote to the temporal type and reject nullable `STRING` map-key promotions.
 pub fn type_union_coercion_with_ansi(
     lhs_type: &DataType,
     rhs_type: &DataType,
@@ -958,16 +959,24 @@ pub fn type_union_coercion_with_ansi(
         match (lhs_type, rhs_type) {
             (
                 string @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
-                DataType::Time32(_) | DataType::Time64(_),
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _),
             )
             | (
-                DataType::Time32(_) | DataType::Time64(_),
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _),
                 string @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
             ) => return Some(string.clone()),
             _ => {}
         }
     }
-    type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
+    type_union_coercion_inner(lhs_type, rhs_type, ansi_mode, |left, right| {
         type_union_coercion_with_ansi(left, right, ansi_mode)
     })
 }
@@ -1019,7 +1028,7 @@ pub fn set_operation_coercion(
         | (Timestamp(_, None), Timestamp(_, Some(_))) => {
             Some(Timestamp(Microsecond, Some(session_timezone.into())))
         }
-        _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
+        _ => type_union_coercion_inner(lhs_type, rhs_type, ansi_mode, |left, right| {
             set_operation_coercion(left, right, ansi_mode, session_timezone)
         }),
     }
@@ -1053,7 +1062,7 @@ pub fn values_coercion(
         .or_else(|| pure_binary_coercion(lhs_type, rhs_type))
         .or_else(|| list_coercion(lhs_type, rhs_type, recurse))
         .or_else(|| struct_coercion(lhs_type, rhs_type, recurse))
-        .or_else(|| map_coercion(lhs_type, rhs_type, recurse))
+        .or_else(|| map_coercion(lhs_type, rhs_type, true, recurse))
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
 
@@ -1114,6 +1123,7 @@ pub fn pure_binary_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<
 fn type_union_coercion_inner<F>(
     lhs_type: &DataType,
     rhs_type: &DataType,
+    reject_nullable_string_map_keys: bool,
     coerce_fn: F,
 ) -> Option<DataType>
 where
@@ -1136,7 +1146,14 @@ where
         .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| binary_coercion(lhs_type, rhs_type))
         .or_else(|| struct_coercion(lhs_type, rhs_type, coerce_fn))
-        .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
+        .or_else(|| {
+            map_coercion(
+                lhs_type,
+                rhs_type,
+                reject_nullable_string_map_keys,
+                coerce_fn,
+            )
+        })
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
 
@@ -1209,7 +1226,7 @@ where
         .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| binary_coercion(lhs_type, rhs_type))
         .or_else(|| struct_coercion(lhs_type, rhs_type, coerce_fn))
-        .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
+        .or_else(|| map_coercion(lhs_type, rhs_type, false, coerce_fn))
         .or_else(|| union_coercion(lhs_type, rhs_type))
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
@@ -1698,7 +1715,12 @@ fn coerce_fields(common_type: DataType, lhs: &FieldRef, rhs: &FieldRef) -> Field
 
 /// Coerce two Map types by coercing their inner entry fields using
 /// `coerce_fn` (either [`comparison_coercion`] or [`type_union_coercion`]).
-fn map_coercion<F>(lhs_type: &DataType, rhs_type: &DataType, coerce_fn: F) -> Option<DataType>
+fn map_coercion<F>(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    reject_nullable_string_keys: bool,
+    coerce_fn: F,
+) -> Option<DataType>
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
@@ -1722,11 +1744,14 @@ where
                     (Struct(vec![fixed_key, coerced_val].into()), key_nullable)
                 } else {
                     let coerced_key_dt = coerce_fn(lk.data_type(), rk.data_type())?;
-                    if crate::data_type::is_nullable_string_cast(lk.data_type(), &coerced_key_dt)
-                        || crate::data_type::is_nullable_string_cast(
+                    if reject_nullable_string_keys
+                        && (crate::data_type::is_nullable_string_cast(
+                            lk.data_type(),
+                            &coerced_key_dt,
+                        ) || crate::data_type::is_nullable_string_cast(
                             rk.data_type(),
                             &coerced_key_dt,
-                        )
+                        ))
                     {
                         return None;
                     }
