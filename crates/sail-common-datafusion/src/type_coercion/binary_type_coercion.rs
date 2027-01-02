@@ -626,7 +626,11 @@ impl From<&DataType> for TypeCategory {
 
                 if matches!(
                     data_type,
-                    DataType::List(_) | DataType::FixedSizeList(_, _) | DataType::LargeList(_)
+                    DataType::List(_)
+                        | DataType::FixedSizeList(_, _)
+                        | DataType::LargeList(_)
+                        | DataType::ListView(_)
+                        | DataType::LargeListView(_)
                 ) {
                     return TypeCategory::Array;
                 }
@@ -681,9 +685,12 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
     let first = data_types.first()?;
 
     // If all the data_types is the same return first one
-    if data_types.iter().all(|t| t == first) && !crate::metadata::data_type_contains_ree_time(first)
-    {
-        return Some(first.clone());
+    if data_types.iter().all(|t| t == first) {
+        return Some(if crate::metadata::data_type_contains_ree_time(first) {
+            crate::metadata::unwrap_time_encodings(first)
+        } else {
+            first.clone()
+        });
     }
 
     // If all the data_types are null, return string

@@ -6480,3 +6480,248 @@ def test_encoded_nested_list_map_dict_ree16_and_coalesce_33k(spark, tmp_path):
         )
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="Covers non-nullable Map keys in timestamp coercion, small-table REE16 CASE/UNION, 33k Union REE16, NULLIF Dict(REE(TIME)), and ListView REE(TIME) COALESCE",
+)
+def test_encoded_map_key_small_ree_nullif_and_listview_regressions(spark, tmp_path):
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+
+    ts_w, ts_s = 1_704_067_200_000_000, 1_721_046_896_000_000
+    ree16_k2 = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], type=pa.int16()), pa.array([1, 2], type=pa.int64()))
+    ree16_v2 = pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], type=pa.int16()), pa.array([10, 20], type=pa.int64()))
+    dk8 = pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), pa.array([1, 2], type=pa.int64()))
+    list_ree16_2 = pa.ListArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), ree16_v2)
+    map_val_ree16_2 = pa.MapArray.from_arrays(
+        pa.array([0, 1, 2], type=pa.int32()), pa.array([1, 2], type=pa.int64()), ree16_v2
+    )
+    st_list_ree16_2 = pa.StructArray.from_arrays([list_ree16_2], names=["xs"])
+    st_ts_list_2 = pa.StructArray.from_arrays(
+        [pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")), list_ree16_2],
+        names=["ts", "xs"],
+    )
+    map_reek_i64_2 = pa.MapArray.from_arrays(
+        pa.array([0, 1, 2], type=pa.int32()), ree16_k2, pa.array([10, 20], type=pa.int64())
+    )
+    st_ntz_mpk = pa.StructArray.from_arrays(
+        [pa.array([ts_w, ts_s], type=pa.timestamp("us")), pa.array([1, 2], type=pa.int32()), map_reek_i64_2],
+        names=["ts", "x", "m"],
+    )
+    st_ts_mpk = pa.StructArray.from_arrays(
+        [pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")), pa.array([1, 2], type=pa.int64()), map_reek_i64_2],
+        names=["ts", "x", "m"],
+    )
+    ree16_t2 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int16()),
+        pa.array([45_296_123_000, 45_296_456_000], type=pa.time64("us")),
+    )
+    ree32_t2 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1, 2], type=pa.int32()),
+        pa.array([45_296_123_000, 45_296_456_000], type=pa.time64("us")),
+    )
+    lv_ree_t = pa.ListViewArray.from_arrays(
+        pa.array([0, 1], type=pa.int32()), pa.array([1, 1], type=pa.int32()), ree16_t2
+    )
+    llv_ree_t = pa.LargeListViewArray.from_arrays(
+        pa.array([0, 1], type=pa.int64()), pa.array([1, 1], type=pa.int64()), ree16_t2
+    )
+    dict_ree16_t3 = pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), ree16_t2)
+    dict_ree32_t3 = pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), ree32_t2)
+
+    p_small = tmp_path / "enc_regressions_small.arrow"
+    t_small_cols = {
+        "flag": pa.array([True, False], type=pa.bool_()),
+        "m_reek_ntz": pa.MapArray.from_arrays(
+            pa.array([0, 1, 2], type=pa.int32()), ree16_k2, pa.array([ts_w, ts_s], type=pa.timestamp("us"))
+        ),
+        "m_reek_ts": pa.MapArray.from_arrays(
+            pa.array([0, 1, 2], type=pa.int32()), ree16_k2, pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC"))
+        ),
+        "m_dk8_ntz": pa.MapArray.from_arrays(
+            pa.array([0, 1, 2], type=pa.int32()), dk8, pa.array([ts_w, ts_s], type=pa.timestamp("us"))
+        ),
+        "m_plain_ts": pa.MapArray.from_arrays(
+            pa.array([0, 1, 2], type=pa.int32()),
+            pa.array([1, 2], type=pa.int64()),
+            pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")),
+        ),
+        "st_ntz_mpk": st_ntz_mpk,
+        "st_ts_mpk": st_ts_mpk,
+        "d_map": pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), map_val_ree16_2),
+        "d_st_list": pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), st_list_ree16_2),
+        "ree_map": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], type=pa.int32()), map_val_ree16_2),
+        "ree_st_list": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], type=pa.int32()), st_list_ree16_2),
+        "ree_st_tz": pa.RunEndEncodedArray.from_arrays(pa.array([1, 2], type=pa.int32()), st_ts_list_2),
+        "dict_st_tz": pa.DictionaryArray.from_arrays(pa.array([0, 1], type=pa.int8()), st_ts_list_2),
+        "dict_ree16_t3": dict_ree16_t3,
+        "dict_ree32_t3": dict_ree32_t3,
+        "lv1": lv_ree_t,
+        "lv2": lv_ree_t,
+        "llv1": llv_ree_t,
+        "llv2": llv_ree_t,
+    }
+    small_fields = [
+        pa.field(name, arr.type, metadata={b"SPARK::time::precision": b"3"})
+        if name in ("dict_ree16_t3", "dict_ree32_t3")
+        else pa.field(name, arr.type)
+        for name, arr in t_small_cols.items()
+    ]
+    tbl_small = pa.Table.from_arrays(list(t_small_cols.values()), schema=pa.schema(small_fields))
+    with pa_ipc.new_file(str(p_small), tbl_small.schema) as writer:
+        writer.write_table(tbl_small)
+
+    # 200-row small-span Dict/REE(Map/Struct-List) + 33k-row REE32(Struct<ts, Union(..., REE16)>).
+    n_200 = 200
+    ree16_10 = pa.RunEndEncodedArray.from_arrays(
+        pa.array([5, 10], type=pa.int16()), pa.array([10, 20], type=pa.int64())
+    )
+    map5_ree16 = pa.MapArray.from_arrays(
+        pa.array([0, 5, 10], type=pa.int32()), pa.array(list(range(10)), type=pa.int32()), ree16_10
+    )
+    keys_200 = pa.array([i % 2 for i in range(n_200)], type=pa.int8())
+    p_200 = tmp_path / "enc_regressions_200.arrow"
+    tbl_200 = pa.table(
+        {
+            "flag": pa.array([i % 2 == 0 for i in range(n_200)], type=pa.bool_()),
+            "d_map5": pa.DictionaryArray.from_arrays(keys_200, map5_ree16),
+        }
+    )
+    with pa_ipc.new_file(str(p_200), tbl_200.schema) as writer:
+        writer.write_table(tbl_200)
+
+    n_7k = 7_000
+    p_7k = tmp_path / "enc_regressions_7k.arrow"
+    tbl_7k = pa.table(
+        {"d_map5": pa.DictionaryArray.from_arrays(pa.array([i % 2 for i in range(n_7k)], type=pa.int8()), map5_ree16)}
+    )
+    with pa_ipc.new_file(str(p_7k), tbl_7k.schema) as writer:
+        writer.write_table(tbl_7k)
+
+    n_33k = 33_000
+    du_ree16 = pa.UnionArray.from_dense(
+        pa.array([0, 1], type=pa.int8()),
+        pa.array([0, 0], type=pa.int32()),
+        [ree16_v2, pa.array(["a", "b"], type=pa.utf8())],
+        field_names=["n", "s"],
+    )
+    su_ree16 = pa.UnionArray.from_sparse(
+        pa.array([0, 1], type=pa.int8()),
+        [ree16_v2, pa.array(["a", "b"], type=pa.utf8())],
+        field_names=["n", "s"],
+    )
+    st_ntz_du = pa.StructArray.from_arrays(
+        [pa.array([ts_w, ts_s], type=pa.timestamp("us")), du_ree16], names=["ts", "u"]
+    )
+    st_ts_du = pa.StructArray.from_arrays(
+        [pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")), du_ree16], names=["ts", "u"]
+    )
+    st_ntz_su = pa.StructArray.from_arrays(
+        [pa.array([ts_w, ts_s], type=pa.timestamp("us")), su_ree16], names=["ts", "u"]
+    )
+    st_ts_su = pa.StructArray.from_arrays(
+        [pa.array([ts_w, ts_s], type=pa.timestamp("us", tz="UTC")), su_ree16], names=["ts", "u"]
+    )
+    p_33k_u = tmp_path / "enc_regressions_33k_union.arrow"
+    tbl_33k_u = pa.table(
+        {
+            "ree_ntz_du": pa.RunEndEncodedArray.from_arrays(pa.array([16_500, n_33k], type=pa.int32()), st_ntz_du),
+            "ree_ts_du": pa.RunEndEncodedArray.from_arrays(pa.array([16_500, n_33k], type=pa.int32()), st_ts_du),
+            "ree_ntz_su": pa.RunEndEncodedArray.from_arrays(pa.array([16_500, n_33k], type=pa.int32()), st_ntz_su),
+            "ree_ts_su": pa.RunEndEncodedArray.from_arrays(pa.array([16_500, n_33k], type=pa.int32()), st_ts_su),
+        }
+    )
+    with pa_ipc.new_file(str(p_33k_u), tbl_33k_u.schema) as writer:
+        writer.write_table(tbl_33k_u)
+
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        spark.read.format("arrow").load(str(p_small)).createOrReplaceTempView("v_reg_s")
+        spark.read.format("arrow").load(str(p_200)).createOrReplaceTempView("v_reg_200")
+        spark.read.format("arrow").load(str(p_7k)).createOrReplaceTempView("v_reg_7k")
+        spark.read.format("arrow").load(str(p_33k_u)).createOrReplaceTempView("v_reg_33k_u")
+
+        # 1. Non-nullable Map keys preserved across COALESCE, UNION ALL, CASE, IF, and struct fallback.
+        for q, expected in [
+            ("SELECT COUNT(c[1]), COUNT(c[2]) FROM (SELECT COALESCE(m_reek_ntz, m_reek_ts) c FROM v_reg_s)", (1, 1)),
+            (
+                "SELECT COUNT(m[1]), COUNT(m[2]) FROM (SELECT m_reek_ntz m FROM v_reg_s UNION ALL SELECT m_reek_ts m FROM v_reg_s)",
+                (2, 2),
+            ),
+            (
+                "SELECT COUNT(c[1]), COUNT(c[2]) FROM (SELECT CASE WHEN flag THEN m_reek_ntz ELSE m_reek_ts END c FROM v_reg_s)",
+                (1, 1),
+            ),
+            ("SELECT COUNT(c[1]), COUNT(c[2]) FROM (SELECT IF(flag, m_dk8_ntz, m_plain_ts) c FROM v_reg_s)", (1, 1)),
+            ("SELECT COUNT(c[1]), COUNT(c[2]) FROM (SELECT COALESCE(m_dk8_ntz, m_plain_ts) c FROM v_reg_s)", (1, 1)),
+            (
+                "SELECT COUNT(c.m[1]), COUNT(c.m[2]) FROM (SELECT COALESCE(st_ntz_mpk, st_ts_mpk) c FROM v_reg_s)",
+                (1, 1),
+            ),
+        ]:
+            assert tuple(spark.sql(q).first()) == expected
+
+        # 2. Small-table & 200-row CASE/IF/UNION ALL with NULL on Dict/REE(Map/Struct-List(REE16)),
+        #    plus 7k-row overflow Map5 CAST and 33k-row Union(REE16) COALESCE.
+        for q, expected in [
+            (
+                "SELECT COUNT(c), SUM(c[2]) FROM (SELECT CASE WHEN flag THEN NULL ELSE d_map END c FROM v_reg_s)",
+                (1, 20),
+            ),
+            (
+                "SELECT COUNT(c), SUM(c.xs[0]) FROM (SELECT CASE WHEN flag THEN NULL ELSE d_st_list END c FROM v_reg_s)",
+                (1, 20),
+            ),
+            (
+                "SELECT COUNT(c), SUM(c[2]) FROM (SELECT CASE WHEN flag THEN NULL ELSE ree_map END c FROM v_reg_s)",
+                (1, 20),
+            ),
+            (
+                "SELECT COUNT(c), SUM(c.xs[0]) FROM (SELECT CASE WHEN flag THEN NULL ELSE ree_st_list END c FROM v_reg_s)",
+                (1, 20),
+            ),
+            ("SELECT COUNT(CASE WHEN false THEN NULL ELSE ree_st_tz END) FROM v_reg_s", (2,)),
+            ("SELECT COUNT(CASE WHEN false THEN NULL ELSE dict_st_tz END) FROM v_reg_s", (2,)),
+            ("SELECT COUNT(c) FROM (SELECT NULL AS c UNION ALL SELECT dict_st_tz AS c FROM v_reg_s)", (2,)),
+            (
+                "SELECT COUNT(c), SUM(c[5]) FROM (SELECT CASE WHEN flag THEN NULL ELSE d_map5 END c FROM v_reg_200)",
+                (100, 2000),
+            ),
+            ("SELECT COUNT(CAST(d_map5 AS MAP<INT, BIGINT>)) FROM v_reg_7k", (n_7k,)),
+            ("SELECT COUNT(COALESCE(ree_ntz_du, ree_ts_du)) FROM v_reg_33k_u", (n_33k,)),
+            ("SELECT COUNT(COALESCE(ree_ntz_su, ree_ts_su)) FROM v_reg_33k_u", (n_33k,)),
+        ]:
+            assert tuple(spark.sql(q).first()) == expected
+
+        # 3. NULLIF on Dictionary(_, RunEndEncoded(_, Time64)) preserves time(3) precision.
+        for q, expected in [
+            (
+                "SELECT COUNT(NULLIF(dict_ree16_t3, TIME '12:34:56.123000')), MIN(typeof(NULLIF(dict_ree16_t3, TIME '12:34:56.123000'))) FROM v_reg_s",
+                (1, "time(3)"),
+            ),
+            (
+                "SELECT COUNT(NULLIF(dict_ree16_t3, NULL)), MIN(typeof(NULLIF(dict_ree16_t3, NULL))) FROM v_reg_s",
+                (2, "time(3)"),
+            ),
+            (
+                "SELECT COUNT(NULLIF(dict_ree32_t3, TIME '12:34:56.123000')), MIN(typeof(NULLIF(dict_ree32_t3, TIME '12:34:56.123000'))) FROM v_reg_s",
+                (1, "time(3)"),
+            ),
+            (
+                "SELECT COUNT(NULLIF(dict_ree32_t3, NULL)), MIN(typeof(NULLIF(dict_ree32_t3, NULL))) FROM v_reg_s",
+                (2, "time(3)"),
+            ),
+        ]:
+            assert tuple(spark.sql(q).first()) == expected
+
+        # 4. COALESCE on ListView / LargeListView holding REE16(Time64).
+        for q in [
+            "SELECT COUNT(COALESCE(lv1, lv2)) FROM v_reg_s",
+            "SELECT COUNT(COALESCE(NULL, lv1)) FROM v_reg_s",
+            "SELECT COUNT(COALESCE(llv1, llv2)) FROM v_reg_s",
+            "SELECT COUNT(COALESCE(NULL, llv1)) FROM v_reg_s",
+        ]:
+            assert spark.sql(q).first()[0] == 2
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)

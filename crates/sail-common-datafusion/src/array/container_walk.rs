@@ -22,8 +22,8 @@ use sail_common::datetime::calendar::{MILLIS_PER_DAY, unit_rank, unit_scale_fact
 
 use crate::array::encoding::{
     active_dictionary_mask, build_identity_dictionary_typed, build_run_array_for_end_type,
-    contains_narrow_ree_for_take, dispatch_dict_key, dispatch_run_end, make_take_safe,
-    rebuild_dictionary_keys, scan_run_array_runs,
+    dispatch_dict_key, dispatch_run_end, make_take_safe, rebuild_dictionary_keys,
+    scan_run_array_runs, target_needs_narrow_ree_for_take,
 };
 use crate::array::placeholder::placeholder_array;
 use crate::array::relabel::relabel_array;
@@ -771,7 +771,7 @@ where
                     let can_transform_values_first = array.values().len() < array.len()
                         && !matches!(dst, DataType::RunEndEncoded(_, _))
                         && (!has_null_keys || can_take_null_indices(dst))
-                        && !contains_narrow_ree_for_take(dst, array.len())
+                        && !target_needs_narrow_ree_for_take(dst, array.values().as_ref(), array.len())
                         && (cfg.mask_inactive || (cfg.cast_options.safe && !dst.is_nested()));
                     if can_transform_values_first {
                         let dict_mask = cfg
@@ -1962,7 +1962,12 @@ where
         Some((_, dst_v)) => owned_target.as_ref().unwrap_or(dst_v.as_ref()),
         None => target_field,
     };
-    if preserve_dst.is_none() && contains_narrow_ree_for_take(target_field.data_type(), logical_len)
+    if preserve_dst.is_none()
+        && target_needs_narrow_ree_for_take(
+            target_field.data_type(),
+            active_values.as_ref(),
+            logical_len,
+        )
     {
         let take_src = make_take_safe(&active_values, false, logical_len)?;
         let idx_array = Int32Array::from(expand_indices.unwrap_or_default());

@@ -8,7 +8,8 @@ use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_with_type_metadata, data_type_contains_ree_time,
+    TYPE_METADATA_KEYS, cast_with_type_metadata, data_type_contains_ree_time, field_time_precision,
+    field_with_time_precision, time_precision_for_data_type, unwrap_time_encodings,
     widen_mixed_time_arguments,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
@@ -130,11 +131,32 @@ fn nvl2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 fn preserve_left_type_metadata(expr: expr::Expr, left_return_field: &Field) -> expr::Expr {
-    if TYPE_METADATA_KEYS
+    let has_top_metadata = TYPE_METADATA_KEYS
         .iter()
-        .any(|&key| left_return_field.metadata().contains_key(key))
-    {
-        cast_with_type_metadata(expr, left_return_field)
+        .any(|&key| left_return_field.metadata().contains_key(key));
+    let has_ree_time = data_type_contains_ree_time(left_return_field.data_type());
+    let inner_time_precision = (!has_top_metadata && has_ree_time)
+        .then(|| {
+            let p = field_time_precision(left_return_field)?;
+            let default_p = time_precision_for_data_type(unwrap_dictionary_and_ree(
+                left_return_field.data_type(),
+            ))?;
+            (p < default_p).then_some(p)
+        })
+        .flatten();
+    if has_top_metadata || inner_time_precision.is_some() {
+        if has_ree_time {
+            let unwrapped = left_return_field
+                .clone()
+                .with_data_type(unwrap_time_encodings(left_return_field.data_type()));
+            let target = match inner_time_precision {
+                Some(p) => field_with_time_precision(unwrapped, p),
+                None => unwrapped,
+            };
+            cast_with_type_metadata(expr, &target)
+        } else {
+            cast_with_type_metadata(expr, left_return_field)
+        }
     } else {
         expr
     }

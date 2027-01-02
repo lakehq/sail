@@ -403,13 +403,17 @@ pub(crate) fn common_timestamp_ntz_type(
 }
 
 fn merge_ree_metadata(dt: &DataType, metadata: &mut Metadata) {
-    if let DataType::RunEndEncoded(_, v) = dt {
-        for (k, val) in v.metadata() {
-            if !metadata.contains_key(k) {
-                metadata.insert(k.clone(), val.clone());
+    match dt {
+        DataType::RunEndEncoded(_, v) => {
+            for (k, val) in v.metadata() {
+                if !metadata.contains_key(k) {
+                    metadata.insert(k.clone(), val.clone());
+                }
             }
+            merge_ree_metadata(v.data_type(), metadata);
         }
-        merge_ree_metadata(v.data_type(), metadata);
+        DataType::Dictionary(_, v) => merge_ree_metadata(v, metadata),
+        _ => {}
     }
 }
 
@@ -417,7 +421,7 @@ fn merge_ree_metadata(dt: &DataType, metadata: &mut Metadata) {
 /// metadata, and widened nullability so unpacked common timestamp targets never retain
 /// narrow `RunEndEncoded` children that cannot hold expanded logical batch lengths.
 fn unwrap_ree_data_type(dt: &DataType) -> DataType {
-    let map_field = |f: &FieldRef| {
+    let map_field = |f: &FieldRef, promote_nullable: bool| {
         let inner = unwrap_ree_data_type(f.data_type());
         if &inner == f.data_type() {
             Arc::clone(f)
@@ -425,10 +429,12 @@ fn unwrap_ree_data_type(dt: &DataType) -> DataType {
             let mut metadata = f.metadata().clone();
             merge_ree_metadata(f.data_type(), &mut metadata);
             let nullable = f.is_nullable()
-                || (!matches!(
-                    inner,
-                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-                ) && unpacked_values_nullable(f.data_type()));
+                || (promote_nullable
+                    && !matches!(
+                        inner,
+                        DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                    )
+                    && unpacked_values_nullable(f.data_type()));
             Arc::new(
                 f.as_ref()
                     .clone()
@@ -448,16 +454,33 @@ fn unwrap_ree_data_type(dt: &DataType) -> DataType {
                 DataType::Dictionary(k.clone(), Box::new(inner))
             }
         }
-        DataType::List(f) => DataType::List(map_field(f)),
-        DataType::LargeList(f) => DataType::LargeList(map_field(f)),
-        DataType::ListView(f) => DataType::ListView(map_field(f)),
-        DataType::LargeListView(f) => DataType::LargeListView(map_field(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(map_field(f), *n),
-        DataType::Map(f, sorted) => DataType::Map(map_field(f), *sorted),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(map_field).collect()),
+        DataType::List(f) => DataType::List(map_field(f, true)),
+        DataType::LargeList(f) => DataType::LargeList(map_field(f, true)),
+        DataType::ListView(f) => DataType::ListView(map_field(f, true)),
+        DataType::LargeListView(f) => DataType::LargeListView(map_field(f, true)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(map_field(f, true), *n),
+        DataType::Map(entries, sorted) => {
+            if let DataType::Struct(kv) = entries.data_type()
+                && let [k, v] = kv.as_ref()
+            {
+                let entries_dt =
+                    DataType::Struct(vec![map_field(k, false), map_field(v, true)].into());
+                DataType::Map(
+                    Arc::new(entries.as_ref().clone().with_data_type(entries_dt)),
+                    *sorted,
+                )
+            } else {
+                DataType::Map(map_field(entries, false), *sorted)
+            }
+        }
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(|f| map_field(f, true)).collect())
+        }
         DataType::Union(fields, mode) => {
-            let (ids, new_fields): (Vec<i8>, Vec<FieldRef>) =
-                fields.iter().map(|(id, f)| (id, map_field(f))).unzip();
+            let (ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
+                .iter()
+                .map(|(id, f)| (id, map_field(f, true)))
+                .unzip();
             UnionFields::try_new(ids, new_fields)
                 .map(|uf| DataType::Union(uf, *mode))
                 .unwrap_or_else(|_| dt.clone())
@@ -473,18 +496,20 @@ fn common_timestamp_type(
     right: &DataType,
     session_timezone: &Arc<str>,
 ) -> Option<(DataType, bool)> {
-    let field = |left: &FieldRef, right: &FieldRef| {
+    let field = |left: &FieldRef, right: &FieldRef, promote_nullable: bool| {
         let (data_type, mixed) =
             common_timestamp_type(left.data_type(), right.data_type(), session_timezone)?;
         let nullable = left.is_nullable()
             || right.is_nullable()
-            || (!matches!(
-                data_type,
-                DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-            ) && ((&data_type != left.data_type()
-                && unpacked_values_nullable(left.data_type()))
-                || (&data_type != right.data_type()
-                    && unpacked_values_nullable(right.data_type()))));
+            || (promote_nullable
+                && !matches!(
+                    data_type,
+                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                )
+                && ((&data_type != left.data_type()
+                    && unpacked_values_nullable(left.data_type()))
+                    || (&data_type != right.data_type()
+                        && unpacked_values_nullable(right.data_type()))));
         let target = Field::new(left.name(), data_type, nullable);
         let merged = coerced_type_field(&target, &[left.as_ref(), right.as_ref()]).ok()?;
         Some((
@@ -507,24 +532,48 @@ fn common_timestamp_type(
             Some((session_timestamp_type(session_timezone), false))
         }
         (DataType::List(left), DataType::List(right)) => {
-            field(left, right).map(|(field, mixed)| (DataType::List(field), mixed))
+            field(left, right, true).map(|(field, mixed)| (DataType::List(field), mixed))
         }
         (DataType::LargeList(left), DataType::LargeList(right)) => {
-            field(left, right).map(|(field, mixed)| (DataType::LargeList(field), mixed))
+            field(left, right, true).map(|(field, mixed)| (DataType::LargeList(field), mixed))
         }
         (DataType::FixedSizeList(left, size), DataType::FixedSizeList(right, right_size))
             if size == right_size =>
         {
-            field(left, right).map(|(field, mixed)| (DataType::FixedSizeList(field, *size), mixed))
+            field(left, right, true)
+                .map(|(field, mixed)| (DataType::FixedSizeList(field, *size), mixed))
         }
         (DataType::ListView(left), DataType::ListView(right)) => {
-            field(left, right).map(|(field, mixed)| (DataType::ListView(field), mixed))
+            field(left, right, true).map(|(field, mixed)| (DataType::ListView(field), mixed))
         }
         (DataType::LargeListView(left), DataType::LargeListView(right)) => {
-            field(left, right).map(|(field, mixed)| (DataType::LargeListView(field), mixed))
+            field(left, right, true).map(|(field, mixed)| (DataType::LargeListView(field), mixed))
         }
         (DataType::Map(left, sorted), DataType::Map(right, _)) => {
-            field(left, right).map(|(field, mixed)| (DataType::Map(field, *sorted), mixed))
+            if let (DataType::Struct(lkv), DataType::Struct(rkv)) =
+                (left.data_type(), right.data_type())
+                && let ([lk, lv], [rk, rv]) = (lkv.as_ref(), rkv.as_ref())
+            {
+                let (k, k_mixed) = field(lk, rk, false)?;
+                let (v, v_mixed) = field(lv, rv, true)?;
+                let entries_dt = DataType::Struct(vec![k, v].into());
+                let entries = Field::new(
+                    left.name(),
+                    entries_dt,
+                    left.is_nullable() || right.is_nullable(),
+                );
+                let merged = coerced_type_field(&entries, &[left.as_ref(), right.as_ref()]).ok()?;
+                Some((
+                    DataType::Map(
+                        Arc::new(overlay_type_metadata(left.as_ref(), &merged)),
+                        *sorted,
+                    ),
+                    k_mixed || v_mixed,
+                ))
+            } else {
+                field(left, right, false)
+                    .map(|(field, mixed)| (DataType::Map(field, *sorted), mixed))
+            }
         }
         (DataType::Union(left_fields, left_mode), DataType::Union(right_fields, right_mode))
             if left_mode == right_mode && left_fields.len() == right_fields.len() =>
@@ -538,7 +587,7 @@ fn common_timestamp_type(
                 if left_id != right_id {
                     return None;
                 }
-                let (merged_field, mixed) = field(left_field, right_field)?;
+                let (merged_field, mixed) = field(left_field, right_field, true)?;
                 ids.push(left_id);
                 fields.push(merged_field);
                 any_mixed |= mixed;
@@ -551,12 +600,18 @@ fn common_timestamp_type(
                 let right_by_name: BTreeMap<&str, &FieldRef> =
                     right.iter().map(|f| (f.name().as_str(), f)).collect();
                 left.iter()
-                    .map(|left| field(left, right_by_name.get(left.name().as_str()).copied()?))
+                    .map(|left| {
+                        field(
+                            left,
+                            right_by_name.get(left.name().as_str()).copied()?,
+                            true,
+                        )
+                    })
                     .collect::<Option<Vec<_>>>()?
             } else {
                 left.iter()
                     .zip(right.iter())
-                    .map(|(left, right)| field(left, right))
+                    .map(|(left, right)| field(left, right, true))
                     .collect::<Option<Vec<_>>>()?
             };
             let mixed = fields.iter().any(|(_, mixed)| *mixed);
@@ -693,20 +748,27 @@ fn with_session_timestamps(
     others: &[&DataType],
     session_timezone: &Arc<str>,
 ) -> DataType {
-    let field = |field: &FieldRef, others: &[&DataType]| {
+    let field = |field: &FieldRef, others: &[&DataType], promote_nullable: bool| {
         let data_type = with_session_timestamps(field.data_type(), others, session_timezone);
+        let mut metadata = field.metadata().clone();
+        if &data_type != field.data_type() {
+            merge_ree_metadata(field.data_type(), &mut metadata);
+        }
         let nullable = field.is_nullable()
-            || (!matches!(
-                data_type,
-                DataType::Dictionary(..) | DataType::RunEndEncoded(..)
-            ) && &data_type != field.data_type()
+            || (promote_nullable
+                && !matches!(
+                    data_type,
+                    DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+                )
+                && &data_type != field.data_type()
                 && unpacked_values_nullable(field.data_type()));
         Arc::new(
             field
                 .as_ref()
                 .clone()
                 .with_data_type(data_type)
-                .with_nullable(nullable),
+                .with_nullable(nullable)
+                .with_metadata(metadata),
         )
     };
     fn elements<'a>(others: &[&'a DataType]) -> Vec<&'a DataType> {
@@ -735,14 +797,43 @@ fn with_session_timestamps(
         {
             session_timestamp_type(session_timezone)
         }
-        DataType::List(inner) => DataType::List(field(inner, &elements(others))),
-        DataType::LargeList(inner) => DataType::LargeList(field(inner, &elements(others))),
+        DataType::List(inner) => DataType::List(field(inner, &elements(others), true)),
+        DataType::LargeList(inner) => DataType::LargeList(field(inner, &elements(others), true)),
         DataType::FixedSizeList(inner, size) => {
-            DataType::FixedSizeList(field(inner, &elements(others)), *size)
+            DataType::FixedSizeList(field(inner, &elements(others), true), *size)
         }
-        DataType::ListView(inner) => DataType::ListView(field(inner, &elements(others))),
-        DataType::LargeListView(inner) => DataType::LargeListView(field(inner, &elements(others))),
-        DataType::Map(inner, sorted) => DataType::Map(field(inner, &elements(others)), *sorted),
+        DataType::ListView(inner) => DataType::ListView(field(inner, &elements(others), true)),
+        DataType::LargeListView(inner) => {
+            DataType::LargeListView(field(inner, &elements(others), true))
+        }
+        DataType::Map(inner, sorted) => {
+            if let DataType::Struct(kv) = inner.data_type()
+                && let [k, v] = kv.as_ref()
+            {
+                let (other_keys, other_vals): (Vec<&DataType>, Vec<&DataType>) = others
+                    .iter()
+                    .filter_map(|other| match unwrap_dictionary_and_ree(other) {
+                        DataType::Map(other_entries, _) => match other_entries.data_type() {
+                            DataType::Struct(other_kv) => match other_kv.as_ref() {
+                                [ok, ov] => Some((ok.data_type(), ov.data_type())),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .unzip();
+                let entries_dt = DataType::Struct(
+                    vec![field(k, &other_keys, false), field(v, &other_vals, true)].into(),
+                );
+                DataType::Map(
+                    Arc::new(inner.as_ref().clone().with_data_type(entries_dt)),
+                    *sorted,
+                )
+            } else {
+                DataType::Map(field(inner, &elements(others), false), *sorted)
+            }
+        }
         DataType::Union(fields, mode) => {
             let (ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
                 .iter()
@@ -764,7 +855,7 @@ fn with_session_timestamps(
                             _ => None,
                         })
                         .collect::<Vec<_>>();
-                    (type_id, field(inner, &others))
+                    (type_id, field(inner, &others, true))
                 })
                 .unzip();
             UnionFields::try_new(ids, new_fields)
@@ -793,7 +884,7 @@ fn with_session_timestamps(
                             _ => None,
                         })
                         .collect::<Vec<_>>();
-                    field(inner, &others)
+                    field(inner, &others, true)
                 })
                 .collect(),
         ),

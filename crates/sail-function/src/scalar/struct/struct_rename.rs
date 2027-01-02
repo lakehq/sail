@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, new_empty_array, new_null_array};
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UnionFields};
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::expr::{Cast, TryCast};
@@ -618,6 +618,30 @@ fn build_rename_target_type_with_mode(
                 )
             }
         }
+        (
+            DataType::Union(src_fields, src_mode),
+            DataType::Union(orig_fields, orig_mode),
+            DataType::Union(uniq_fields, uniq_mode),
+        ) if src_mode == orig_mode
+            && src_mode == uniq_mode
+            && src_fields.len() == orig_fields.len()
+            && src_fields.len() == uniq_fields.len()
+            && src_fields
+                .iter()
+                .zip(orig_fields.iter().zip(uniq_fields.iter()))
+                .all(|((sid, _), ((oid, _), (uid, _)))| sid == oid && sid == uid) =>
+        {
+            let (ids, fields): (Vec<i8>, Vec<FieldRef>) = src_fields
+                .iter()
+                .zip(orig_fields.iter().zip(uniq_fields.iter()))
+                .map(|((id, sf), ((_, of), (_, uf)))| {
+                    (id, rebuild_child(sf, of, uf, uf.name(), true))
+                })
+                .unzip();
+            UnionFields::try_new(ids, fields)
+                .map(|uf| DataType::Union(uf, *src_mode))
+                .unwrap_or_else(|_| from.clone())
+        }
         _ => from.clone(),
     }
 }
@@ -847,6 +871,23 @@ fn unpacked_source_struct_type_for_target(from: &DataType, to: &DataType) -> (Da
             } else {
                 (from.clone(), false)
             }
+        }
+        (DataType::Union(sf, sm), DataType::Union(tf, tm))
+            if sm == tm
+                && sf.len() == tf.len()
+                && sf
+                    .iter()
+                    .zip(tf.iter())
+                    .all(|((sid, _), (tid, _))| sid == tid) =>
+        {
+            let (ids, fields): (Vec<i8>, Vec<FieldRef>) = sf
+                .iter()
+                .zip(tf.iter())
+                .map(|((id, s), (_, t))| (id, unpack_field(s, t.data_type(), true)))
+                .unzip();
+            UnionFields::try_new(ids, fields)
+                .map(|uf| (DataType::Union(uf, *sm), false))
+                .unwrap_or_else(|_| (from.clone(), false))
         }
         _ => (from.clone(), false),
     }
