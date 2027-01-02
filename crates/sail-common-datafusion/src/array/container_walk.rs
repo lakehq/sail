@@ -528,6 +528,164 @@ impl StructMatchMode {
     }
 }
 
+/// Rejects casts that narrow any matched `Struct` field (at top level or inside any Arrow
+/// container/encoding) from nullable, `DataType::Null`, missing-from-source, unpacked
+/// `Dictionary`/`RunEndEncoded` inner nulls, or a safe nullable-producing string cast
+/// (`TRY_CAST` / non-ANSI `CAST`) into a `NOT NULL` target field, matching Spark's
+/// `Cast.canAnsiCast` / `Cast.canCast` / `Cast.canTryCast` rules.
+pub fn validate_struct_cast_nullability(
+    source: &Field,
+    target: &Field,
+    safe: bool,
+    struct_matching: StructMatchMode,
+) -> Result<()> {
+    validate_struct_cast_nullability_inner(source, target, safe, struct_matching, false)
+}
+
+fn check_struct_field_nullability(s_child: &Field, t_child: &Field, safe: bool) -> Result<()> {
+    if t_child.is_nullable() {
+        return Ok(());
+    }
+    let s_leaf = crate::data_type::unwrap_dictionary_and_ree(s_child.data_type());
+    let unpacked_inner_nullable =
+        !matches!(
+            t_child.data_type(),
+            DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+        ) && crate::data_type::unpacked_values_nullable(s_child.data_type());
+    if s_child.is_nullable() || s_leaf.is_null() || unpacked_inner_nullable {
+        return datafusion_common::plan_err!(
+            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast nullable struct field '{}' to non-nullable field",
+            t_child.name()
+        );
+    }
+    if safe && crate::data_type::is_nullable_string_cast(s_child.data_type(), t_child.data_type()) {
+        return datafusion_common::plan_err!(
+            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast struct field '{}' from {} to non-nullable {}",
+            t_child.name(),
+            s_child.data_type(),
+            t_child.data_type()
+        );
+    }
+    Ok(())
+}
+
+fn validate_struct_cast_nullability_inner(
+    source: &Field,
+    target: &Field,
+    safe: bool,
+    struct_matching: StructMatchMode,
+    allow_arrow_positional_fallback: bool,
+) -> Result<()> {
+    if crate::schema::is_opaque_storage_field(source)
+        || crate::schema::is_opaque_storage_field(target)
+    {
+        return Ok(());
+    }
+    let arrow_fallback = allows_arrow_positional_struct_fallback(
+        source.data_type(),
+        target.data_type(),
+        allow_arrow_positional_fallback,
+    );
+    let source_leaf = crate::data_type::unwrap_encoded_field(source);
+    let target_leaf = crate::data_type::unwrap_encoded_field(target);
+    if crate::schema::is_opaque_storage_field(&source_leaf)
+        || crate::schema::is_opaque_storage_field(&target_leaf)
+    {
+        return Ok(());
+    }
+    match (source_leaf.data_type(), target_leaf.data_type()) {
+        (DataType::Struct(sf), DataType::Struct(tf)) => {
+            let use_positional = struct_matching.uses_positional(sf, tf);
+            if use_positional {
+                if struct_matching == StructMatchMode::ArrowCast
+                    && (sf.len() != tf.len()
+                        || (!arrow_fallback && !has_aligned_field_names(sf, tf)))
+                {
+                    return Ok(());
+                }
+                for (s_child, t_child) in sf.iter().zip(tf.iter()) {
+                    check_struct_field_nullability(s_child, t_child, safe)?;
+                    validate_struct_cast_nullability_inner(
+                        s_child,
+                        t_child,
+                        safe,
+                        struct_matching,
+                        arrow_fallback,
+                    )?;
+                }
+            } else {
+                for t_child in tf {
+                    if let Some(idx) = struct_matching.find_source_field_index(sf, t_child.name())
+                        && let Some(s_child) = sf.get(idx)
+                    {
+                        check_struct_field_nullability(s_child, t_child, safe)?;
+                        validate_struct_cast_nullability_inner(
+                            s_child,
+                            t_child,
+                            safe,
+                            struct_matching,
+                            arrow_fallback,
+                        )?;
+                    } else if !t_child.is_nullable() {
+                        return datafusion_common::plan_err!(
+                            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot cast missing struct field '{}' to non-nullable field",
+                            t_child.name()
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        (s_list, t_list)
+            if let (Some(sf), Some(tf)) =
+                (list_element_field(s_list), list_element_field(t_list)) =>
+        {
+            validate_struct_cast_nullability_inner(
+                sf,
+                tf,
+                safe,
+                struct_matching,
+                arrow_fallback || is_cross_shell_list_pair(s_list, t_list),
+            )
+        }
+        (DataType::Map(se, _), DataType::Map(te, _)) => {
+            if let (DataType::Struct(skv), DataType::Struct(tkv)) = (se.data_type(), te.data_type())
+                && let ([sk, sv], [tk, tv]) = (skv.as_ref(), tkv.as_ref())
+            {
+                validate_struct_cast_nullability_inner(
+                    sk,
+                    tk,
+                    safe,
+                    struct_matching,
+                    arrow_fallback,
+                )?;
+                validate_struct_cast_nullability_inner(
+                    sv,
+                    tv,
+                    safe,
+                    struct_matching,
+                    arrow_fallback,
+                )?;
+            }
+            Ok(())
+        }
+        (DataType::Union(sf, sm), DataType::Union(tf, tm))
+            if sm == tm
+                && sf.len() == tf.len()
+                && sf
+                    .iter()
+                    .zip(tf.iter())
+                    .all(|((lid, _), (rid, _))| lid == rid) =>
+        {
+            for ((_, sc), (_, tc)) in sf.iter().zip(tf.iter()) {
+                validate_struct_cast_nullability_inner(sc, tc, safe, struct_matching, true)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct WalkConfig<'a> {
     pub cast_options: &'a CastOptions<'a>,

@@ -1619,17 +1619,7 @@ pub(crate) fn cast_may_produce_null(from: &DataType, to: &DataType) -> bool {
     {
         return true;
     }
-    let from_leaf = crate::data_type::unwrap_dictionary_and_ree(from);
-    let to_leaf = crate::data_type::unwrap_dictionary_and_ree(to);
-    if from_leaf == to_leaf || from_leaf.is_null() || to_leaf.is_null() {
-        return false;
-    }
-    from_leaf.is_string()
-        && !to_leaf.is_string()
-        && !matches!(
-            to_leaf,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-        )
+    crate::data_type::is_nullable_string_cast(from, to)
 }
 
 /// Coerce two structs by matching fields by name using `coerce_fn`.
@@ -1731,10 +1721,19 @@ where
                     let fixed_key = Arc::new(lk.as_ref().clone().with_nullable(key_nullable));
                     (Struct(vec![fixed_key, coerced_val].into()), key_nullable)
                 } else {
-                    (
-                        coerce_struct_by_position(lhs_kv, rhs_kv, coerce_fn)?,
-                        key_nullable,
-                    )
+                    let coerced_key_dt = coerce_fn(lk.data_type(), rk.data_type())?;
+                    if crate::data_type::is_nullable_string_cast(lk.data_type(), &coerced_key_dt)
+                        || crate::data_type::is_nullable_string_cast(
+                            rk.data_type(),
+                            &coerced_key_dt,
+                        )
+                    {
+                        return None;
+                    }
+                    let coerced_val_dt = coerce_fn(lv.data_type(), rv.data_type())?;
+                    let coerced_key = coerce_fields(coerced_key_dt, lk, rk);
+                    let coerced_val = coerce_fields(coerced_val_dt, lv, rv);
+                    (Struct(vec![coerced_key, coerced_val].into()), key_nullable)
                 }
             } else {
                 (

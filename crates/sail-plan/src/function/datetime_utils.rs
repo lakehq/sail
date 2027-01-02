@@ -1253,14 +1253,7 @@ pub(crate) enum TimeStringCoercion {
 /// Returns `true` when casting `src_dt` to `target_dt` promotes a `STRING` leaf to a non-string,
 /// non-binary target (mirroring Spark's `Cast.forceNullable` for ANSI map keys).
 pub(crate) fn is_nullable_string_key_promotion(src_dt: &DataType, target_dt: &DataType) -> bool {
-    let src = unwrap_dictionary_and_ree(src_dt);
-    let dst = unwrap_dictionary_and_ree(target_dt);
-    src.is_string()
-        && !dst.is_string()
-        && !matches!(
-            dst,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-        )
+    sail_common_datafusion::data_type::is_nullable_string_cast(src_dt, target_dt)
 }
 
 /// Returns `true` when `src -> dst` promotes any direct map key from `STRING` to a non-string,

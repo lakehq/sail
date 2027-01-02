@@ -22,6 +22,7 @@ use sail_common::datetime::calendar::unit_rank;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::array::container_walk::{
     StructMatchMode, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
+    validate_struct_cast_nullability,
 };
 use sail_common_datafusion::data_type::{
     has_aligned_field_names, list_element_field, logical_values_nullable, unwrap_dictionary_and_ree,
@@ -361,6 +362,13 @@ impl Rewriter<'_> {
                 false,
             ) == Some(true)
         {
+            let safe = is_try || !self.config.execution.enable_ansi_mode;
+            validate_struct_cast_nullability(
+                source_field.as_ref(),
+                effective_field.as_ref(),
+                safe,
+                StructMatchMode::ArrowCast,
+            )?;
             let from_tz = self
                 .session_tz
                 .as_ref()

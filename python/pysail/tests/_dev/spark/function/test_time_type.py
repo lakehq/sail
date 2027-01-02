@@ -7570,3 +7570,287 @@ def test_positional_struct_time_insert_and_union_boundaries(spark):
         ("{04:05:06.54321, 04:05:06.7, [2]}", "struct<a:time(5),b:time(1),c:array<int>>"),
         ("{07:08:09.11111, 07:08:09.9, [null]}", "struct<a:time(5),b:time(1),c:array<int>>"),
     ]
+
+
+def test_string_to_time_not_null_struct_cast_validation(spark, tmp_path):
+    from pysail.testing.spark.utils.common import is_jvm_spark
+
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        rejected_always = [
+            "SELECT TRY_CAST(named_struct('a', CAST(NULL AS STRING)) AS STRUCT<a: TIME(6) NOT NULL>)",
+            "SELECT id, CAST(TRY_CAST(named_struct('a', s, 'b', 1) AS STRUCT<a: TIME(6) NOT NULL, b: INT>) AS STRING) "
+            "FROM VALUES (0, '12:34:56'), (1, NULL) AS v(id, s) ORDER BY id",
+            "SELECT id, CAST(CAST(named_struct('a', s) AS STRUCT<a: TIME(6) NOT NULL>) AS STRING) "
+            "FROM VALUES (0, '12:34:56'), (1, NULL) AS v(id, s) WHERE id = 0",
+            "SELECT CAST(TRY_CAST(array(named_struct('a', '12:34:56'), named_struct('a', CAST(NULL AS STRING))) "
+            "AS ARRAY<STRUCT<a: TIME(6) NOT NULL>>) AS STRING)",
+            "SELECT TRY_CAST(map(1, named_struct('a', CAST(NULL AS STRING))) AS MAP<INT, STRUCT<a: TIME(6) NOT NULL>>)",
+            "SELECT TRY_CAST(named_struct('x', CAST(NULL AS STRING)) AS STRUCT<a: TIME(6) NOT NULL>)",
+        ]
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            for sql in rejected_always:
+                with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                    spark.sql(sql).collect()
+
+        # Non-nullable STRING -> NOT NULL TIME struct field: rejected in TRY_CAST and non-ANSI
+        # CAST, allowed in ANSI CAST (truncating valid strings and throwing CAST_INVALID_INPUT on bad input).
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql("SELECT TRY_CAST(named_struct('a', '12:34:56') AS STRUCT<a: TIME(6) NOT NULL>)").collect()
+        assert (
+            spark.sql(
+                "SELECT CAST(CAST(named_struct('a', '12:34:56.789') AS STRUCT<a: TIME(2) NOT NULL>) AS STRING)"
+            ).first()[0]
+            == "{12:34:56.78}"
+        )
+        with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+            spark.sql("SELECT CAST(named_struct('a', 'bad') AS STRUCT<a: TIME(6) NOT NULL>)").collect()
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql(
+                "SELECT id, CAST(CAST(named_struct('a', s, 'b', 1) AS STRUCT<a: TIME(6) NOT NULL, b: INT>) AS STRING) "
+                "FROM VALUES (0, '12:34:56'), (1, 'bad') AS v(id, s) ORDER BY id"
+            ).collect()
+
+        # Encoded Arrow Dictionary / RunEndEncoded fields with inner nulls cannot bypass NOT NULL.
+        if not is_jvm_spark():
+            spark.conf.set("spark.sql.ansi.enabled", "true")
+            enc_file = tmp_path / "encoded_inner_nulls_time.arrow"
+            dict_arr = pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], type=pa.int32()),
+                pa.array(["12:34:56", None], type=pa.string()),
+            )
+            ree_arr = pa.RunEndEncodedArray.from_arrays(
+                pa.array([1, 2], type=pa.int32()),
+                pa.array(["12:34:56", None], type=pa.string()),
+            )
+            s_dict = pa.StructArray.from_arrays([dict_arr], fields=[pa.field("a", dict_arr.type, nullable=False)])
+            s_ree = pa.StructArray.from_arrays([ree_arr], fields=[pa.field("a", ree_arr.type, nullable=False)])
+            tbl = pa.table(
+                {"s_dict": s_dict, "s_ree": s_ree},
+                schema=pa.schema(
+                    [
+                        pa.field("s_dict", s_dict.type, nullable=True),
+                        pa.field("s_ree", s_ree.type, nullable=True),
+                    ]
+                ),
+            )
+            with pa.OSFile(str(enc_file), "wb") as sink, pa_ipc.new_file(sink, tbl.schema) as writer:
+                writer.write_table(tbl)
+            spark.read.format("arrow").load(str(enc_file)).createOrReplaceTempView("v_enc_nn_time")
+            for col_name in ("s_dict", "s_ree"):
+                for cast_op in ("CAST", "TRY_CAST"):
+                    with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                        spark.sql(
+                            f"SELECT {cast_op}({col_name} AS STRUCT<a: TIME(6) NOT NULL>) FROM v_enc_nn_time"  # noqa: S608
+                        ).collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_union_and_case_map_key_coercion_rejects_nullable_string_promotion(spark):
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+
+        # ANSI UNION / UNION ALL / UNION BY NAME / CASE / IF must reject nullable STRING ->
+        # non-STRING/non-BINARY map-key promotions (including 0-row and nested containers).
+        rejected_ansi = [
+            "SELECT map('true', 10, 'TRUE', 20) AS m UNION ALL SELECT map(false, 30) AS m",
+            "SELECT map('notabool', 10) AS m FROM range(0) UNION ALL SELECT map(true, 20) AS m FROM range(0)",
+            "SELECT map('01', 10, '1', 20) AS m UNION SELECT map(2, 30) AS m",
+            "SELECT map('1.0', 10, '1.00', 20) AS m UNION ALL SELECT map(2.5D, 30) AS m",
+            "SELECT map('1.00', 10) AS m UNION ALL SELECT map(CAST(2.50 AS DECIMAL(10, 2)), 20) AS m",
+            "SELECT map('01:02:03.123', 10, '01:02:03.129', 20) AS m "
+            "UNION ALL SELECT map(CAST(TIME '01:02:03.12' AS TIME(2)), 30) AS m",
+            "SELECT map('2024-07-15', 10) AS m UNION ALL SELECT map(DATE '2024-07-16', 20) AS m",
+            "SELECT map('2024-07-15 12:34:56', 10) AS m UNION ALL SELECT map(TIMESTAMP '2024-07-16 00:00:00', 20) AS m",
+            "SELECT array(map('01', 10)) AS a UNION ALL SELECT array(map(2, 20)) AS a",
+            "SELECT named_struct('m', map('01', 10)) AS s UNION ALL SELECT named_struct('m', map(2, 20)) AS s",
+            "SELECT CASE WHEN id = 0 THEN map('01:02:03.123', 10) "
+            "ELSE map(CAST(TIME '01:02:03.12' AS TIME(2)), 20) END FROM range(2)",
+            "SELECT IF(id = 0, map('01:02:03.123', 10), map(CAST(TIME '01:02:03.12' AS TIME(2)), 20)) FROM range(2)",
+        ]
+        for sql in rejected_ansi:
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(sql).collect()
+
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql("SELECT map('true', 10) AS m").unionByName(spark.sql("SELECT map(false, 20) AS m")).collect()
+
+        # Valid ANSI map coercions must continue working.
+        for sql, expected_type in [
+            (
+                "SELECT typeof(m) FROM (SELECT map('a', 1) AS m UNION ALL SELECT map(X'62', 2) AS m)",
+                "map<binary,int>",
+            ),
+            (
+                "SELECT typeof(m) FROM (SELECT map(1, 10) AS m UNION ALL SELECT map(2L, 20) AS m)",
+                "map<bigint,int>",
+            ),
+            (
+                "SELECT typeof(m) FROM ("
+                "SELECT map(CAST(TIME '01:02:03.12' AS TIME(2)), 10) AS m "
+                "UNION ALL SELECT map(TIME '01:02:03.123456', 20) AS m)",
+                "map<time(6),int>",
+            ),
+            (
+                "SELECT typeof(m) FROM (SELECT map(DATE '2024-07-15', 1) AS m UNION ALL SELECT map(TIMESTAMP '2024-07-16 00:00:00', 2) AS m)",
+                "map<timestamp,int>",
+            ),
+            (
+                "SELECT typeof(m) FROM (SELECT map(1, 'true') AS m UNION ALL SELECT map(2, false) AS m)",
+                "map<int,boolean>",
+            ),
+        ]:
+            assert {r[0] for r in spark.sql(sql).collect()} == {expected_type}
+
+        # Non-ANSI promotes STRING + INT/TIME/DATE/TIMESTAMP map keys to map<string,int>, while
+        # still rejecting STRING + BOOLEAN/BINARY.
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        for sql in [
+            "SELECT typeof(m) FROM (SELECT map('01', 10) AS m UNION ALL SELECT map(2, 20) AS m)",
+            "SELECT typeof(m) FROM (SELECT map('01:02:03.12', 10) AS m "
+            "UNION ALL SELECT map(CAST(TIME '01:02:03.12' AS TIME(2)), 20) AS m)",
+            "SELECT typeof(m) FROM (SELECT map('2024-07-15', 10) AS m UNION ALL SELECT map(DATE '2024-07-16', 20) AS m)",
+            "SELECT typeof(m) FROM (SELECT map('2024-07-15 00:00:00', 10) AS m "
+            "UNION ALL SELECT map(TIMESTAMP '2024-07-16 00:00:00', 20) AS m)",
+        ]:
+            assert {r[0] for r in spark.sql(sql).collect()} == {"map<string,int>"}
+
+        for sql in [
+            "SELECT map('true', 10) AS m UNION ALL SELECT map(false, 20) AS m",
+            "SELECT map('a', 10) AS m UNION ALL SELECT map(X'62', 20) AS m",
+        ]:
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(sql).collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+def test_cast_field_nullability_after_simplification(spark):
+    from pysail.testing.spark.utils.common import is_jvm_spark
+
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    table = "t_cast_field_nullability_10a"
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
+
+        # 1. CTE + TEMP VIEW UNION ALL of TIME(0)/TIME(3) -> DISTINCT / GROUP BY / INTERSECT / EXCEPT.
+        cte_rows = spark.sql(
+            """
+            WITH c AS (
+                SELECT 1 AS id, CAST('12:34:56' AS TIME(0)) AS t0
+                UNION ALL
+                SELECT 2 AS id, CAST('01:02:03' AS TIME(0)) AS t0
+            )
+            SELECT DISTINCT CAST(t0 AS TIME(6)) AS t FROM c ORDER BY t
+            """
+        ).collect()
+        assert [r.t for r in cte_rows] == [datetime.time(1, 2, 3), datetime.time(12, 34, 56)]
+
+        spark.sql(
+            """
+            CREATE OR REPLACE TEMP VIEW v_cast_field_nullability_10a AS
+            SELECT 1 AS id, CAST('12:34:56' AS TIME(0)) AS t0
+            UNION ALL
+            SELECT 2 AS id, CAST('01:02:03' AS TIME(0)) AS t0
+            """
+        )
+        view_rows = spark.sql(
+            "SELECT DISTINCT CAST(t0 AS TIME(6)) AS t FROM v_cast_field_nullability_10a ORDER BY t"
+        ).collect()
+        assert [r.t for r in view_rows] == [datetime.time(1, 2, 3), datetime.time(12, 34, 56)]
+
+        df_t2 = spark.sql(
+            "SELECT 1 AS id, CAST('12:34:56.78' AS TIME(2)) AS t2 "
+            "UNION ALL SELECT 2 AS id, CAST('01:02:03.45' AS TIME(2)) AS t2"
+        )
+        assert [
+            r.t2
+            for r in df_t2.select("t2")
+            .to(T.StructType([T.StructField("t2", T.TimeType(9), True)]))
+            .repartition(2)
+            .distinct()
+            .orderBy("t2")
+            .collect()
+        ] == [datetime.time(1, 2, 3, 450000), datetime.time(12, 34, 56, 780000)]
+
+        if not is_jvm_spark():
+            assert [
+                tuple(r)
+                for r in df_t2.select("t2")
+                .to(T.StructType([T.StructField("t2", T.TimeType(9), False)]))
+                .groupBy("t2")
+                .count()
+                .orderBy("t2")
+                .collect()
+            ] == [(datetime.time(1, 2, 3, 450000), 1), (datetime.time(12, 34, 56, 780000), 1)]
+
+        assert [
+            tuple(r)
+            for r in df_t2.selectExpr("t2 AS t")
+            .intersect(df_t2.selectExpr("CAST(t2 AS TIME(9)) AS t"))
+            .selectExpr("typeof(t) AS tp", "CAST(t AS STRING) AS s")
+            .orderBy("s")
+            .collect()
+        ] == [("time(9)", "01:02:03.45"), ("time(9)", "12:34:56.78")]
+
+        assert df_t2.selectExpr("t2 AS t").subtract(df_t2.selectExpr("CAST(t2 AS TIME(9)) AS t")).collect() == []
+
+        # 2. Real Parquet table with nullable TIME(2) and TIMESTAMP + COALESCE / INTERSECT / :p.
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.sql(f"CREATE TABLE {table} (id INT, t2 TIME(2), ts TIMESTAMP) USING parquet")
+        spark.sql(
+            f"INSERT INTO {table} VALUES "  # noqa: S608
+            "(1, CAST('12:34:56.78' AS TIME(2)), TIMESTAMP '2024-07-15 12:34:56'), (2, NULL, NULL)"
+        )
+        assert [
+            r.x
+            for r in spark.sql(
+                f"SELECT DISTINCT CAST(COALESCE(t2, CAST('00:00:00' AS TIME(2))) AS TIME(6)) AS x "  # noqa: S608
+                f"FROM {table} ORDER BY x"
+            ).collect()
+        ] == [datetime.time(0, 0, 0), datetime.time(12, 34, 56, 780000)]
+
+        assert sorted(
+            r.x
+            for r in spark.sql(
+                f"SELECT COALESCE(t2, CAST('00:00:00' AS TIME(2))) AS x FROM {table} "  # noqa: S608
+                f"INTERSECT SELECT CAST(COALESCE(t2, CAST('00:00:00' AS TIME(2))) AS TIME(6)) AS x FROM {table}"
+            ).collect()
+        ) == [datetime.time(0, 0, 0), datetime.time(12, 34, 56, 780000)]
+
+        assert [
+            r.x
+            for r in spark.sql(
+                f"SELECT DISTINCT CAST(COALESCE(ts, CAST('2024-01-01 00:00:00' AS TIMESTAMP)) AS TIME(2)) AS x "  # noqa: S608
+                f"FROM {table} ORDER BY x"
+            ).collect()
+        ] == [datetime.time(0, 0, 0), datetime.time(12, 34, 56)]
+
+        assert [
+            r.x
+            for r in spark.sql(
+                f"SELECT DISTINCT CAST(COALESCE(t2, CAST(:p AS TIME(2))) AS TIME(6)) AS x FROM {table} ORDER BY x",  # noqa: S608
+                args={"p": datetime.time(0, 0, 0)},
+            ).collect()
+        ] == [datetime.time(0, 0, 0), datetime.time(12, 34, 56, 780000)]
+
+        if not is_jvm_spark():
+            assert [
+                r.x
+                for r in spark.sql(
+                    f"SELECT DISTINCT CAST(COALESCE(t2, :p) AS TIME(6)) AS x FROM {table} ORDER BY x",  # noqa: S608
+                    args={"p": F.expr("CAST('00:00:00' AS TIME(2))")},
+                ).collect()
+            ] == [datetime.time(0, 0, 0), datetime.time(12, 34, 56, 780000)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)

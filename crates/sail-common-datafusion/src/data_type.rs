@@ -163,6 +163,23 @@ pub fn logical_values_nullable(data_type: &adt::DataType) -> bool {
     }
 }
 
+/// Returns `true` when casting a `STRING` leaf (`Utf8` / `LargeUtf8` / `Utf8View`, unwrapped
+/// through `Dictionary` / `RunEndEncoded`) to a non-string, non-binary target type — mirroring
+/// Spark's `Cast.forceNullable(StringType, _)` rule for map keys and non-nullable struct fields.
+pub fn is_nullable_string_cast(from: &adt::DataType, to: &adt::DataType) -> bool {
+    let from_leaf = unwrap_dictionary_and_ree(from);
+    let to_leaf = unwrap_dictionary_and_ree(to);
+    if from_leaf == to_leaf || from_leaf.is_null() || to_leaf.is_null() {
+        return false;
+    }
+    from_leaf.is_string()
+        && !to_leaf.is_string()
+        && !matches!(
+            to_leaf,
+            adt::DataType::Binary | adt::DataType::LargeBinary | adt::DataType::BinaryView
+        )
+}
+
 fn field_can_represent_take_null(field: &adt::FieldRef) -> bool {
     field.is_nullable() && can_take_null_indices(field.data_type())
 }

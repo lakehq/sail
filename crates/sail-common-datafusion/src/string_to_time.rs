@@ -26,7 +26,7 @@ use sail_common::datetime::parse::parse_time_nanoseconds;
 
 use crate::array::container_walk::{
     StructMatchMode, WalkConfig, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
-    walk_arrow_array,
+    validate_struct_cast_nullability, walk_arrow_array,
 };
 use crate::data_type::{
     has_aligned_field_names, list_element_field, normalize_map_entries_nullability,
@@ -1292,6 +1292,12 @@ pub fn rewrite_string_to_time_casts_in_expr(
             }));
         }
         let safe = is_try || !ansi_mode;
+        validate_struct_cast_nullability(
+            source_field.as_ref(),
+            effective_field.as_ref(),
+            safe,
+            StructMatchMode::ArrowCast,
+        )?;
         let aligned_target = Arc::new(align_string_to_time_target(
             source_field.as_ref(),
             effective_field.as_ref(),

@@ -98,6 +98,7 @@ impl OptimizerRule for SimplifyExpressions {
                     }
                 })
             })?
+            .transform_data(rewrite_plan_casts)?
             .transform_data(bind_sketch_aggregate_configs)
     }
 }

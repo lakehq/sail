@@ -1614,77 +1614,26 @@ def test_empty_array_map_keys_and_column_metadata_in_session_timezone_struct_coe
                         )
                     ]
                 )
-                tight_val_valid = spark.sql(
-                    f"""
-                    SELECT CAST(
-                        CASE WHEN id = 0 THEN named_struct(
-                            'ts', TIMESTAMP_NTZ '{gap_lit}',
-                            'mk', map(1, named_struct('x', 7)),
-                            'mp', map(1, 10),
-                            'sub', named_struct('v', 10)
-                        ) ELSE NULL END
-                        AS STRUCT<
-                            ts: TIMESTAMP_NTZ,
-                            mk: MAP<INT, STRUCT<x: INT>>,
-                            mp: MAP<INT, INT>,
-                            sub: STRUCT<v: INT>
-                        >
-                    ) AS s
-                    FROM range(2)
-                    """  # noqa: S608
-                ).to(tight_map_val_schema)
-                assert tight_val_valid.schema["s"].metadata == {"comment": "tight_map_val"}
-                assert sorted(
-                    [
-                        tuple(r)
-                        for r in tight_val_valid.selectExpr(
-                            "unix_seconds(s.ts)", "s.mk[1].x", "s.mp[1]", "s.sub.v"
-                        ).collect()
-                    ],
-                    key=lambda row: (row[0] is None, row),
-                ) == [(gap_sec, 7, 10, 10), (None, None, None, None)]
-
-                tight_val_null_entry = spark.sql(
-                    f"""
-                    SELECT CAST(
-                        named_struct(
-                            'ts', TIMESTAMP_NTZ '{gap_lit}',
-                            'mk', map(1, named_struct('x', 7)),
-                            'mp', map(1, CAST(NULL AS INT)),
-                            'sub', named_struct('v', 10)
-                        )
-                        AS STRUCT<
-                            ts: TIMESTAMP_NTZ,
-                            mk: MAP<INT, STRUCT<x: INT>>,
-                            mp: MAP<INT, INT>,
-                            sub: STRUCT<v: INT>
-                        >
-                    ) AS s
-                    """
-                ).to(tight_map_val_schema)
-                with pytest.raises(Exception, match="null"):
-                    tight_val_null_entry.collect()
-
-                tight_val_null_field = spark.sql(
-                    f"""
-                    SELECT CAST(
-                        named_struct(
-                            'ts', TIMESTAMP_NTZ '{gap_lit}',
-                            'mk', map(1, named_struct('x', CAST(NULL AS INT))),
-                            'mp', map(1, 10),
-                            'sub', named_struct('v', 10)
-                        )
-                        AS STRUCT<
-                            ts: TIMESTAMP_NTZ,
-                            mk: MAP<INT, STRUCT<x: INT>>,
-                            mp: MAP<INT, INT>,
-                            sub: STRUCT<v: INT>
-                        >
-                    ) AS s
-                    """
-                ).to(tight_map_val_schema)
-                with pytest.raises(Exception, match="null"):
-                    tight_val_null_field.collect()
+                with pytest.raises(Exception, match="nullable"):
+                    spark.sql(
+                        f"""
+                        SELECT CAST(
+                            CASE WHEN id = 0 THEN named_struct(
+                                'ts', TIMESTAMP_NTZ '{gap_lit}',
+                                'mk', map(1, named_struct('x', 7)),
+                                'mp', map(1, 10),
+                                'sub', named_struct('v', 10)
+                            ) ELSE NULL END
+                            AS STRUCT<
+                                ts: TIMESTAMP_NTZ,
+                                mk: MAP<INT, STRUCT<x: INT>>,
+                                mp: MAP<INT, INT>,
+                                sub: STRUCT<v: INT>
+                            >
+                        ) AS s
+                        FROM range(2)
+                        """  # noqa: S608
+                    ).to(tight_map_val_schema).collect()
 
             target_df = spark.sql(
                 f"SELECT named_struct('ts', TIMESTAMP '{ref_lit}', 'a', array(), 'aa', array(array()), 'ma', map(1, array())) AS s"
@@ -4394,3 +4343,184 @@ def test_set_op_two_stage_positional_and_union_by_name(spark, tmp_path):
                 spark.conf.unset("spark.sql.timeType.enabled")
             else:
                 spark.conf.set("spark.sql.timeType.enabled", prev_time)
+
+
+def test_cse_timestamp_and_ntz_cast_direction_and_date(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        for tz, expected_ts_as_ntz, expected_ntz_as_ts in [
+            ("America/New_York", "2024-07-15 08:34:56", "2024-07-15 12:34:56"),
+            ("SystemV/EST5EDT", "2024-07-15 08:34:56", "2024-07-15 12:34:56"),
+            ("+05:30:45", "2024-07-15 18:05:41", "2024-07-15 12:34:56"),
+        ]:
+            spark.conf.set("spark.sql.session.timeZone", tz)
+            # Both column orders, CAST and TRY_CAST, direct and via subquery + repartition.
+            q_ts_first = """
+                SELECT
+                  id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS ts_as_ntz,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS TIMESTAMP) AS STRING) AS ntz_as_ts
+                FROM range(2)
+            """
+            assert [tuple(r) for r in spark.sql(q_ts_first).repartition(2).orderBy("id").collect()] == [
+                (0, expected_ts_as_ntz, expected_ntz_as_ts),
+                (1, expected_ts_as_ntz, expected_ntz_as_ts),
+            ]
+
+            q_ntz_first = """
+                SELECT
+                  id,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS TIMESTAMP) AS STRING) AS ntz_as_ts,
+                  CAST(CAST(IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS TIMESTAMP_NTZ) AS STRING) AS ts_as_ntz
+                FROM range(2)
+            """
+            assert [tuple(r) for r in spark.sql(q_ntz_first).repartition(2).orderBy("id").collect()] == [
+                (0, expected_ntz_as_ts, expected_ts_as_ntz),
+                (1, expected_ntz_as_ts, expected_ts_as_ntz),
+            ]
+
+            q_try = """
+                SELECT
+                  id,
+                  CAST(TRY_CAST(ts AS TIMESTAMP_NTZ) AS STRING) AS ts_as_ntz,
+                  CAST(TRY_CAST(ntz AS TIMESTAMP) AS STRING) AS ntz_as_ts
+                FROM (
+                  SELECT
+                    id,
+                    IF(id >= 0, TIMESTAMP '2024-07-15 12:34:56Z', NULL) AS ts,
+                    IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 12:34:56', NULL) AS ntz
+                  FROM range(2)
+                )
+            """
+            assert [tuple(r) for r in spark.sql(q_try).repartition(2).orderBy("id").collect()] == [
+                (0, expected_ts_as_ntz, expected_ntz_as_ts),
+                (1, expected_ts_as_ntz, expected_ntz_as_ts),
+            ]
+
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        for cast_op in ("CAST", "TRY_CAST"):
+            q_date = f"""
+                SELECT id, {cast_op}(ntz AS DATE) AS ntz_d, {cast_op}(ts AS DATE) AS ts_d
+                FROM (
+                  SELECT
+                    id,
+                    IF(id >= 0, TIMESTAMP_NTZ '2024-07-15 02:00:00', NULL) AS ntz,
+                    IF(id >= 0, TIMESTAMP '2024-07-15 02:00:00Z', NULL) AS ts
+                  FROM range(2)
+                )
+            """  # noqa: S608
+            assert [tuple(r) for r in spark.sql(q_date).repartition(2).orderBy("id").collect()] == [
+                (0, date(2024, 7, 15), date(2024, 7, 14)),
+                (1, date(2024, 7, 15), date(2024, 7, 14)),
+            ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_nested_session_timestamp_cast_not_null_struct_validation(spark, tmp_path):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+
+        # Nullable struct fields cannot narrow to NOT NULL in CAST (even when NULL rows are
+        # filtered out) or TRY_CAST under ANSI or non-ANSI modes.
+        rejected_always = [
+            "SELECT TRY_CAST(named_struct('a', CAST(NULL AS TIMESTAMP_NTZ)) AS STRUCT<a: TIMESTAMP NOT NULL>)",
+            "SELECT TRY_CAST(named_struct('a', CAST(NULL AS DATE)) AS STRUCT<a: TIMESTAMP NOT NULL>)",
+            "SELECT TRY_CAST(named_struct('a', CAST(NULL AS STRING)) AS STRUCT<a: TIMESTAMP NOT NULL>)",
+            "SELECT TRY_CAST(named_struct('a', CAST(NULL AS TIMESTAMP)) AS STRUCT<a: STRING NOT NULL>)",
+            "SELECT CAST(named_struct('a', ntz) AS STRUCT<a: TIMESTAMP NOT NULL>) "
+            "FROM VALUES (0, TIMESTAMP_NTZ '2024-07-15 12:34:56'), (1, NULL) AS v(id, ntz) WHERE id = 0",
+            "SELECT CAST(named_struct('a', s) AS STRUCT<a: TIMESTAMP NOT NULL>) "
+            "FROM VALUES (0, '2024-07-15 12:34:56'), (1, NULL) AS v(id, s) WHERE id = 0",
+            "SELECT TRY_CAST(array(named_struct('a', CAST(NULL AS TIMESTAMP_NTZ))) AS ARRAY<STRUCT<a: TIMESTAMP NOT NULL>>)",
+            "SELECT TRY_CAST(map(1, named_struct('a', CAST(NULL AS TIMESTAMP_NTZ))) AS MAP<INT, STRUCT<a: TIMESTAMP NOT NULL>>)",
+            "SELECT TRY_CAST(named_struct('x', CAST(NULL AS TIMESTAMP_NTZ)) AS STRUCT<a: TIMESTAMP NOT NULL>)",
+        ]
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            for sql in rejected_always:
+                with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                    spark.sql(sql).collect()
+
+        # Non-nullable STRING -> NOT NULL TIMESTAMP struct field: rejected in TRY_CAST and
+        # non-ANSI CAST, allowed in ANSI CAST (failing on malformed string input).
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql(
+                "SELECT TRY_CAST(named_struct('a', '2024-07-15 12:34:56') AS STRUCT<a: TIMESTAMP NOT NULL>)"
+            ).collect()
+        valid_ansi = spark.sql(
+            "SELECT CAST(CAST(named_struct('a', '2024-07-15 12:34:56') AS STRUCT<a: TIMESTAMP NOT NULL>) AS STRING)"
+        ).first()[0]
+        assert valid_ansi == "{2024-07-15 12:34:56}"
+        with pytest.raises(Exception, match="CAST_INVALID_INPUT"):
+            spark.sql("SELECT CAST(named_struct('a', 'not-a-timestamp') AS STRUCT<a: TIMESTAMP NOT NULL>)").collect()
+
+        spark.conf.set("spark.sql.ansi.enabled", "false")
+        with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+            spark.sql(
+                "SELECT CAST(named_struct('a', s, 'b', 1) AS STRUCT<a: TIMESTAMP NOT NULL, b: INT>) "
+                "FROM VALUES (0, '2024-07-15 12:34:56'), (1, 'bad') AS v(id, s)"
+            ).collect()
+
+        # Non-nullable non-string temporal struct fields -> NOT NULL remain allowed in TRY_CAST,
+        # and direct MAP<TIMESTAMP, INT> TRY_CAST remains valid.
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        assert (
+            spark.sql(
+                "SELECT CAST(TRY_CAST(named_struct('a', TIMESTAMP_NTZ '2024-07-15 12:34:56') "
+                "AS STRUCT<a: TIMESTAMP NOT NULL>) AS STRING)"
+            ).first()[0]
+            == "{2024-07-15 12:34:56}"
+        )
+        assert (
+            spark.sql(
+                "SELECT CAST(TRY_CAST(named_struct('a', DATE '2024-07-15') AS STRUCT<a: TIMESTAMP NOT NULL>) AS STRING)"
+            ).first()[0]
+            == "{2024-07-15 00:00:00}"
+        )
+        assert (
+            spark.sql(
+                "SELECT CAST(TRY_CAST(map(TIMESTAMP_NTZ '2024-07-15 12:34:56', 1) AS MAP<TIMESTAMP, INT>) AS STRING)"
+            ).first()[0]
+            == "{2024-07-15 12:34:56 -> 1}"
+        )
+
+        # Encoded Arrow Dictionary / RunEndEncoded fields with inner nulls cannot bypass NOT NULL.
+        if not is_jvm_spark():
+            from pyarrow import ipc
+
+            enc_file = tmp_path / "encoded_inner_nulls_ts.arrow"
+            dict_arr = pa.DictionaryArray.from_arrays(
+                pa.array([0, 1], type=pa.int32()),
+                pa.array(["2024-07-15 12:34:56", None], type=pa.string()),
+            )
+            ree_arr = pa.RunEndEncodedArray.from_arrays(
+                pa.array([1, 2], type=pa.int32()),
+                pa.array(["2024-07-15 12:34:56", None], type=pa.string()),
+            )
+            s_dict = pa.StructArray.from_arrays([dict_arr], fields=[pa.field("a", dict_arr.type, nullable=False)])
+            s_ree = pa.StructArray.from_arrays([ree_arr], fields=[pa.field("a", ree_arr.type, nullable=False)])
+            tbl = pa.table(
+                {"s_dict": s_dict, "s_ree": s_ree},
+                schema=pa.schema(
+                    [
+                        pa.field("s_dict", s_dict.type, nullable=True),
+                        pa.field("s_ree", s_ree.type, nullable=True),
+                    ]
+                ),
+            )
+            with pa.OSFile(str(enc_file), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+                writer.write_table(tbl)
+            spark.read.format("arrow").load(str(enc_file)).createOrReplaceTempView("v_enc_nn_ts")
+            for col_name in ("s_dict", "s_ree"):
+                for cast_op in ("CAST", "TRY_CAST"):
+                    with pytest.raises(Exception, match=r"CAST_WITHOUT_SUGGESTION|nullable|Cannot cast"):
+                        spark.sql(
+                            f"SELECT {cast_op}({col_name} AS STRUCT<a: TIMESTAMP NOT NULL>) FROM v_enc_nn_ts"  # noqa: S608
+                        ).collect()
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)

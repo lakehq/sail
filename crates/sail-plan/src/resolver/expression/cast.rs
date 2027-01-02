@@ -304,7 +304,7 @@ impl PlanResolver<'_> {
                     let target_field =
                         Arc::new(Field::new("cast", DataType::Timestamp(unit, None), true));
                     ScalarUDF::from(ConvertTz::cast(is_try).with_target_field(Some(target_field)))
-                        .call(vec![lit(tz.to_string()), lit("UTC"), expr])
+                        .call(vec![lit("UTC"), lit(tz.to_string()), expr])
                 }
             }
             (

@@ -35,8 +35,8 @@ use sail_common::datetime::calendar::{
 use sail_common::datetime::parse::TimestampParseError;
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 use sail_common_datafusion::array::container_walk::{
-    StructMatchMode, WalkConfig, cast_with_options_euclid, mask_inactive_slots,
-    restore_inactive_nulls_after_mask, walk_arrow_array,
+    StructMatchMode, WalkConfig, cast_timestamp_relaxed_tz_euclid, cast_with_options_euclid,
+    mask_inactive_slots, restore_inactive_nulls_after_mask, walk_arrow_array,
 };
 use sail_common_datafusion::array::encoding::{
     try_new_null_array, unpack_encoded_array, unpack_encoded_scalar_ref,
@@ -534,8 +534,11 @@ fn shift_cast_timestamp_between_zones(
                      label: Option<Arc<str>>|
      -> Result<ArrayRef> {
         if unit_rank(cur_unit) > unit_rank(to_unit) {
-            let downscaled =
-                cast_with_options_euclid(arr, &DataType::Timestamp(to_unit, None), &cast_options)?;
+            let downscaled = cast_timestamp_relaxed_tz_euclid(
+                arr,
+                &DataType::Timestamp(to_unit, None),
+                &cast_options,
+            )?;
             shift_timestamp_array_ticks_masked(
                 &downscaled,
                 tz,
@@ -649,7 +652,10 @@ impl ConvertTz {
             &fallback_dst
         };
 
-        let has_explicit_target = self.target_field.is_some();
+        let has_nested_or_encoded_target = self
+            .target_field
+            .as_ref()
+            .is_some_and(|tf| !matches!(tf.data_type(), DataType::Timestamp(_, _)));
         let needs_time_trunc = contains_time_precision_metadata(dst_field);
         let resolve_target_tz = |dst_tz: &Option<Arc<str>>| -> Result<SparkTimeZone> {
             match dst_tz {
@@ -732,7 +738,7 @@ impl ConvertTz {
                             DataType::Timestamp(to_unit, dst_tz),
                         ) => {
                             let target_tz = resolve_target_tz(dst_tz)?;
-                            if has_explicit_target && to_zone.is_fixed_zero_offset() {
+                            if has_nested_or_encoded_target && to_zone.is_fixed_zero_offset() {
                                 return Ok(Some(cast_timestamp_array_tz_and_unit_masked(
                                     arr,
                                     tf.data_type(),
