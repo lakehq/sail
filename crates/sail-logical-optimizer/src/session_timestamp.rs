@@ -18,6 +18,7 @@ use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF, Volatility, cast, lit,
 };
+use sail_common::datetime::calendar::unit_rank;
 use sail_common::datetime::timezone::SparkTimeZone;
 use sail_common_datafusion::array::container_walk::{
     StructMatchMode, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
@@ -284,37 +285,50 @@ impl Rewriter<'_> {
             if let DataType::Timestamp(unit, Some(label)) = field.data_type() {
                 let unit = *unit;
                 let matches_timezone = label.as_ref() == tz.timezone.as_ref();
-                if tz.converts
-                    && matches_timezone
-                    && matches!(
+                if matches!(
+                    value_leaf,
+                    DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
+                ) {
+                    let downscales = matches!(
                         value_leaf,
-                        DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64
-                    )
-                {
-                    let out = ScalarUDF::from(
-                        ConvertTz::cast(is_try)
-                            .with_output_timezone(Some(Arc::clone(label)))
-                            .with_target_field(Some(effective_field)),
-                    )
-                    .call(vec![
-                        lit(tz.session_timezone),
-                        lit("UTC"),
-                        unpack_top(value),
-                    ]);
-                    return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
+                        DataType::Timestamp(from_unit, None)
+                            if unit_rank(*from_unit) > unit_rank(unit)
+                    );
+                    let (target_tz_str, leaf_converts) = if matches_timezone {
+                        (tz.session_timezone, tz.converts)
+                    } else {
+                        let converts = SparkTimeZone::parse(label)
+                            .ok()
+                            .is_some_and(|parsed| !parsed.is_fixed_zero_offset());
+                        (label.as_ref(), converts)
+                    };
+                    if leaf_converts || downscales {
+                        let out = ScalarUDF::from(
+                            ConvertTz::cast(is_try)
+                                .with_output_timezone(Some(Arc::clone(label)))
+                                .with_target_field(Some(effective_field)),
+                        )
+                        .call(vec![
+                            lit(target_tz_str),
+                            lit("UTC"),
+                            unpack_top(value),
+                        ]);
+                        return Ok(Transformed::new(out, true, TreeNodeRecursion::Jump));
+                    }
                 }
                 if matches!(
                     value_leaf,
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                 ) {
+                    let parse_tz = if matches_timezone {
+                        tz.session_timezone
+                    } else {
+                        label.as_ref()
+                    };
                     let ansi_mode = self.config.execution.enable_ansi_mode;
                     let udf = ScalarUDF::from(
-                        Timestamp::try_new(
-                            Some(Arc::from(tz.session_timezone)),
-                            ansi_mode,
-                            is_try,
-                        )?
-                        .with_time_unit(unit),
+                        Timestamp::try_new(Some(Arc::from(parse_tz)), ansi_mode, is_try)?
+                            .with_time_unit(unit),
                     );
                     let instant = udf.call(vec![unpack_top(value)]);
                     let leaf_target = if !effective_field.is_nullable() {
@@ -615,13 +629,29 @@ fn check_nested_session_cast(
         unwrap_dictionary_and_ree(from),
         unwrap_dictionary_and_ree(to),
     ) {
-        (
-            DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
-            DataType::Timestamp(_, Some(label)),
-        ) if session_tz_label.is_some_and(|tz| label.as_ref() == tz) => Some(converts),
-        (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-            Some(session_tz_label.is_some() && converts)
+        (DataType::Timestamp(from_unit, None), DataType::Timestamp(to_unit, Some(label))) => {
+            let leaf_converts = if session_tz_label.is_some_and(|tz| label.as_ref() == tz) {
+                converts
+            } else {
+                SparkTimeZone::parse(label)
+                    .ok()
+                    .is_some_and(|tz| !tz.is_fixed_zero_offset())
+            };
+            Some(leaf_converts || unit_rank(*from_unit) > unit_rank(*to_unit))
         }
+        (DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(label))) => {
+            let leaf_converts = if session_tz_label.is_some_and(|tz| label.as_ref() == tz) {
+                converts
+            } else {
+                SparkTimeZone::parse(label)
+                    .ok()
+                    .is_some_and(|tz| !tz.is_fixed_zero_offset())
+            };
+            Some(leaf_converts)
+        }
+        (DataType::Timestamp(from_unit, Some(_)), DataType::Timestamp(to_unit, None)) => Some(
+            (session_tz_label.is_some() && converts) || unit_rank(*from_unit) > unit_rank(*to_unit),
+        ),
         (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Timestamp(_, _)) => {
             Some(true)
         }

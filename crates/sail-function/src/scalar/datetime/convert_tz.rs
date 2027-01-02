@@ -651,6 +651,22 @@ impl ConvertTz {
 
         let has_explicit_target = self.target_field.is_some();
         let needs_time_trunc = contains_time_precision_metadata(dst_field);
+        let resolve_target_tz = |dst_tz: &Option<Arc<str>>| -> Result<SparkTimeZone> {
+            match dst_tz {
+                Some(label) => {
+                    if self
+                        .output_timezone
+                        .as_deref()
+                        .is_some_and(|session_label| session_label == label.as_ref())
+                    {
+                        Ok(from_zone)
+                    } else {
+                        parse_cast_zone(label).map(|z| z.0)
+                    }
+                }
+                None => Ok(from_zone),
+            }
+        };
 
         let convert_array = |array: &ArrayRef| -> Result<ArrayRef> {
             let effective_src_owned;
@@ -681,12 +697,13 @@ impl ConvertTz {
                             DataType::Date32 | DataType::Date64,
                             DataType::Timestamp(to_unit, dst_tz),
                         ) => {
+                            let target_tz = resolve_target_tz(dst_tz)?;
                             if to_zone.is_fixed_zero_offset() || dst_tz.is_none() {
                                 return Ok(Some(cast_date_to_timestamp_masked(
                                     arr,
                                     *to_unit,
                                     dst_tz.clone(),
-                                    from_zone,
+                                    target_tz,
                                     is_try,
                                     active_mask,
                                 )?));
@@ -704,7 +721,7 @@ impl ConvertTz {
                                 *to_unit,
                                 *to_unit,
                                 dst_tz.clone(),
-                                from_zone,
+                                target_tz,
                                 to_zone,
                                 is_try,
                                 active_mask,
@@ -714,11 +731,12 @@ impl ConvertTz {
                             DataType::Timestamp(from_unit, _),
                             DataType::Timestamp(to_unit, dst_tz),
                         ) => {
+                            let target_tz = resolve_target_tz(dst_tz)?;
                             if has_explicit_target && to_zone.is_fixed_zero_offset() {
                                 return Ok(Some(cast_timestamp_array_tz_and_unit_masked(
                                     arr,
                                     tf.data_type(),
-                                    from_zone,
+                                    target_tz,
                                     is_try,
                                     active_mask,
                                 )?));
@@ -728,7 +746,7 @@ impl ConvertTz {
                                 *from_unit,
                                 *to_unit,
                                 dst_tz.clone(),
-                                from_zone,
+                                target_tz,
                                 to_zone,
                                 is_try,
                                 active_mask,
@@ -739,14 +757,7 @@ impl ConvertTz {
                             DataType::Timestamp(to_unit, dst_tz),
                         ) => {
                             let (is_ltz, parse_tz) = match dst_tz {
-                                Some(label) => {
-                                    let tz = if self.output_timezone.is_some() {
-                                        from_zone
-                                    } else {
-                                        SparkTimeZone::parse(label).unwrap_or(from_zone)
-                                    };
-                                    (true, tz)
-                                }
+                                Some(_) => (true, resolve_target_tz(dst_tz)?),
                                 None => (false, SparkTimeZone::UTC),
                             };
                             Ok(Some(cast_string_array_to_timestamp_masked(

@@ -17,7 +17,7 @@ use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
-use sail_function::scalar::datetime::convert_tz::ConvertTz;
+use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval::{
     CalendarInterval, DayTimeInterval, YearMonthInterval, YearMonthIntervalMonths,
@@ -596,6 +596,18 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
                 function
                     .args
                     .first()
+                    .is_none_or(|x| need_rename_cast(naming, x))
+            }
+            expr::Expr::ScalarFunction(function)
+                if function
+                    .func
+                    .inner()
+                    .downcast_ref::<ConvertTz>()
+                    .is_some_and(|tz| tz.mode() != ConvertTzMode::Function) =>
+            {
+                function
+                    .args
+                    .get(2)
                     .is_none_or(|x| need_rename_cast(naming, x))
             }
             expr::Expr::ScalarFunction(function)

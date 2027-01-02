@@ -7301,3 +7301,140 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
         assert spark.sql("SELECT 1").first()[0] == 1
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
+
+
+@pytest.mark.spark(
+    skip_if_jvm=True,
+    reason="SPARK-62223: JVM Spark 4.3.0 Arrow/Connect Python UDTF serializer rejects non-6 TimeType(p)",
+)
+def test_dynamic_python_udtf_analyze_preserves_time_precision_and_truncates(spark):
+    from pyspark.sql.udtf import AnalyzeArgument, AnalyzeResult
+
+    @F.udtf(useArrow=False)
+    class DynTimeUdtf:
+        @staticmethod
+        def analyze(a1: AnalyzeArgument, a2: AnalyzeArgument, a3: AnalyzeArgument) -> AnalyzeResult:
+            return AnalyzeResult(
+                T.StructType(
+                    [
+                        T.StructField(f"arg1_{a1.dataType.simpleString()}", T.StringType()),
+                        T.StructField(f"arg2_{a2.dataType.simpleString()}", T.StringType()),
+                        T.StructField(f"arg3_{a3.dataType.simpleString()}", T.StringType()),
+                        T.StructField("t0", T.TimeType(0)),
+                        T.StructField("t2", T.TimeType(2)),
+                        T.StructField("t6", T.TimeType(6)),
+                        T.StructField("t7", T.TimeType(7)),
+                        T.StructField("t9", T.TimeType(9)),
+                        T.StructField("arr", T.ArrayType(T.TimeType(3))),
+                        T.StructField("st", T.StructType([T.StructField("inner", T.TimeType(1))])),
+                    ]
+                )
+            )
+
+        def eval(self, a1, a2, a3):
+            t = datetime.time(12, 34, 56, 789123)
+            yield (str(a1), str(a2), str(a3), t, t, t, t, t, [t], (t,))
+
+    spark.udtf.register("dyn_time_precision_udtf", DynTimeUdtf)
+    df = spark.sql(
+        """
+        SELECT * FROM dyn_time_precision_udtf(
+            CAST(TIME '12:34:56.789' AS TIME(2)),
+            CAST(TIME '12:34:56.123456789' AS TIME(7)),
+            CAST(TIME '01:02:03' AS TIME(0))
+        )
+        """
+    )
+    assert df.columns[:3] == ["arg1_time(2)", "arg2_time(7)", "arg3_time(0)"]
+    row = df.selectExpr(
+        "typeof(t0)",
+        "typeof(t2)",
+        "typeof(t6)",
+        "typeof(t7)",
+        "typeof(t9)",
+        "typeof(arr)",
+        "typeof(st)",
+        "CAST(t0 AS STRING)",
+        "CAST(t2 AS STRING)",
+        "CAST(t6 AS STRING)",
+        "CAST(t7 AS STRING)",
+        "CAST(t9 AS STRING)",
+        "CAST(arr[0] AS STRING)",
+        "CAST(st.inner AS STRING)",
+    ).first()
+    assert tuple(row) == (
+        "time(0)",
+        "time(2)",
+        "time(6)",
+        "time(7)",
+        "time(9)",
+        "array<time(3)>",
+        "struct<inner:time(1)>",
+        "12:34:56",
+        "12:34:56.78",
+        "12:34:56.789123",
+        "12:34:56.789123",
+        "12:34:56.789123",
+        "12:34:56.789",
+        "12:34:56.7",
+    )
+
+    @F.udtf(useArrow=True)
+    class DynArrowNestedTimeUdtf:
+        @staticmethod
+        def analyze(a1: AnalyzeArgument, a2: AnalyzeArgument) -> AnalyzeResult:
+            return AnalyzeResult(
+                T.StructType(
+                    [
+                        T.StructField(f"seen_{a1.dataType.simpleString()}", T.TimeType(2)),
+                        T.StructField(f"seen_{a2.dataType.simpleString()}", T.TimeType(7)),
+                    ]
+                )
+            )
+
+        def eval(self, _a1, _a2):
+            t = datetime.time(12, 34, 56, 789123)
+            yield (t, t)
+
+    spark.udtf.register("dyn_arrow_nested_time_udtf", DynArrowNestedTimeUdtf)
+    df_nested = spark.sql(
+        """
+        SELECT * FROM dyn_arrow_nested_time_udtf(
+            named_struct('x', CAST(TIME '01:02:03.456' AS TIME(3))),
+            array(CAST(TIME '01:02:03.45' AS TIME(2)))
+        )
+        """
+    )
+    assert df_nested.columns == ["seen_struct<x:time(3)>", "seen_array<time(2)>"]
+    row_nested = df_nested.selectExpr(
+        f"typeof(`{df_nested.columns[0]}`)",
+        f"CAST(`{df_nested.columns[0]}` AS STRING)",
+        f"typeof(`{df_nested.columns[1]}`)",
+        f"CAST(`{df_nested.columns[1]}` AS STRING)",
+    ).first()
+    assert tuple(row_nested) == ("time(2)", "12:34:56.78", "time(7)", "12:34:56.789123")
+
+
+def test_union_nullable_struct_date_timestamp_and_mixed_time_precision(spark):
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        rows = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT CAST(s AS STRING) AS str_s, typeof(s) AS ty FROM (
+                  SELECT CASE WHEN id = 0 THEN NULL ELSE named_struct('a', DATE '2024-07-15', 't', CAST(TIME '01:02:03.12' AS TIME(2))) END AS s FROM range(2)
+                  UNION ALL
+                  SELECT named_struct('a', TIMESTAMP '2024-07-15 00:00:00', 't', TIME '04:05:06.12345678') AS s FROM range(1)
+                ) ORDER BY str_s NULLS FIRST
+                """
+            ).collect()
+        ]
+        assert rows == [
+            (None, "struct<a:timestamp,t:time(8)>"),
+            ("{2024-07-15 00:00:00, 01:02:03.12}", "struct<a:timestamp,t:time(8)>"),
+            ("{2024-07-15 00:00:00, 04:05:06.12345678}", "struct<a:timestamp,t:time(8)>"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

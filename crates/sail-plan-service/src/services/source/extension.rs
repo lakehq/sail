@@ -328,7 +328,7 @@ pub(in crate::services::source) async fn resolve_inline_udtf_extension(
                 &udtf.python_version,
                 &udtf.command,
                 udtf.eval_type,
-                &input_types,
+                &input_fields,
                 &arg_literals,
                 &kwargs,
                 &argument_is_tables,

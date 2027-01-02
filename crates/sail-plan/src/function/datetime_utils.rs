@@ -608,11 +608,13 @@ fn common_timestamp_type(
                         )
                     })
                     .collect::<Option<Vec<_>>>()?
-            } else {
+            } else if has_aligned_field_names(left, right) {
                 left.iter()
                     .zip(right.iter())
                     .map(|(left, right)| field(left, right, true))
                     .collect::<Option<Vec<_>>>()?
+            } else {
+                return None;
             };
             let mixed = fields.iter().any(|(_, mixed)| *mixed);
             Some((
@@ -731,10 +733,12 @@ fn mixes_timestamp_ntz(left: &DataType, right: &DataType) -> bool {
                             mixes_timestamp_ntz(left.data_type(), right.data_type())
                         })
                 })
-            } else {
+            } else if has_aligned_field_names(left, right) {
                 left.iter()
                     .zip(right.iter())
                     .any(|(left, right)| mixes_timestamp_ntz(left.data_type(), right.data_type()))
+            } else {
+                false
             }
         }
         _ => false,
@@ -878,7 +882,7 @@ fn with_session_timestamps(
                                     .find(|other| other.name() == inner.name())
                                     .map(|other| other.data_type())
                             }
-                            DataType::Struct(other) if other.len() == fields.len() => {
+                            DataType::Struct(other) if has_aligned_field_names(fields, other) => {
                                 other.get(i).map(|other| other.data_type())
                             }
                             _ => None,

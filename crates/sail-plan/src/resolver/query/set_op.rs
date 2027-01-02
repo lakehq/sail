@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit, UnionFields};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit, UnionFields};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
@@ -18,14 +18,17 @@ use datafusion_expr::{
 use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::data_type::{
-    has_unique_field_names, struct_names_same_unique_set, unwrap_dictionary_and_ree,
+    has_unique_field_names, list_element_field, logical_values_nullable,
+    struct_names_same_unique_set, unwrap_dictionary_and_ree,
 };
 use sail_common_datafusion::metadata::{
     TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
     field_time_precision, fields_have_same_logical_type, overlay_type_metadata,
     sync_top_level_type_metadata,
 };
+use sail_common_datafusion::schema::is_opaque_storage_field;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use sail_common_datafusion::variant::is_marked_variant_storage_type;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -438,10 +441,19 @@ impl PlanResolver<'_> {
             })
             .collect::<PlanResult<Vec<_>>>()?;
 
-        let coerce_branch = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
-            let mut changed = false;
-            let exprs = plan
-                .schema()
+        struct RewrittenBranchColumn {
+            column: Column,
+            col_field: FieldRef,
+            expr: Expr,
+            was_rewritten: bool,
+            source_field: FieldRef,
+        }
+
+        // Phase 1: rewrite branch-specific temporal conversions (which may widen nested child
+        // nullability when extracting fields from a nullable parent struct or applying fallible
+        // temporal UDFs).
+        let rewrite_branch = |plan: &LogicalPlan| -> PlanResult<Vec<RewrittenBranchColumn>> {
+            plan.schema()
                 .columns()
                 .into_iter()
                 .zip(plan.schema().fields())
@@ -456,35 +468,72 @@ impl PlanResolver<'_> {
                         0,
                     )?;
                     let was_rewritten = rewritten.is_some();
-                    let value = rewritten.unwrap_or(value);
-                    let (_, source_field) = value.to_field(plan.schema())?;
-                    let expected_meta =
-                        sync_top_level_type_metadata(col_field.metadata(), target_field.metadata());
+                    let expr = rewritten.unwrap_or(value);
+                    let (_, source_field) = expr.to_field(plan.schema())?;
+                    Ok(RewrittenBranchColumn {
+                        column,
+                        col_field: Arc::clone(col_field),
+                        expr,
+                        was_rewritten,
+                        source_field,
+                    })
+                })
+                .collect()
+        };
+        let left_rewritten = rewrite_branch(&left)?;
+        let right_rewritten = rewrite_branch(&right)?;
+
+        // Phase 2: widen target nullability across both post-rewrite branches before coercing
+        // either branch so both branches converge on the exact same nested nullability.
+        let fields: Vec<Field> = fields
+            .into_iter()
+            .zip(left_rewritten.iter().zip(right_rewritten.iter()))
+            .map(|(target_field, (left_col, right_col))| {
+                let widened =
+                    widen_field_nullability(&target_field, left_col.source_field.as_ref());
+                widen_field_nullability(&widened, right_col.source_field.as_ref())
+            })
+            .collect();
+
+        // Phase 3: coerce both branches against the widened target fields.
+        let finalize_branch = |plan: LogicalPlan,
+                               cols: Vec<RewrittenBranchColumn>|
+         -> PlanResult<LogicalPlan> {
+            let mut changed = false;
+            let exprs = cols
+                .into_iter()
+                .zip(&fields)
+                .map(|(col, target_field)| {
+                    let expected_meta = sync_top_level_type_metadata(
+                        col.col_field.metadata(),
+                        target_field.metadata(),
+                    );
                     let needs_coercion =
-                        !fields_have_same_logical_type(source_field.as_ref(), target_field)
-                            || source_field.metadata() != &expected_meta;
-                    changed |= was_rewritten || needs_coercion;
+                        !fields_have_same_logical_type(col.source_field.as_ref(), target_field)
+                            || col.source_field.metadata() != &expected_meta;
+                    changed |= col.was_rewritten || needs_coercion;
                     let value = if needs_coercion {
                         let source_meta = sync_top_level_type_metadata(
-                            col_field.metadata(),
-                            source_field.metadata(),
+                            col.col_field.metadata(),
+                            col.source_field.metadata(),
                         );
-                        let source_with_meta =
-                            if was_rewritten && source_field.metadata() != &source_meta {
-                                Cow::Owned(source_field.as_ref().clone().with_metadata(source_meta))
-                            } else {
-                                Cow::Borrowed(source_field.as_ref())
-                            };
+                        let source_with_meta = if col.was_rewritten
+                            && col.source_field.metadata() != &source_meta
+                        {
+                            Cow::Owned(col.source_field.as_ref().clone().with_metadata(source_meta))
+                        } else {
+                            Cow::Borrowed(col.source_field.as_ref())
+                        };
                         coerce_expr_to_target_field(
-                            value,
+                            col.expr,
                             source_with_meta.as_ref(),
                             target_field,
                             plan.schema(),
                         )?
                     } else {
-                        value
+                        col.expr
                     };
-                    Ok(value.alias_qualified(column.relation, column.name))
+                    Ok(value.alias_qualified(col.column.relation, col.column.name))
                 })
                 .collect::<PlanResult<Vec<_>>>()?;
             if changed {
@@ -493,8 +542,8 @@ impl PlanResolver<'_> {
                 Ok(plan)
             }
         };
-        let left = coerce_branch(left)?;
-        let right = coerce_branch(right)?;
+        let left = finalize_branch(left, left_rewritten)?;
+        let right = finalize_branch(right, right_rewritten)?;
         let resolved_fields = fields
             .into_iter()
             .zip(left.schema().fields().iter().zip(right.schema().fields()))
@@ -886,5 +935,155 @@ fn merge_structurally_equal_union_type(left: &Field, right: &Field) -> Option<Da
         }
         (l, r) if l == r => Some(l.clone()),
         _ => None,
+    }
+}
+
+/// Recursively widens `target` nullability wherever `source` is nullable, preserving Arrow
+/// container invariants (non-null Map entries/keys and REE run_ends) and opaque storage layouts.
+fn widen_field_nullability(target: &Field, source: &Field) -> Field {
+    let nullable = target.is_nullable() || source.is_nullable();
+    if is_opaque_storage_field(target) {
+        return target.clone().with_nullable(nullable);
+    }
+    let data_type = widen_data_type_nullability(target.data_type(), source.data_type());
+    target
+        .clone()
+        .with_data_type(data_type)
+        .with_nullable(nullable)
+}
+
+fn widen_data_type_nullability(target: &DataType, source: &DataType) -> DataType {
+    if is_marked_variant_storage_type(target) {
+        return target.clone();
+    }
+    let source_leaf = unwrap_dictionary_and_ree(source);
+    match target {
+        DataType::Struct(tf) => match source_leaf {
+            DataType::Struct(sf) => {
+                let fields: Fields = if struct_names_same_unique_set(tf, sf) {
+                    let sf_by_name: HashMap<&str, &FieldRef> =
+                        sf.iter().map(|f| (f.name().as_str(), f)).collect();
+                    tf.iter()
+                        .map(|t| match sf_by_name.get(t.name().as_str()) {
+                            Some(s) => Arc::new(widen_field_nullability(t, s)),
+                            None => Arc::clone(t),
+                        })
+                        .collect()
+                } else if tf.len() == sf.len() {
+                    tf.iter()
+                        .zip(sf.iter())
+                        .map(|(t, s)| Arc::new(widen_field_nullability(t, s)))
+                        .collect()
+                } else {
+                    return target.clone();
+                };
+                DataType::Struct(fields)
+            }
+            _ => target.clone(),
+        },
+        DataType::List(t) => match list_element_field(source_leaf) {
+            Some(s) => DataType::List(Arc::new(widen_field_nullability(t, s))),
+            None => target.clone(),
+        },
+        DataType::LargeList(t) => match list_element_field(source_leaf) {
+            Some(s) => DataType::LargeList(Arc::new(widen_field_nullability(t, s))),
+            None => target.clone(),
+        },
+        DataType::FixedSizeList(t, n) => match list_element_field(source_leaf) {
+            Some(s) => DataType::FixedSizeList(Arc::new(widen_field_nullability(t, s)), *n),
+            None => target.clone(),
+        },
+        DataType::ListView(t) => match list_element_field(source_leaf) {
+            Some(s) => DataType::ListView(Arc::new(widen_field_nullability(t, s))),
+            None => target.clone(),
+        },
+        DataType::LargeListView(t) => match list_element_field(source_leaf) {
+            Some(s) => DataType::LargeListView(Arc::new(widen_field_nullability(t, s))),
+            None => target.clone(),
+        },
+        DataType::Map(te, sorted) => match source_leaf {
+            DataType::Map(se, _) => {
+                let (DataType::Struct(tkv), DataType::Struct(skv)) =
+                    (te.data_type(), se.data_type())
+                else {
+                    return target.clone();
+                };
+                let ([tk, tv], [sk, sv]) = (tkv.as_ref(), skv.as_ref()) else {
+                    return target.clone();
+                };
+                // Arrow MapArray requires entries struct and key field to stay non-nullable,
+                // while nested types inside the key still widen nullability.
+                let key_dt = if is_opaque_storage_field(tk) {
+                    tk.data_type().clone()
+                } else {
+                    widen_data_type_nullability(tk.data_type(), sk.data_type())
+                };
+                let new_k = Arc::new(
+                    tk.as_ref()
+                        .clone()
+                        .with_data_type(key_dt)
+                        .with_nullable(false),
+                );
+                let new_v = Arc::new(widen_field_nullability(tv, sv));
+                let entries_dt = DataType::Struct(Fields::from(vec![new_k, new_v]));
+                DataType::Map(
+                    Arc::new(
+                        te.as_ref()
+                            .clone()
+                            .with_data_type(entries_dt)
+                            .with_nullable(false),
+                    ),
+                    *sorted,
+                )
+            }
+            _ => target.clone(),
+        },
+        DataType::Dictionary(tk, tv) => DataType::Dictionary(
+            tk.clone(),
+            Box::new(widen_data_type_nullability(tv, source)),
+        ),
+        DataType::RunEndEncoded(tre, tv) => {
+            // Arrow RunArray requires run_ends to remain non-nullable.
+            let new_tv = match source {
+                DataType::RunEndEncoded(_, sv) => Arc::new(widen_field_nullability(tv, sv)),
+                _ => {
+                    let nullable = tv.is_nullable() || logical_values_nullable(source);
+                    let dt = if is_opaque_storage_field(tv) {
+                        tv.data_type().clone()
+                    } else {
+                        widen_data_type_nullability(tv.data_type(), source)
+                    };
+                    Arc::new(
+                        tv.as_ref()
+                            .clone()
+                            .with_data_type(dt)
+                            .with_nullable(nullable),
+                    )
+                }
+            };
+            DataType::RunEndEncoded(Arc::new(tre.as_ref().clone().with_nullable(false)), new_tv)
+        }
+        DataType::Union(tf, tm) => match source_leaf {
+            DataType::Union(sf, sm)
+                if sm == tm
+                    && tf.len() == sf.len()
+                    && tf
+                        .iter()
+                        .zip(sf.iter())
+                        .all(|((tid, _), (sid, _))| tid == sid) =>
+            {
+                let mut ids = Vec::with_capacity(tf.len());
+                let mut fields = Vec::with_capacity(tf.len());
+                for ((tid, t_field), (_, s_field)) in tf.iter().zip(sf.iter()) {
+                    ids.push(tid);
+                    fields.push(Arc::new(widen_field_nullability(t_field, s_field)));
+                }
+                UnionFields::try_new(ids, fields)
+                    .map(|uf| DataType::Union(uf, *tm))
+                    .unwrap_or_else(|_| target.clone())
+            }
+            _ => target.clone(),
+        },
+        _ => target.clone(),
     }
 }

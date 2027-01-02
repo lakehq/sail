@@ -3,17 +3,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::MemTable;
+use datafusion::execution::SessionState;
+use datafusion::optimizer::{AnalyzerRule, OptimizerRule};
 use datafusion_common::metadata::{FieldMetadata, ScalarAndMetadata};
 use datafusion_common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
-use datafusion_expr::{EmptyRelation, Expr, ExprSchemable, Extension, LogicalPlan, UNNAMED_TABLE};
+use datafusion_expr::{
+    ColumnarValue, EmptyRelation, Expr, Extension, LogicalPlan, Projection, UNNAMED_TABLE,
+};
 use log::warn;
 use sail_common::spec;
 use sail_common_datafusion::array::record_batch::{
     cast_record_batch_positionally, normalize_local_relation_schema, read_record_batches,
 };
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::time_truncate::field_needs_time_truncation;
+use sail_logical_optimizer::SimplifyExpressions;
+use sail_logical_optimizer::type_coercion::TypeCoercion;
 use sail_logical_plan::range::RangeNode;
 use sail_logical_plan::repartition::{ExplicitRepartitionKind, ExplicitRepartitionNode};
 
@@ -64,7 +70,7 @@ impl PlanResolver<'_> {
         named: Vec<(String, spec::Expr)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let evaluator = LiteralEvaluator::new().with_ansi_mode(self.config.ansi_mode);
+        let session = self.ctx.state();
         let schema = Arc::new(DFSchema::empty());
         // Evaluate named arguments eagerly so that IDENTIFIER(:col) expressions
         // inside the query body can substitute their placeholder values at plan-resolution
@@ -73,7 +79,7 @@ impl PlanResolver<'_> {
             let mut params = HashMap::new();
             for (name, arg) in named {
                 let param = self
-                    .evaluate_query_parameter(arg, &schema, &evaluator, state)
+                    .evaluate_query_parameter(arg, &schema, &session, state)
                     .await?;
                 params.insert(name, param);
             }
@@ -84,7 +90,7 @@ impl PlanResolver<'_> {
             let mut params = vec![];
             for arg in positional {
                 let param = self
-                    .evaluate_query_parameter(arg, &schema, &evaluator, state)
+                    .evaluate_query_parameter(arg, &schema, &session, state)
                     .await?;
                 params.push(param);
             }
@@ -116,22 +122,93 @@ impl PlanResolver<'_> {
         &self,
         arg: spec::Expr,
         schema: &DFSchemaRef,
-        evaluator: &LiteralEvaluator,
+        session: &SessionState,
         state: &mut PlanResolverState,
     ) -> PlanResult<ScalarAndMetadata> {
         let NamedExpr { expr, metadata, .. } =
             self.resolve_named_expression(arg, schema, state).await?;
-        let (_, field) = expr.to_field(schema)?;
-        let mut merged = field.metadata().clone();
+        self.evaluate_constant_expression(expr, metadata, session)
+    }
+
+    /// Evaluates a constant expression through the active session's analyzer (`TypeCoercion`,
+    /// `convert_string_to_time_casts`, `convert_session_timestamp_casts`) and expression
+    /// simplifier (`SimplifyExpressions`), falling back to physical evaluation on a 1-row empty
+    /// batch under the active `SessionState`.
+    pub(super) fn evaluate_constant_expression(
+        &self,
+        expr: Expr,
+        metadata: Vec<(String, String)>,
+        session: &SessionState,
+    ) -> PlanResult<ScalarAndMetadata> {
+        let empty = Arc::new(self.resolve_query_empty(true)?);
+        let plan = LogicalPlan::Projection(Projection::try_new(vec![expr], empty)?);
+        let plan = plan.resolve_lambda_variables()?.data;
+        let plan = TypeCoercion::new().analyze(plan, session.config_options())?;
+        let mut merged = plan
+            .schema()
+            .fields()
+            .first()
+            .map(|f| f.metadata().clone())
+            .unwrap_or_default();
         for (k, v) in metadata {
             merged.insert(k, v);
         }
         let type_meta =
             sail_common_datafusion::metadata::type_metadata(&FieldMetadata::from(merged));
         let opt_meta = (!type_meta.is_empty()).then_some(type_meta);
-        let value = evaluator
-            .evaluate(&expr)
+
+        let plan = SimplifyExpressions::default()
+            .rewrite(plan, session)
+            .map_err(|e| PlanError::invalid(e.to_string()))?
+            .data;
+        let plan = plan.resolve_lambda_variables()?.data;
+        let LogicalPlan::Projection(projection) = plan else {
+            return Err(PlanError::internal(
+                "expected projection when evaluating constant expression",
+            ));
+        };
+        let mut simplified = projection
+            .expr
+            .into_iter()
+            .next()
+            .ok_or_else(|| PlanError::internal("missing constant expression in projection"))?;
+        while let Expr::Alias(alias) = simplified {
+            simplified = *alias.expr;
+        }
+        if let Expr::Literal(value, literal_meta) = simplified {
+            let final_meta = opt_meta.or_else(|| {
+                literal_meta
+                    .map(|m| sail_common_datafusion::metadata::type_metadata(&m))
+                    .filter(|m| !m.is_empty())
+            });
+            return Ok(ScalarAndMetadata::new(value, final_meta));
+        }
+
+        let empty_schema = DFSchema::empty();
+        let physical_expr = session
+            .create_physical_expr(simplified, &empty_schema)
             .map_err(|e| PlanError::invalid(e.to_string()))?;
+        let input = RecordBatch::try_new_with_options(
+            Arc::clone(empty_schema.inner()),
+            vec![],
+            &RecordBatchOptions::default().with_row_count(Some(1)),
+        )?;
+        let value = match physical_expr
+            .evaluate(&input)
+            .map_err(|e| PlanError::invalid(e.to_string()))?
+        {
+            ColumnarValue::Array(array) => {
+                if array.len() != 1 {
+                    return Err(PlanError::invalid(format!(
+                        "expected a single value, but got {}",
+                        array.len()
+                    )));
+                }
+                ScalarValue::try_from_array(array.as_ref(), 0)
+                    .map_err(|e| PlanError::invalid(e.to_string()))?
+            }
+            ColumnarValue::Scalar(scalar) => scalar,
+        };
         Ok(ScalarAndMetadata::new(value, opt_meta))
     }
 

@@ -14,7 +14,21 @@ import pandas as pd
 import pyarrow as pa
 import pyspark
 from pyspark.sql.pandas.types import from_arrow_type
-from pyspark.sql.types import DataType, Row, StructField, StructType
+from pyspark.sql.types import ArrayType, DataType, MapType, Row, StructField, StructType
+
+try:
+    from pyspark.sql.types import TimeType as _SparkTimeType
+except ImportError:
+    _SparkTimeType = None
+
+try:
+    from pyspark.sql.pandas.types import from_arrow_metadata as _from_arrow_metadata
+except ImportError:
+    _from_arrow_metadata = None
+
+_SPARK_TIME_PRECISION_METADATA_KEY = b"SPARK::time::precision"
+_MAX_TIME_PRECISION = 9
+_TIME_UNIT_DEFAULT_PRECISION = {"s": 0, "ms": 3, "us": 6, "ns": 9}
 
 _PYARROW_HAS_VIEW_TYPES = all(hasattr(pa, x) for x in ("list_view", "large_list_view", "string_view", "binary_view"))
 
@@ -1479,6 +1493,105 @@ class PySparkArrowTableUdf:
                     yield ()
 
 
+def _is_geo_struct_type(data_type: pa.DataType) -> bool:
+    if not isinstance(data_type, pa.StructType):
+        return False
+    return any(field.name == "wkb" and field.metadata is not None and b"srid" in field.metadata for field in data_type)
+
+
+def _spark_type_from_arrow_field(field: pa.Field) -> DataType:
+    t = field.type
+    metadata = field.metadata
+    while isinstance(t, pa.DictionaryType):
+        t = t.value_type
+    if _SparkTimeType is not None and pa.types.is_time(t):
+        precision = _TIME_UNIT_DEFAULT_PRECISION.get(t.unit, 6)
+        if metadata and _SPARK_TIME_PRECISION_METADATA_KEY in metadata:
+            try:
+                parsed = int(metadata[_SPARK_TIME_PRECISION_METADATA_KEY].decode())
+            except (ValueError, UnicodeDecodeError):
+                pass
+            else:
+                if 0 <= parsed <= _MAX_TIME_PRECISION:
+                    precision = parsed
+        return _SparkTimeType(precision)
+    if isinstance(t, pa.StructType):
+        if _is_variant_struct_type(t) or _is_geo_struct_type(t):
+            return from_arrow_type(t)
+        return StructType(
+            [
+                StructField(
+                    child.name,
+                    _spark_type_from_arrow_field(child),
+                    nullable=child.nullable,
+                    metadata=_from_arrow_metadata(child.metadata) if _from_arrow_metadata is not None else None,
+                )
+                for child in t
+            ]
+        )
+    if isinstance(t, _PYARROW_LIST_TYPES):
+        return ArrayType(
+            _spark_type_from_arrow_field(t.value_field),
+            containsNull=t.value_field.nullable,
+        )
+    if isinstance(t, pa.MapType):
+        return MapType(
+            _spark_type_from_arrow_field(t.key_field),
+            _spark_type_from_arrow_field(t.item_field),
+            valueContainsNull=t.item_field.nullable,
+        )
+    return from_arrow_type(t)
+
+
+def _annotate_arrow_field_from_spark_type(arrow_field: pa.Field, spark_type: DataType) -> pa.Field:
+    if _SparkTimeType is None:
+        return arrow_field
+    if isinstance(spark_type, _SparkTimeType):
+        meta = dict(arrow_field.metadata) if arrow_field.metadata else {}
+        meta[_SPARK_TIME_PRECISION_METADATA_KEY] = str(spark_type.precision).encode()
+        return arrow_field.with_metadata(meta)
+    if isinstance(spark_type, StructType) and isinstance(arrow_field.type, pa.StructType):
+        if len(spark_type.fields) == len(arrow_field.type):
+            children = [
+                _annotate_arrow_field_from_spark_type(af, sf.dataType)
+                for af, sf in zip(arrow_field.type, spark_type.fields, strict=True)
+            ]
+            return pa.field(
+                arrow_field.name,
+                pa.struct(children),
+                nullable=arrow_field.nullable,
+                metadata=arrow_field.metadata,
+            )
+    elif isinstance(spark_type, ArrayType) and isinstance(arrow_field.type, _PYARROW_LIST_TYPES):
+        elem = _annotate_arrow_field_from_spark_type(arrow_field.type.value_field, spark_type.elementType)
+        if isinstance(arrow_field.type, pa.LargeListType):
+            list_type = pa.large_list(elem)
+        elif isinstance(arrow_field.type, pa.FixedSizeListType):
+            list_type = pa.list_(elem, arrow_field.type.list_size)
+        elif _PYARROW_HAS_VIEW_TYPES and isinstance(arrow_field.type, pa.ListViewType):
+            list_type = pa.list_view(elem)
+        elif _PYARROW_HAS_VIEW_TYPES and isinstance(arrow_field.type, pa.LargeListViewType):
+            list_type = pa.large_list_view(elem)
+        else:
+            list_type = pa.list_(elem)
+        return pa.field(
+            arrow_field.name,
+            list_type,
+            nullable=arrow_field.nullable,
+            metadata=arrow_field.metadata,
+        )
+    elif isinstance(spark_type, MapType) and isinstance(arrow_field.type, pa.MapType):
+        key_field = _annotate_arrow_field_from_spark_type(arrow_field.type.key_field, spark_type.keyType)
+        item_field = _annotate_arrow_field_from_spark_type(arrow_field.type.item_field, spark_type.valueType)
+        return pa.field(
+            arrow_field.name,
+            pa.map_(key_field, item_field),
+            nullable=arrow_field.nullable,
+            metadata=arrow_field.metadata,
+        )
+    return arrow_field
+
+
 def analyze_udtf(handler, arguments):
     """
     Call the Python UDTF's ``analyze`` static method to determine the return type.
@@ -1487,8 +1600,8 @@ def analyze_udtf(handler, arguments):
     ----------
     handler : type
         The UDTF class (already loaded and unpickled).
-    arguments : list of tuples (arrow_type, is_constant, value_array, kwarg_name, is_table)
-        - arrow_type: a PyArrow data type for this argument
+    arguments : list of tuples (arrow_field, is_constant, value_array, kwarg_name, is_table)
+        - arrow_field: a PyArrow field (with metadata) for this argument
         - is_constant: bool, whether the argument is a constant expression
         - value_array: a single-element PyArrow array with the literal value, or None
         - kwarg_name: str or None, the keyword argument name if applicable
@@ -1502,14 +1615,14 @@ def analyze_udtf(handler, arguments):
     import inspect
     from textwrap import dedent
 
-    from pyspark.sql.pandas.types import from_arrow_type, to_arrow_schema
+    from pyspark.sql.pandas.types import to_arrow_schema
     from pyspark.sql.udtf import AnalyzeArgument, AnalyzeResult
 
     args = []
     kwargs = {}
 
-    for arrow_type, is_constant, value_array, kwarg_name, is_table in arguments:
-        spark_type = from_arrow_type(arrow_type)
+    for arrow_field, is_constant, value_array, kwarg_name, is_table in arguments:
+        spark_type = _spark_type_from_arrow_field(arrow_field)
         value = value_array.to_pylist()[0] if value_array is not None else None
         arg = AnalyzeArgument(
             dataType=spark_type,
@@ -1555,4 +1668,11 @@ def analyze_udtf(handler, arguments):
             )
         )
 
-    return to_arrow_schema(result.schema)
+    arrow_schema = to_arrow_schema(result.schema)
+    if _SparkTimeType is not None and len(arrow_schema) == len(result.schema.fields):
+        annotated_fields = [
+            _annotate_arrow_field_from_spark_type(af, sf.dataType)
+            for af, sf in zip(arrow_schema, result.schema.fields, strict=True)
+        ]
+        arrow_schema = pa.schema(annotated_fields, metadata=arrow_schema.metadata)
+    return arrow_schema
