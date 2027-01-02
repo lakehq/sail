@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit, UnionFields};
@@ -10,7 +10,9 @@ use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion_common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
-use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams};
+use datafusion_expr::expr::{
+    Alias, Cast, FieldMetadata, HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams,
+};
 use datafusion_expr::{
     Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, Union,
     WindowFrame, WindowFunctionDefinition, cast, expr, lit, when,
@@ -18,9 +20,9 @@ use datafusion_expr::{
 use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::data_type::{
-    has_unique_field_names, list_element_field, logical_values_nullable,
-    normalize_map_entries_nullability, struct_names_same_unique_set, unpacked_values_nullable,
-    unwrap_dictionary_and_ree, unwrap_encoded_field,
+    data_types_have_aligned_struct_names, has_aligned_field_names, has_unique_field_names,
+    list_element_field, logical_values_nullable, normalize_map_entries_nullability,
+    unpacked_values_nullable, unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
 use sail_common_datafusion::metadata::{
     SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_output_nullable,
@@ -30,7 +32,9 @@ use sail_common_datafusion::metadata::{
 };
 use sail_common_datafusion::schema::is_opaque_storage_field;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
-use sail_common_datafusion::variant::is_marked_variant_storage_type;
+use sail_common_datafusion::variant::{
+    EXTENSION_TYPE_METADATA_KEY, is_marked_variant_storage_type,
+};
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
@@ -51,69 +55,214 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
-    /// Align nested structs by name before UNION type coercion. The null parent
-    /// remains null rather than becoming a non-null struct of null children.
+    /// Align nested structs (and arrays of structs) by name for `unionByName`, matching
+    /// Spark's `UnionByNameTransformer`. Null parent structs and null array elements remain
+    /// null rather than becoming non-null structs of null children.
     fn align_union_structs(
         &self,
         left: Expr,
-        left_type: &datafusion_common::arrow::datatypes::DataType,
-        left_nullable: bool,
+        left_field: &Field,
         right: Expr,
-        right_type: &datafusion_common::arrow::datatypes::DataType,
-        right_nullable: bool,
+        right_field: &Field,
         allow_missing: bool,
+        list_depth: usize,
     ) -> PlanResult<(Expr, Expr)> {
-        use datafusion_common::arrow::datatypes::DataType;
-        use datafusion_expr::{ScalarUDF, lit, when};
-        use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+        if has_aligned_union_by_name_fields(left_field, right_field) {
+            return Ok((left, right));
+        }
+
+        let left_u = unwrap_encoded_field(left_field);
+        let right_u = unwrap_encoded_field(right_field);
+        let unpack = |expr: Expr, raw: &Field, unwrapped: &Field| {
+            if raw.data_type() == unwrapped.data_type() {
+                expr
+            } else {
+                cast(expr, unwrapped.data_type().clone())
+            }
+        };
+
+        if let (Some(left_elem), Some(right_elem)) = (
+            list_element_field(left_u.data_type()),
+            list_element_field(right_u.data_type()),
+        ) {
+            let left_param = format!("__sail_union_by_name_l_{list_depth}");
+            let right_param = format!("__sail_union_by_name_r_{list_depth}");
+            let left_var = Expr::LambdaVariable(LambdaVariable::new(
+                left_param.clone(),
+                Some(Arc::clone(left_elem)),
+            ));
+            let right_var = Expr::LambdaVariable(LambdaVariable::new(
+                right_param.clone(),
+                Some(Arc::clone(right_elem)),
+            ));
+            let (left_body, right_body) = self.align_union_structs(
+                left_var.clone(),
+                left_elem.as_ref(),
+                right_var.clone(),
+                right_elem.as_ref(),
+                allow_missing,
+                list_depth + 1,
+            )?;
+            let wrap_list = |expr: Expr,
+                             raw_field: &Field,
+                             unwrapped_field: &Field,
+                             elem: &FieldRef,
+                             param: String,
+                             body: Expr| {
+                let unpacked = unpack(expr, raw_field, unwrapped_field);
+                let list_input = match unwrapped_field.data_type() {
+                    DataType::FixedSizeList(_, _) | DataType::ListView(_) => {
+                        cast(unpacked, DataType::List(Arc::clone(elem)))
+                    }
+                    DataType::LargeListView(_) => {
+                        cast(unpacked, DataType::LargeList(Arc::clone(elem)))
+                    }
+                    _ => unpacked,
+                };
+                Expr::HigherOrderFunction(HigherOrderFunction::new(
+                    Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
+                    vec![list_input, Expr::Lambda(Lambda::new(vec![param], body))],
+                ))
+            };
+            let left_out = if allow_missing && left_body != left_var {
+                wrap_list(left, left_field, &left_u, left_elem, left_param, left_body)
+            } else {
+                left
+            };
+            let right_out = if right_body != right_var {
+                wrap_list(
+                    right,
+                    right_field,
+                    &right_u,
+                    right_elem,
+                    right_param,
+                    right_body,
+                )
+            } else {
+                right
+            };
+            return Ok((left_out, right_out));
+        }
+
         let (DataType::Struct(left_fields), DataType::Struct(right_fields)) =
-            (left_type, right_type)
+            (left_u.data_type(), right_u.data_type())
         else {
             return Ok((left, right));
         };
-        if !allow_missing {
-            return Ok((left, right));
-        }
-        let mut names = vec![];
-        let mut left_values = vec![];
-        let mut right_values = vec![];
-        let field_expr = |expr: &Expr, name: &str| {
-            datafusion_functions::core::get_field().call(vec![expr.clone(), lit(name.to_string())])
+
+        let check_unique_fields = |fields: &Fields| -> PlanResult<()> {
+            let mut seen = HashSet::with_capacity(fields.len());
+            for field in fields {
+                if !seen.insert(self.merge_name_key(field.name())) {
+                    return Err(PlanError::analysis(format!(
+                        "Ambiguous reference to duplicate struct field '{}'",
+                        field.name()
+                    )));
+                }
+            }
+            Ok(())
         };
-        let null_for_field = |field: &Field| -> PlanResult<Expr> {
-            let null_lit = lit(ScalarValue::try_from(field.data_type())?);
-            if TYPE_METADATA_KEYS
-                .iter()
-                .any(|&key| field.metadata().contains_key(key))
-            {
-                Ok(cast_with_type_metadata(
-                    null_lit,
-                    &field.clone().with_nullable(true),
-                ))
+        check_unique_fields(left_fields)?;
+        check_unique_fields(right_fields)?;
+
+        let field_expr =
+            |expr: &Expr, name: &str| get_field().call(vec![expr.clone(), lit(name.to_string())]);
+
+        if !allow_missing {
+            if left_fields.len() != right_fields.len() {
+                return Err(PlanError::analysis(format!(
+                    "Cannot resolve struct fields for unionByName: left has {} fields whereas right has {} fields",
+                    left_fields.len(),
+                    right_fields.len()
+                )));
+            }
+            let right_val = unpack(right, right_field, &right_u);
+            let right_nullable =
+                right_field.is_nullable() || unpacked_values_nullable(right_field.data_type());
+            let mut names = Vec::with_capacity(left_fields.len());
+            let mut right_values = Vec::with_capacity(left_fields.len());
+            for field in left_fields {
+                let r = right_fields
+                    .iter()
+                    .find(|r| self.merge_name_key(r.name()) == self.merge_name_key(field.name()))
+                    .ok_or_else(|| {
+                        PlanError::analysis(format!(
+                            "No such struct field '{}' in right struct for unionByName",
+                            field.name()
+                        ))
+                    })?;
+                names.push(field.name().clone());
+                let (_, aligned_r) = self.align_union_structs(
+                    field_expr(&left, field.name()),
+                    field.as_ref(),
+                    field_expr(&right_val, r.name()),
+                    r.as_ref(),
+                    false,
+                    list_depth,
+                )?;
+                right_values.push(aligned_r);
+            }
+            let function = ScalarUDF::from(StructFromFields::new(names));
+            let right_struct = if right_nullable {
+                when(right_val.is_null(), lit(ScalarValue::Null))
+                    .otherwise(function.call(right_values))?
             } else {
-                Ok(null_lit)
+                function.call(right_values)
+            };
+            return Ok((left, right_struct));
+        }
+
+        let null_for_field = |field: &Field| -> PlanResult<Expr> {
+            let nullable_field = field.clone().with_nullable(true);
+            match ScalarValue::try_from(field.data_type()) {
+                Ok(scalar) => {
+                    let null_lit = lit(scalar);
+                    if TYPE_METADATA_KEYS
+                        .iter()
+                        .any(|&key| field.metadata().contains_key(key))
+                    {
+                        Ok(cast_with_type_metadata(null_lit, &nullable_field))
+                    } else {
+                        Ok(null_lit)
+                    }
+                }
+                Err(_) => Ok(cast_with_type_metadata(
+                    lit(ScalarValue::Null),
+                    &nullable_field,
+                )),
             }
         };
+
+        let left_val = unpack(left.clone(), left_field, &left_u);
+        let right_val = unpack(right, right_field, &right_u);
+        let left_nullable =
+            left_field.is_nullable() || unpacked_values_nullable(left_field.data_type());
+        let right_nullable =
+            right_field.is_nullable() || unpacked_values_nullable(right_field.data_type());
+        let mut names = Vec::with_capacity(left_fields.len() + right_fields.len());
+        let mut left_values = Vec::with_capacity(left_fields.len() + right_fields.len());
+        let mut right_values = Vec::with_capacity(left_fields.len() + right_fields.len());
+        let mut left_changed = false;
         for field in left_fields {
             names.push(field.name().clone());
-            let l = field_expr(&left, field.name());
+            let orig_l = field_expr(&left_val, field.name());
             if let Some(r) = right_fields
                 .iter()
                 .find(|r| self.merge_name_key(r.name()) == self.merge_name_key(field.name()))
             {
                 let (l, r) = self.align_union_structs(
-                    l,
-                    field.data_type(),
-                    field.is_nullable(),
-                    field_expr(&right, r.name()),
-                    r.data_type(),
-                    r.is_nullable(),
+                    orig_l.clone(),
+                    field.as_ref(),
+                    field_expr(&right_val, r.name()),
+                    r.as_ref(),
                     true,
+                    list_depth,
                 )?;
+                left_changed |= l != orig_l;
                 left_values.push(l);
                 right_values.push(r);
             } else {
-                left_values.push(l);
+                left_values.push(orig_l);
                 right_values.push(null_for_field(field.as_ref())?);
             }
         }
@@ -122,19 +271,24 @@ impl PlanResolver<'_> {
                 .iter()
                 .any(|l| self.merge_name_key(l.name()) == self.merge_name_key(field.name()))
             {
+                left_changed = true;
                 names.push(field.name().clone());
                 left_values.push(null_for_field(field.as_ref())?);
-                right_values.push(field_expr(&right, field.name()));
+                right_values.push(field_expr(&right_val, field.name()));
             }
         }
         let function = ScalarUDF::from(StructFromFields::new(names));
-        let left_struct = if left_nullable {
-            when(left.is_null(), lit(ScalarValue::Null)).otherwise(function.call(left_values))?
+        let left_struct = if !left_changed {
+            left
+        } else if left_nullable {
+            when(left_val.is_null(), lit(ScalarValue::Null))
+                .otherwise(function.call(left_values))?
         } else {
             function.call(left_values)
         };
         let right_struct = if right_nullable {
-            when(right.is_null(), lit(ScalarValue::Null)).otherwise(function.call(right_values))?
+            when(right_val.is_null(), lit(ScalarValue::Null))
+                .otherwise(function.call(right_values))?
         } else {
             function.call(right_values)
         };
@@ -163,6 +317,18 @@ impl PlanResolver<'_> {
                 let (left, right) = if by_name {
                     let left_names = Self::get_field_names(left.schema(), state)?;
                     let right_names = Self::get_field_names(right.schema(), state)?;
+                    let alias_aligned =
+                        |expr: Expr, col: Column, field: &Field| {
+                            if matches!(&expr, Expr::Column(c) if c == &col)
+                                || field.metadata().is_empty()
+                            {
+                                expr.alias_qualified(col.relation, col.name)
+                            } else {
+                                Expr::Alias(Alias::new(expr, col.relation, col.name).with_metadata(
+                                    Some(FieldMetadata::from(field.metadata().clone())),
+                                ))
+                            }
+                        };
                     let (mut left_reordered_columns, mut right_reordered_columns): (
                         Vec<Expr>,
                         Vec<Expr>,
@@ -182,17 +348,15 @@ impl PlanResolver<'_> {
                                     let right_field = right.schema().field(right_idx);
                                     let (left_expr, right_expr) = self.align_union_structs(
                                         Expr::Column(left_col.clone()),
-                                        left_field.data_type(),
-                                        left_field.is_nullable(),
+                                        left_field,
                                         Expr::Column(right_col.clone()),
-                                        right_field.data_type(),
-                                        right_field.is_nullable(),
+                                        right_field,
                                         allow_missing_columns,
+                                        0,
                                     )?;
                                     Ok((
-                                        left_expr.alias_qualified(left_col.relation, left_col.name),
-                                        right_expr
-                                            .alias_qualified(right_col.relation, right_col.name),
+                                        alias_aligned(left_expr, left_col, left_field),
+                                        alias_aligned(right_expr, right_col, right_field),
                                     ))
                                 }
                                 None if allow_missing_columns => Ok((
@@ -253,7 +417,7 @@ impl PlanResolver<'_> {
                     (left, right)
                 };
                 let (left, right, union_fields) =
-                    self.coerce_set_operation_inputs(left, right, true, by_name)?;
+                    self.coerce_set_operation_inputs(left, right, true)?;
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -295,8 +459,7 @@ impl PlanResolver<'_> {
                         "`EXCEPT ALL` must have the same number of columns. Left has {left_len} columns, right has {right_len} columns."
                     )));
                 }
-                let (left, right, _) =
-                    self.coerce_set_operation_inputs(left, right, false, false)?;
+                let (left, right, _) = self.coerce_set_operation_inputs(left, right, false)?;
 
                 let mut join_keys = left
                     .schema()
@@ -399,72 +562,142 @@ impl PlanResolver<'_> {
         left: LogicalPlan,
         right: LogicalPlan,
         is_union: bool,
-        by_name: bool,
     ) -> PlanResult<(LogicalPlan, LogicalPlan, Vec<Field>)> {
-        let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
+        enum ColumnCoercionPlan {
+            PositionalEqual(Field),
+            AlignedWidening {
+                ts_targets: Option<(DataType, DataType)>,
+            },
+        }
+
+        let session_tz = &self.config.session_timezone;
         let timezone = self.config.session_timezone_label();
-        let allow_positional_struct_union = is_union && !by_name;
-        let (fields, positional_renames): (Vec<Field>, Vec<bool>) = left
+
+        // Classify each column BEFORE any session-timestamp alignment so structurally equal
+        // UNION columns never run timestamp widening across mismatched struct positions, and
+        // misaligned non-equal structs fail immediately.
+        let plans: Vec<ColumnCoercionPlan> = left
             .schema()
             .fields()
             .iter()
             .zip(right.schema().fields())
             .map(|(left_field, right_field)| {
-                let mut metadata = left_field.metadata().clone();
-                if is_union {
+                if is_union
+                    && let Some(merged_field) = merge_structurally_equal_union_field(
+                        left_field,
+                        right_field,
+                        self.config.ansi_mode,
+                        &timezone,
+                    )
+                {
+                    let mut metadata = left_field.metadata().clone();
                     metadata.extend(right_field.metadata().clone());
+                    let merged_meta =
+                        sync_top_level_type_metadata(&metadata, merged_field.metadata());
+                    let target = Field::new(
+                        left_field.name(),
+                        merged_field.data_type().clone(),
+                        merged_field.is_nullable(),
+                    )
+                    .with_metadata(merged_meta);
+                    return Ok(ColumnCoercionPlan::PositionalEqual(target));
                 }
-                match set_operation_coercion(
+                if !data_types_have_aligned_struct_names(
                     left_field.data_type(),
                     right_field.data_type(),
-                    self.config.ansi_mode,
-                    &timezone,
                 ) {
-                    Some(raw_data_type) => {
-                        let nullable = left_field.is_nullable() || right_field.is_nullable();
-                        let preserved =
-                            Field::new(left_field.name(), raw_data_type.clone(), nullable)
-                                .with_metadata(metadata);
-                        let data_type = coerce_nested_type(
-                            raw_data_type,
-                            &[left_field.data_type(), right_field.data_type()],
-                        )?;
-                        let target = Field::new(left_field.name(), data_type, nullable);
-                        let coerced = coerced_type_field(
-                            &target,
-                            &[left_field.as_ref(), right_field.as_ref()],
-                        )?;
-                        Ok((overlay_type_metadata(&preserved, &coerced), false))
-                    }
-                    None if allow_positional_struct_union => {
-                        let merged_field = merge_structurally_equal_union_field(
-                            left_field,
-                            right_field,
-                            self.config.ansi_mode,
-                            &timezone,
-                        )
-                        .ok_or_else(|| {
-                            PlanError::analysis(format!(
-                                "incompatible set operation types: {} and {}",
-                                left_field.data_type(),
-                                right_field.data_type()
-                            ))
-                        })?;
-                        let merged_meta =
-                            sync_top_level_type_metadata(&metadata, merged_field.metadata());
-                        let field = Field::new(
-                            left_field.name(),
-                            merged_field.data_type().clone(),
-                            merged_field.is_nullable(),
-                        )
-                        .with_metadata(merged_meta);
-                        Ok((field, true))
-                    }
-                    None => Err(PlanError::analysis(format!(
+                    return Err(PlanError::analysis(format!(
                         "incompatible set operation types: {} and {}",
                         left_field.data_type(),
                         right_field.data_type()
-                    ))),
+                    )));
+                }
+                let ts_targets = session_timestamp_targets(
+                    left_field.data_type(),
+                    right_field.data_type(),
+                    session_tz,
+                )
+                .filter(|(target_l, target_r)| {
+                    set_operation_coercion(target_l, target_r, self.config.ansi_mode, &timezone)
+                        .is_some()
+                });
+                Ok(ColumnCoercionPlan::AlignedWidening { ts_targets })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+
+        let (left, right) = if plans.iter().any(|plan| {
+            matches!(
+                plan,
+                ColumnCoercionPlan::AlignedWidening {
+                    ts_targets: Some(_)
+                }
+            )
+        }) {
+            let align_timestamps = |schema: &DFSchema, take_left: bool| {
+                schema
+                    .iter()
+                    .zip(&plans)
+                    .map(|((qualifier, field), plan)| {
+                        let column = Expr::Column(Column::from((qualifier, field.as_ref())));
+                        match plan {
+                            ColumnCoercionPlan::AlignedWidening {
+                                ts_targets: Some((target_l, target_r)),
+                            } => cast_to_common_timestamp_type_with_field(
+                                column,
+                                field.as_ref(),
+                                if take_left { target_l } else { target_r },
+                                session_tz,
+                            )
+                            .alias_qualified(qualifier.cloned(), field.name()),
+                            _ => column,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let left_expressions = align_timestamps(left.schema(), true);
+            let right_expressions = align_timestamps(right.schema(), false);
+            (
+                project(left, left_expressions)?,
+                project(right, right_expressions)?,
+            )
+        } else {
+            (left, right)
+        };
+
+        let (fields, positional_renames): (Vec<Field>, Vec<bool>) = plans
+            .into_iter()
+            .zip(left.schema().fields().iter().zip(right.schema().fields()))
+            .map(|(plan, (left_field, right_field))| match plan {
+                ColumnCoercionPlan::PositionalEqual(target) => Ok((target, true)),
+                ColumnCoercionPlan::AlignedWidening { .. } => {
+                    let mut metadata = left_field.metadata().clone();
+                    if is_union {
+                        metadata.extend(right_field.metadata().clone());
+                    }
+                    let raw_data_type = set_operation_coercion(
+                        left_field.data_type(),
+                        right_field.data_type(),
+                        self.config.ansi_mode,
+                        &timezone,
+                    )
+                    .ok_or_else(|| {
+                        PlanError::analysis(format!(
+                            "incompatible set operation types: {} and {}",
+                            left_field.data_type(),
+                            right_field.data_type()
+                        ))
+                    })?;
+                    let nullable = left_field.is_nullable() || right_field.is_nullable();
+                    let preserved = Field::new(left_field.name(), raw_data_type.clone(), nullable)
+                        .with_metadata(metadata);
+                    let data_type = coerce_nested_type(
+                        raw_data_type,
+                        &[left_field.data_type(), right_field.data_type()],
+                    )?;
+                    let target = Field::new(left_field.name(), data_type, nullable);
+                    let coerced =
+                        coerced_type_field(&target, &[left_field.as_ref(), right_field.as_ref()])?;
+                    Ok((overlay_type_metadata(&preserved, &coerced), false))
                 }
             })
             .collect::<PlanResult<Vec<_>>>()?
@@ -577,12 +810,16 @@ impl PlanResolver<'_> {
                                 ),
                                 expected_meta,
                             );
-                            cast_struct_positionally_to_field(
-                                col.expr,
-                                source_with_meta.data_type(),
-                                target,
-                                false,
-                            )
+                            if source_with_meta.data_type() == target_field.data_type() {
+                                Expr::Cast(Cast::new_from_field(Box::new(col.expr), target))
+                            } else {
+                                cast_struct_positionally_to_field(
+                                    col.expr,
+                                    source_with_meta.data_type(),
+                                    target,
+                                    false,
+                                )
+                            }
                         } else {
                             coerce_expr_to_target_field(
                                 col.expr,
@@ -752,8 +989,7 @@ impl PlanResolver<'_> {
                 if source.len() == target.len() =>
             {
                 let unpacked_val = unpacked();
-                let by_name = struct_names_same_unique_set(source, target);
-                let (extract_base, extract_names) = if by_name || has_unique_field_names(source) {
+                let (extract_base, extract_names) = if has_unique_field_names(source) {
                     let names = source
                         .iter()
                         .map(|field| field.name().clone())
@@ -774,34 +1010,20 @@ impl PlanResolver<'_> {
                     .call(vec![unpacked_val.clone()]);
                     (renamed, unique_names)
                 };
-                let targets_by_name: HashMap<&str, _> = if by_name {
-                    target
-                        .iter()
-                        .map(|field| (field.name().as_str(), field))
-                        .collect()
-                } else {
-                    HashMap::new()
-                };
                 let mut changed = false;
                 let mut children = Vec::with_capacity(source.len());
-                for (idx, (field, extract_name)) in source.iter().zip(&extract_names).enumerate() {
+                for ((field, extract_name), target_field) in
+                    source.iter().zip(&extract_names).zip(target.iter())
+                {
                     let child =
                         get_field().call(vec![extract_base.clone(), lit(extract_name.clone())]);
-                    let matched_target = if by_name {
-                        targets_by_name.get(field.name().as_str()).copied()
-                    } else {
-                        target.get(idx)
-                    };
-                    let rewritten = match matched_target {
-                        Some(target_field) => self.rewrite_set_operation_temporal_cast(
-                            &child,
-                            field.data_type(),
-                            field.is_nullable(),
-                            target_field.data_type(),
-                            list_depth,
-                        )?,
-                        None => None,
-                    };
+                    let rewritten = self.rewrite_set_operation_temporal_cast(
+                        &child,
+                        field.data_type(),
+                        field.is_nullable(),
+                        target_field.data_type(),
+                        list_depth,
+                    )?;
                     changed |= rewritten.is_some();
                     children.push(rewritten.unwrap_or(child));
                 }
@@ -853,63 +1075,32 @@ impl PlanResolver<'_> {
         };
         Ok(Some(rewritten))
     }
+}
 
-    /// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP columns of a set operation.
-    fn coerce_set_operation_timestamps(
-        &self,
-        left: LogicalPlan,
-        right: LogicalPlan,
-    ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
-        let left_schema = Arc::clone(left.schema());
-        let right_schema = Arc::clone(right.schema());
-        if left_schema.fields().len() != right_schema.fields().len() {
-            return Ok((left, right));
+/// Returns `true` when `unionByName` requires no nested struct/array restructuring between `left`
+/// and `right` (opaque storage types, non-struct/non-list pairs, or recursively name-aligned
+/// structs and arrays of structs).
+fn has_aligned_union_by_name_fields(left: &Field, right: &Field) -> bool {
+    let left_u = unwrap_encoded_field(left);
+    let right_u = unwrap_encoded_field(right);
+    if is_opaque_storage_field(&left_u) || is_opaque_storage_field(&right_u) {
+        return true;
+    }
+    match (left_u.data_type(), right_u.data_type()) {
+        (DataType::Struct(lf), DataType::Struct(rf)) => {
+            has_aligned_field_names(lf, rf)
+                && lf
+                    .iter()
+                    .zip(rf.iter())
+                    .all(|(l, r)| has_aligned_union_by_name_fields(l, r))
         }
-        let timezone = &self.config.session_timezone;
-        let tz_label = self.config.session_timezone_label();
-        let targets: Vec<Option<(DataType, DataType)>> = left_schema
-            .fields()
-            .iter()
-            .zip(right_schema.fields())
-            .map(|(left_field, right_field)| {
-                let (target_l, target_r) = session_timestamp_targets(
-                    left_field.data_type(),
-                    right_field.data_type(),
-                    timezone,
-                )?;
-                set_operation_coercion(&target_l, &target_r, self.config.ansi_mode, &tz_label)
-                    .is_some()
-                    .then_some((target_l, target_r))
-            })
-            .collect();
-        if targets.iter().all(Option::is_none) {
-            return Ok((left, right));
+        (l_dt, r_dt)
+            if let (Some(l_elem), Some(r_elem)) =
+                (list_element_field(l_dt), list_element_field(r_dt)) =>
+        {
+            has_aligned_union_by_name_fields(l_elem, r_elem)
         }
-        let coerce = |schema: &DFSchema, take_left: bool| {
-            schema
-                .iter()
-                .zip(&targets)
-                .map(|((qualifier, field), target)| {
-                    let column = Expr::Column(Column::from((qualifier, field.as_ref())));
-                    match target {
-                        Some((target_l, target_r)) => cast_to_common_timestamp_type_with_field(
-                            column,
-                            field.as_ref(),
-                            if take_left { target_l } else { target_r },
-                            timezone,
-                        )
-                        .alias_qualified(qualifier.cloned(), field.name()),
-                        None => column,
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        let left_expressions = coerce(&left_schema, true);
-        let right_expressions = coerce(&right_schema, false);
-        Ok((
-            project(left, left_expressions)?,
-            project(right, right_expressions)?,
-        ))
+        _ => true,
     }
 }
 
@@ -918,7 +1109,21 @@ fn fields_have_identical_type_metadata(left: &Field, right: &Field) -> bool {
         && TYPE_METADATA_KEYS
             .iter()
             .filter(|&&key| key != SPARK_TIME_PRECISION_METADATA_KEY)
-            .all(|&key| left.metadata().get(key) == right.metadata().get(key))
+            .all(|&key| {
+                if key == EXTENSION_TYPE_METADATA_KEY {
+                    left.metadata()
+                        .get(key)
+                        .map(String::as_str)
+                        .filter(|v| !v.is_empty())
+                        == right
+                            .metadata()
+                            .get(key)
+                            .map(String::as_str)
+                            .filter(|v| !v.is_empty())
+                } else {
+                    left.metadata().get(key) == right.metadata().get(key)
+                }
+            })
 }
 
 /// Spark's `Union` accepts structurally equal types (`DataType.equalsStructurally(l, r,
@@ -967,6 +1172,10 @@ fn merge_structurally_equal_union_type(
     let right_unwrapped = unwrap_encoded_field(right);
     if !fields_have_identical_type_metadata(&left_unwrapped, &right_unwrapped) {
         return None;
+    }
+    if is_opaque_storage_field(&left_unwrapped) || is_opaque_storage_field(&right_unwrapped) {
+        return (left_unwrapped.data_type() == right_unwrapped.data_type())
+            .then(|| left_unwrapped.data_type().clone());
     }
     match (left.data_type(), right.data_type()) {
         (l, r) if l == r && !data_type_contains_ree_time(l) => Some(l.clone()),
@@ -1091,24 +1300,12 @@ fn widen_data_type_nullability(target: &DataType, source: &DataType) -> DataType
     let source_leaf = unwrap_dictionary_and_ree(source);
     match target {
         DataType::Struct(tf) => match source_leaf {
-            DataType::Struct(sf) => {
-                let fields: Fields = if struct_names_same_unique_set(tf, sf) {
-                    let sf_by_name: HashMap<&str, &FieldRef> =
-                        sf.iter().map(|f| (f.name().as_str(), f)).collect();
-                    tf.iter()
-                        .map(|t| match sf_by_name.get(t.name().as_str()) {
-                            Some(s) => Arc::new(widen_field_nullability(t, s)),
-                            None => Arc::clone(t),
-                        })
-                        .collect()
-                } else if tf.len() == sf.len() {
-                    tf.iter()
-                        .zip(sf.iter())
-                        .map(|(t, s)| Arc::new(widen_field_nullability(t, s)))
-                        .collect()
-                } else {
-                    return target.clone();
-                };
+            DataType::Struct(sf) if tf.len() == sf.len() => {
+                let fields: Fields = tf
+                    .iter()
+                    .zip(sf.iter())
+                    .map(|(t, s)| Arc::new(widen_field_nullability(t, s)))
+                    .collect();
                 DataType::Struct(fields)
             }
             _ => target.clone(),

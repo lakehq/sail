@@ -237,24 +237,17 @@ def test_union_by_name_reorders_nested_struct_fields(spark):
 
 @pytest.mark.spark(
     skip_if_jvm=True,
-    reason="Covers Sail by-name struct coercion for permuted unique-field structs in UNION ALL, CASE WHEN, COALESCE, and ARRAY",
+    reason="Covers Sail by-name struct coercion for permuted unique-field structs in CASE WHEN, COALESCE, and ARRAY",
 )
 def test_by_name_coercion_for_reordered_unique_field_structs(spark):
-    union_rows = [
-        tuple(r)
-        for r in spark.sql(
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        spark.sql(
             """
-            SELECT branch, s.a AS a, s.b AS b
-            FROM (
-                SELECT 1 AS branch, named_struct('a', 1, 'b', 'hello') AS s
-                UNION ALL
-                SELECT 2 AS branch, named_struct('b', 'world', 'a', 2) AS s
-            )
-            ORDER BY branch
+            SELECT 1 AS branch, named_struct('a', 1, 'b', 'hello') AS s
+            UNION ALL
+            SELECT 2 AS branch, named_struct('b', 'world', 'a', 2) AS s
             """
         ).collect()
-    ]
-    assert union_rows == [(1, 1, "hello"), (2, 2, "world")]
 
     case_rows = [
         tuple(r)

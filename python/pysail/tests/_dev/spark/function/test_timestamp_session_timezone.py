@@ -1905,19 +1905,26 @@ def test_set_operation_and_to_schema_metadata_preservation_across_temporal_and_i
             ]
 
             for reord_op in (
-                reord_lhs.unionAll(reord_rhs),
-                reord_rhs.unionAll(reord_lhs),
-                reord_lhs.union(reord_rhs).distinct(),
-                reord_lhs.intersect(reord_rhs),
-                reord_lhs.subtract(reord_rhs),
+                reord_lhs.unionByName(reord_rhs, allowMissingColumns=False),
+                reord_lhs.unionByName(reord_rhs, allowMissingColumns=True),
+                reord_rhs.unionByName(reord_lhs, allowMissingColumns=False),
+                reord_rhs.unionByName(reord_lhs, allowMissingColumns=True),
+                reord_lhs.unionByName(reord_rhs, allowMissingColumns=False).distinct(),
             ):
                 assert reord_op.schema["s"].metadata == m1
                 wrapped_reord = reord_op.select(F.struct("s").alias("outer"))
                 assert wrapped_reord.schema["outer"].dataType["s"].metadata == m1
+            for bad_reord_op in (
+                reord_lhs.unionAll(reord_rhs),
+                reord_lhs.intersect(reord_rhs),
+                reord_lhs.subtract(reord_rhs),
+            ):
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    bad_reord_op.collect()
             reord_rows = sorted(
                 [
                     tuple(r)
-                    for r in reord_rhs.unionAll(reord_lhs)
+                    for r in reord_rhs.unionByName(reord_lhs, allowMissingColumns=False)
                     .select(F.struct("s").alias("outer"))
                     .sort("outer")
                     .selectExpr("outer.s.a", "unix_seconds(outer.s.d)")
@@ -3592,9 +3599,10 @@ def test_struct_positional_write_and_union_boundaries(spark, tmp_path):
         df2a = spark.sql("SELECT array(named_struct('b', 20, 'c', 30)) AS arr")
         with pytest.raises(Exception):  # noqa: B017, PT011
             df1a.unionByName(df2a, allowMissingColumns=False).collect()
-        if not is_jvm_spark():
-            with pytest.raises(Exception):  # noqa: B017, PT011
-                df1a.unionByName(df2a, allowMissingColumns=True).collect()
+        assert sorted(
+            ([tuple(elem) for elem in r[0]] for r in df1a.unionByName(df2a, allowMissingColumns=True).collect()),
+            key=str,
+        ) == [[(1, 2, None)], [(None, 20, 30)]]
 
         # 3. TIMESTAMP_NTZ + TIMESTAMP must not mask mismatched inner struct names in positional UNION.
         with pytest.raises(Exception):  # noqa: B017, PT011
@@ -4028,3 +4036,361 @@ def test_positional_union_swapped_struct_fields_no_by_name_corruption(spark, tmp
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
         spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+
+
+def test_set_op_two_stage_positional_and_union_by_name(spark, tmp_path):
+    from pyarrow import ipc
+
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    prev_cs = spark.conf.get("spark.sql.caseSensitive")
+    prev_time = None
+    if is_jvm_spark():
+        try:
+            prev_time = spark.conf.get("spark.sql.timeType.enabled")
+        except Exception:  # noqa: BLE001
+            prev_time = None
+        spark.conf.set("spark.sql.timeType.enabled", "true")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        spark.conf.set("spark.sql.caseSensitive", "false")
+
+        # 1. 2-field swapped-name positional UNION / UNION ALL WITHOUT dummy 3rd fields:
+        # (a) (NTZ, LTZ) DST spring-forward gap: same positional types stay NTZ/LTZ without shifting.
+        ntz_ltz_df = spark.sql(
+            """
+            SELECT branch, s, CAST(s.a AS STRING) AS sa, CAST(s.b AS STRING) AS sb FROM (
+                SELECT 1 AS branch, named_struct('a', TIMESTAMP_NTZ '2024-03-10 02:30:00', 'b', TIMESTAMP '2024-07-15 12:00:00') AS s
+                UNION ALL
+                SELECT 2 AS branch, named_struct('b', TIMESTAMP_NTZ '2024-03-10 02:30:00', 'a', TIMESTAMP '2024-07-15 12:00:00') AS s
+            )
+            ORDER BY branch
+            """
+        )
+        assert ntz_ltz_df.schema["s"].dataType.simpleString() == "struct<a:timestamp_ntz,b:timestamp>"
+        assert [tuple(r) for r in ntz_ltz_df.select("branch", "sa", "sb").collect()] == [
+            (1, "2024-03-10 02:30:00", "2024-07-15 12:00:00"),
+            (2, "2024-03-10 02:30:00", "2024-07-15 12:00:00"),
+        ]
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(
+                """
+                SELECT named_struct('a', TIMESTAMP_NTZ '2024-03-10 02:30:00', 'b', TIMESTAMP '2024-07-15 12:00:00') AS s
+                UNION ALL
+                SELECT named_struct('b', TIMESTAMP '2024-07-15 12:00:00', 'a', TIMESTAMP_NTZ '2024-03-10 02:30:00') AS s
+                """
+            ).collect()
+
+        # (b) (STRING, TIMESTAMP) in both ANSI and non-ANSI modes.
+        for ansi in ("true", "false"):
+            spark.conf.set("spark.sql.ansi.enabled", ansi)
+            str_ts_2 = [
+                tuple(r)
+                for r in spark.sql(
+                    """
+                    SELECT branch, s.a, CAST(s.b AS STRING) FROM (
+                        SELECT 1 AS branch, named_struct('a', '2024-09-01 00:00:00Z', 'b', TIMESTAMP '2024-09-01 00:00:00Z') AS s
+                        UNION ALL
+                        SELECT 2 AS branch, named_struct('b', 'not-a-ts', 'a', TIMESTAMP '2024-09-01 00:00:00Z') AS s
+                    )
+                    ORDER BY branch
+                    """
+                ).collect()
+            ]
+            assert str_ts_2 == [
+                (1, "2024-09-01 00:00:00Z", "2024-08-31 17:00:00"),
+                (2, "not-a-ts", "2024-08-31 17:00:00"),
+            ]
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(
+                    """
+                    SELECT named_struct('a', 'hello', 'b', TIMESTAMP '2024-09-01 00:00:00Z') AS s
+                    UNION ALL
+                    SELECT named_struct('b', TIMESTAMP '2024-09-01 00:00:00Z', 'a', 'world') AS s
+                    """
+                ).collect()
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+
+        # (c) (TIME(5), TIME(1)) 2-field swapped-name positional UNION ALL vs rejected swapped-type.
+        time_df = spark.sql(
+            """
+            SELECT branch, s, CAST(s AS STRING) AS s_str FROM (
+                SELECT 1 AS branch, named_struct('a', CAST(TIME '01:02:03.12345' AS TIME(5)), 'b', CAST(TIME '04:05:06.7' AS TIME(1))) AS s
+                UNION ALL
+                SELECT 2 AS branch, named_struct('b', CAST(TIME '09:08:07.54321' AS TIME(5)), 'a', CAST(TIME '11:12:13.9' AS TIME(1))) AS s
+            )
+            ORDER BY branch
+            """
+        )
+        assert time_df.schema["s"].dataType.simpleString() == "struct<a:time(5),b:time(1)>"
+        assert [tuple(r) for r in time_df.select("branch", "s_str").collect()] == [
+            (1, "{01:02:03.12345, 04:05:06.7}"),
+            (2, "{09:08:07.54321, 11:12:13.9}"),
+        ]
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(
+                """
+                SELECT named_struct('a', CAST(TIME '01:02:03.12345' AS TIME(5)), 'b', CAST(TIME '04:05:06.7' AS TIME(1))) AS s
+                UNION ALL
+                SELECT named_struct('b', CAST(TIME '04:05:06.7' AS TIME(1)), 'a', CAST(TIME '09:08:07.54321' AS TIME(5))) AS s
+                """
+            ).collect()
+
+        # (d) (INTERVAL YEAR, INTERVAL SECOND) and (DATE, INT) 2-field swapped-name.
+        iv_2 = spark.sql(
+            """
+            SELECT branch, s, CAST(s.a AS STRING) AS sa, CAST(s.b AS STRING) AS sb FROM (
+                SELECT 1 AS branch, named_struct('a', INTERVAL '1' YEAR, 'b', INTERVAL '2' SECOND) AS s
+                UNION ALL
+                SELECT 2 AS branch, named_struct('b', INTERVAL '3' YEAR, 'a', INTERVAL '4' SECOND) AS s
+            )
+            ORDER BY branch
+            """
+        )
+        assert iv_2.schema["s"].dataType.simpleString() == "struct<a:interval year,b:interval second>"
+        assert [tuple(r) for r in iv_2.select("branch", "sa", "sb").collect()] == [
+            (1, "INTERVAL '1' YEAR", "INTERVAL '02' SECOND"),
+            (2, "INTERVAL '3' YEAR", "INTERVAL '04' SECOND"),
+        ]
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(
+                """
+                SELECT named_struct('a', INTERVAL '1' YEAR, 'b', INTERVAL '2' SECOND) AS s
+                UNION ALL
+                SELECT named_struct('b', INTERVAL '4' SECOND, 'a', INTERVAL '3' YEAR) AS s
+                """
+            ).collect()
+
+        date_int_2 = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT branch, CAST(s.a AS STRING), s.b FROM (
+                    SELECT 1 AS branch, named_struct('a', DATE '2024-03-10', 'b', 10) AS s
+                    UNION ALL
+                    SELECT 2 AS branch, named_struct('b', DATE '2024-07-15', 'a', 20) AS s
+                )
+                ORDER BY branch
+                """
+            ).collect()
+        ]
+        assert date_int_2 == [(1, "2024-03-10", 10), (2, "2024-07-15", 20)]
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(
+                """
+                SELECT named_struct('a', DATE '2024-03-10', 'b', 10) AS s
+                UNION ALL
+                SELECT named_struct('b', 20, 'a', DATE '2024-07-15') AS s
+                """
+            ).collect()
+
+        # (e) (INT, INT) row-2 positional order and UNION distinct deduplication.
+        int_all = [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT branch, s.a, s.b FROM (
+                    SELECT 1 AS branch, named_struct('a', 1, 'b', 2) AS s
+                    UNION ALL
+                    SELECT 2 AS branch, named_struct('b', 2, 'a', 1) AS s
+                )
+                ORDER BY branch
+                """
+            ).collect()
+        ]
+        assert int_all == [(1, 1, 2), (2, 2, 1)]
+        assert sorted(
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT s.a, s.b FROM (
+                    SELECT named_struct('a', 1, 'b', 2) AS s
+                    UNION
+                    SELECT named_struct('b', 2, 'a', 1) AS s
+                )
+                """
+            ).collect()
+        ) == [(1, 2), (2, 1)]
+        assert [
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT s.a, s.b FROM (
+                    SELECT named_struct('a', 1, 'b', 2) AS s
+                    UNION
+                    SELECT named_struct('b', 1, 'a', 2) AS s
+                )
+                """
+            ).collect()
+        ] == [(1, 2)]
+
+        # 2. EXCEPT / INTERSECT reject mismatched or swapped struct field names even when types match.
+        for op in ("EXCEPT", "EXCEPT ALL", "INTERSECT", "INTERSECT ALL"):
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(
+                    f"SELECT named_struct('a', 1, 'b', 2) AS s {op} SELECT named_struct('b', 1, 'a', 2) AS s"
+                ).collect()
+
+        # 3. unionByName(False/True) on STRUCT & ARRAY<STRUCT> preserving NULL elements and NULL parents.
+        s1 = spark.sql(
+            """
+            SELECT 1 AS id, named_struct('a', 1, 'b', 'x') AS s, array(named_struct('a', 1, 'b', 'x'), NULL) AS arr
+            UNION ALL
+            SELECT 2 AS id, CAST(NULL AS STRUCT<a: INT, b: STRING>) AS s, CAST(NULL AS ARRAY<STRUCT<a: INT, b: STRING>>) AS arr
+            """
+        )
+        s2 = spark.sql(
+            """
+            SELECT 3 AS id, named_struct('b', 'y', 'a', 3L) AS s, array(NULL, named_struct('b', 'y', 'a', 3L)) AS arr
+            UNION ALL
+            SELECT 4 AS id, CAST(NULL AS STRUCT<b: STRING, a: BIGINT>) AS s, array() AS arr
+            """
+        )
+        for allow_missing in (False, True):
+            res = [
+                (
+                    r.id,
+                    None if r.s is None else (r.s.a, r.s.b),
+                    None if r.arr is None else [None if e is None else (e.a, e.b) for e in r.arr],
+                )
+                for r in s1.unionByName(s2, allowMissingColumns=allow_missing).orderBy("id").collect()
+            ]
+            assert res == [
+                (1, (1, "x"), [(1, "x"), None]),
+                (2, None, None),
+                (3, (3, "y"), [None, (3, "y")]),
+                (4, None, []),
+            ]
+
+        arr_miss_1 = spark.sql("SELECT 1 AS id, array(named_struct('a', 1, 'b', 2), NULL) AS arr")
+        arr_miss_2 = spark.sql("SELECT 2 AS id, array(NULL, named_struct('b', 20, 'c', 30)) AS arr")
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            arr_miss_1.unionByName(arr_miss_2, allowMissingColumns=False).collect()
+        arr_miss_res = [
+            (r.id, [None if e is None else (e.a, e.b, e.c) for e in r.arr])
+            for r in arr_miss_1.unionByName(arr_miss_2, allowMissingColumns=True).orderBy("id").collect()
+        ]
+        assert arr_miss_res == [
+            (1, [(1, 2, None), None]),
+            (2, [None, (None, 20, 30)]),
+        ]
+
+        # Case-insensitive nested struct alignment under unionByName normalizes casing to left's names.
+        ci1 = spark.sql("SELECT 1 AS id, named_struct('a', 1, 'b', 'hi') AS s")
+        ci2 = spark.sql("SELECT 2 AS id, named_struct('B', 'yo', 'A', 2L) AS s")
+        for allow_missing in (False, True):
+            ci_res = [
+                (r.id, r.s.a, r.s.b)
+                for r in ci1.unionByName(ci2, allowMissingColumns=allow_missing).orderBy("id").collect()
+            ]
+            assert ci_res == [(1, 1, "hi"), (2, 2, "yo")]
+
+        # 4. VARIANT (parse_json vs CAST(NULL AS STRUCT<x: VARIANT>) and top-level) in UNION ALL & unionByName.
+        for sql in [
+            """
+            SELECT 1 AS id, named_struct('x', parse_json('{"k":1}')) AS s
+            UNION ALL
+            SELECT 2 AS id, CAST(NULL AS STRUCT<x: VARIANT>) AS s
+            """,
+            """
+            SELECT 1 AS id, CAST(NULL AS STRUCT<x: VARIANT>) AS s
+            UNION ALL
+            SELECT 2 AS id, named_struct('x', parse_json('{"k":1}')) AS s
+            """,
+            """
+            SELECT 1 AS id, parse_json('{"k":1}') AS v
+            UNION ALL
+            SELECT 2 AS id, CAST(NULL AS VARIANT) AS v
+            """,
+            """
+            SELECT 1 AS id, CAST(NULL AS VARIANT) AS v
+            UNION ALL
+            SELECT 2 AS id, parse_json('{"k":1}') AS v
+            """,
+        ]:
+            rows = spark.sql(sql).orderBy("id").collect()
+            assert len(rows) == 2
+
+        v_df1 = spark.sql("SELECT 1 AS id, named_struct('x', parse_json('{\"k\":1}'), 'a', 10) AS s")
+        v_df2 = spark.sql("SELECT 2 AS id, named_struct('a', 20, 'x', CAST(NULL AS VARIANT)) AS s")
+        v_df3 = spark.sql("SELECT 3 AS id, named_struct('a', 30, 'y', 'extra') AS s")
+        for allow_missing in (False, True):
+            assert [
+                r.id for r in v_df1.unionByName(v_df2, allowMissingColumns=allow_missing).orderBy("id").collect()
+            ] == [1, 2]
+        assert [r.id for r in v_df1.unionByName(v_df3, allowMissingColumns=True).orderBy("id").collect()] == [1, 3]
+
+        # 5. Arrow UUID extension metadata normalization ("" vs omitted) in positional UNION ALL.
+        if not is_jvm_spark():
+            uuid_bytes = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+            uuid_empty_meta = {b"ARROW:extension:name": b"arrow.uuid", b"ARROW:extension:metadata": b""}
+            uuid_no_meta = {b"ARROW:extension:name": b"arrow.uuid"}
+            uuid_file = tmp_path / "uuid_ext_meta_norm.arrow"
+            uuid_tbl = pa.table(
+                {
+                    "u_empty": pa.array([uuid_bytes], type=pa.binary(16)),
+                    "u_none": pa.array([uuid_bytes], type=pa.binary(16)),
+                    "s_empty": pa.StructArray.from_arrays(
+                        [pa.array([uuid_bytes], type=pa.binary(16)), pa.array([1], type=pa.int32())],
+                        fields=[
+                            pa.field("a", pa.binary(16), nullable=True, metadata=uuid_empty_meta),
+                            pa.field("b", pa.int32(), nullable=True),
+                        ],
+                    ),
+                    "s_none": pa.StructArray.from_arrays(
+                        [pa.array([uuid_bytes], type=pa.binary(16)), pa.array([2], type=pa.int32())],
+                        fields=[
+                            pa.field("b", pa.binary(16), nullable=True, metadata=uuid_no_meta),
+                            pa.field("a", pa.int32(), nullable=True),
+                        ],
+                    ),
+                },
+                schema=pa.schema(
+                    [
+                        pa.field("u_empty", pa.binary(16), nullable=True, metadata=uuid_empty_meta),
+                        pa.field("u_none", pa.binary(16), nullable=True, metadata=uuid_no_meta),
+                        pa.field(
+                            "s_empty",
+                            pa.struct(
+                                [
+                                    pa.field("a", pa.binary(16), nullable=True, metadata=uuid_empty_meta),
+                                    pa.field("b", pa.int32(), nullable=True),
+                                ]
+                            ),
+                        ),
+                        pa.field(
+                            "s_none",
+                            pa.struct(
+                                [
+                                    pa.field("b", pa.binary(16), nullable=True, metadata=uuid_no_meta),
+                                    pa.field("a", pa.int32(), nullable=True),
+                                ]
+                            ),
+                        ),
+                    ]
+                ),
+            )
+            with pa.OSFile(str(uuid_file), "wb") as sink, ipc.new_file(sink, uuid_tbl.schema) as writer:
+                writer.write_table(uuid_tbl)
+            spark.read.format("arrow").load(str(uuid_file)).createOrReplaceTempView("v_uuid_norm_9e")
+            for q in [
+                "SELECT typeof(u) FROM (SELECT u_empty AS u FROM v_uuid_norm_9e UNION ALL SELECT u_none AS u FROM v_uuid_norm_9e)",
+                "SELECT typeof(u) FROM (SELECT u_none AS u FROM v_uuid_norm_9e UNION ALL SELECT u_empty AS u FROM v_uuid_norm_9e)",
+            ]:
+                assert [r[0] for r in spark.sql(q).collect()] == ["uuid", "uuid"]
+            for q in [
+                "SELECT typeof(s), s.b FROM (SELECT s_empty AS s FROM v_uuid_norm_9e UNION ALL SELECT s_none AS s FROM v_uuid_norm_9e)",
+                "SELECT typeof(s), s.a FROM (SELECT s_none AS s FROM v_uuid_norm_9e UNION ALL SELECT s_empty AS s FROM v_uuid_norm_9e)",
+            ]:
+                rows = sorted(tuple(r) for r in spark.sql(q).collect())
+                assert len(rows) == 2
+                assert all("uuid" in r[0] for r in rows)
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
+        spark.conf.set("spark.sql.caseSensitive", prev_cs)
+        if is_jvm_spark():
+            if prev_time is None:
+                spark.conf.unset("spark.sql.timeType.enabled")
+            else:
+                spark.conf.set("spark.sql.timeType.enabled", prev_time)

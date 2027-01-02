@@ -1553,7 +1553,8 @@ def test_duplicate_and_reordered_struct_time_coercion_and_insert_parquet(spark):
     ]
     assert except_rows == [("struct<a:time(8),a:time(8)>", "{01:02:03.12, 04:05:06.1234}")]
 
-    # 2. Swapped-name STRUCT<a: TIME(2), b: TIME(8)> vs STRUCT<b: TIME(2), a: TIME(8)> (same positional physical types!).
+    # 2. Swapped-name STRUCT<a: TIME(2), b: TIME(8)> vs STRUCT<b: TIME(2), a: TIME(8)>:
+    # positional UNION ALL preserves positional types & values (left names), while unionByName aligns by name.
     swapped_rows = [
         tuple(r)
         for r in spark.sql(
@@ -1575,9 +1576,38 @@ def test_duplicate_and_reordered_struct_time_coercion_and_insert_parquet(spark):
         ).collect()
     ]
     assert swapped_rows == [
-        (1, "struct<a:time(8),b:time(8)>", "{01:02:03.12, 12:34:56.78912345}"),
-        (2, "struct<a:time(8),b:time(8)>", "{09:08:07.65432198, 04:05:06.34}"),
+        (1, "struct<a:time(2),b:time(8)>", "{01:02:03.12, 12:34:56.78912345}"),
+        (2, "struct<a:time(2),b:time(8)>", "{04:05:06.34, 09:08:07.65432198}"),
     ]
+
+    swapped_lhs = spark.sql(
+        """
+        SELECT 1 AS branch, named_struct(
+            'a', CAST(TIME '01:02:03.12' AS TIME(2)),
+            'b', CAST(TIME '12:34:56.78912345' AS TIME(8))
+        ) AS s
+        """
+    )
+    swapped_rhs = spark.sql(
+        """
+        SELECT 2 AS branch, named_struct(
+            'b', CAST(TIME '04:05:06.34' AS TIME(2)),
+            'a', CAST(TIME '09:08:07.65432198' AS TIME(8))
+        ) AS s
+        """
+    )
+    for allow_missing in (False, True):
+        by_name_rows = [
+            tuple(r)
+            for r in swapped_lhs.unionByName(swapped_rhs, allowMissingColumns=allow_missing)
+            .selectExpr("branch", "typeof(s) AS ty", "CAST(s AS STRING) AS s_str")
+            .orderBy("branch")
+            .collect()
+        ]
+        assert by_name_rows == [
+            (1, "struct<a:time(8),b:time(8)>", "{01:02:03.12, 12:34:56.78912345}"),
+            (2, "struct<a:time(8),b:time(8)>", "{09:08:07.65432198, 04:05:06.34}"),
+        ]
 
     swapped_nullif = spark.sql(
         """
@@ -3545,15 +3575,22 @@ def test_time_set_operations_and_to_schema_metadata_preservation(spark):
             "SELECT struct(CAST(2 AS BIGINT) AS a, TIMESTAMP '2024-07-15 12:00:00' AS ts, CAST(TIME '09:08:07.12345678' AS TIME(8)) AS t) AS s"
         )
         for reord_op in (
-            reord_lhs_m1.unionAll(reord_rhs),
-            reord_rhs.unionAll(reord_lhs_m1),
-            reord_lhs_m1.union(reord_rhs).distinct(),
-            reord_lhs_m1.intersect(reord_rhs),
-            reord_lhs_m1.subtract(reord_rhs),
+            reord_lhs_m1.unionByName(reord_rhs, allowMissingColumns=False),
+            reord_lhs_m1.unionByName(reord_rhs, allowMissingColumns=True),
+            reord_rhs.unionByName(reord_lhs_m1, allowMissingColumns=False),
+            reord_rhs.unionByName(reord_lhs_m1, allowMissingColumns=True),
+            reord_lhs_m1.unionByName(reord_rhs, allowMissingColumns=False).distinct(),
         ):
             assert reord_op.schema["s"].metadata == m1
             wrapped_reord = reord_op.select(F.struct("s").alias("outer"))
             assert wrapped_reord.schema["outer"].dataType["s"].metadata == m1
+        for bad_op in (
+            reord_lhs_m1.unionAll(reord_rhs),
+            reord_lhs_m1.intersect(reord_rhs),
+            reord_lhs_m1.subtract(reord_rhs),
+        ):
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                bad_op.collect()
 
         # 3. df.to(schema) on top-level TIME(2) (from TIME(6) with truncation and from TIMESTAMP) verifying add, replace, clear.
         t6_base = spark.range(2).selectExpr(
@@ -7171,10 +7208,6 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
             ("SELECT COUNT(CASE WHEN flag THEN ree32_st_sparse ELSE plain_st_aligned END) FROM v_sparse", n_7k),
             ("SELECT COUNT(CASE WHEN flag THEN ree32_st_sparse ELSE plain_st_reord END) FROM v_sparse", n_7k),
             (
-                "SELECT COUNT(c) FROM (SELECT dict_st_sparse AS c FROM v_sparse UNION ALL SELECT plain_st_reord AS c FROM v_sparse)",
-                2 * n_7k,
-            ),
-            (
                 "SELECT COUNT(c) FROM (SELECT ree32_st_sparse AS c FROM v_sparse UNION ALL SELECT plain_st_aligned AS c FROM v_sparse)",
                 2 * n_7k,
             ),
@@ -7195,40 +7228,12 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
             ("SELECT COUNT(CASE WHEN flag THEN dict_rd_50 ELSE plain_rd_reord END) FROM v_ree_dict", n_7k),
             ("SELECT COUNT(CASE WHEN flag THEN ree32_rd_50 ELSE plain_rd_reord END) FROM v_ree_dict", n_7k),
             (
-                "SELECT COUNT(c) FROM (SELECT dict_rd_5 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
-                2 * n_7k,
-            ),
-            (
-                "SELECT COUNT(c) FROM (SELECT ree32_rd_5 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
-                2 * n_7k,
-            ),
-            (
-                "SELECT COUNT(c) FROM (SELECT dict_rd_50 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
-                2 * n_7k,
-            ),
-            (
-                "SELECT COUNT(c) FROM (SELECT ree32_rd_50 AS c FROM v_ree_dict UNION ALL SELECT plain_rd_reord AS c FROM v_ree_dict)",
-                2 * n_7k,
-            ),
-            (
                 "SELECT COUNT(CASE WHEN flag THEN dict_list_null_10 ELSE plain_null_reord_10 END) FROM v_small_null_ree",
                 n_10,
             ),
             (
-                "SELECT COUNT(c) FROM (SELECT dict_list_null_10 AS c FROM v_small_null_ree UNION ALL SELECT plain_null_reord_10 AS c FROM v_small_null_ree)",
-                2 * n_10,
-            ),
-            (
                 "SELECT COUNT(CASE WHEN flag THEN dict_list_null_10 ELSE plain_st_ree16_reord_10 END) FROM v_small_null_ree",
                 n_10,
-            ),
-            (
-                "SELECT COUNT(c) FROM (SELECT dict_list_null_10 AS c FROM v_small_null_ree UNION ALL SELECT plain_st_ree16_reord_10 AS c FROM v_small_null_ree)",
-                2 * n_10,
-            ),
-            (
-                "SELECT COUNT(c) FROM (SELECT plain_list_null_50 AS c FROM v_ree_u_50 UNION ALL SELECT plain_ree_u_fsl_reord_50 AS c FROM v_ree_u_50)",
-                2 * n_50,
             ),
             # COALESCE preserves outer REE (try_type_union_resolution), so StructRename builds a
             # 1-run Null->REE RunArray via try_new_null_array instead of expanding inner FSL(10, REE16).
@@ -7238,6 +7243,25 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
             ("SELECT COUNT(COALESCE(plain_list_null_7000, plain_ree32_fsl_reord_7000)) FROM v_ree_u_7k", n_7k),
         ]:
             assert spark.sql(q).first()[0] == expected, q
+
+        for view, lhs_col, rhs_col, expected in [
+            ("v_sparse", "dict_st_sparse", "plain_st_reord", 2 * n_7k),
+            ("v_ree_dict", "dict_rd_5", "plain_rd_reord", 2 * n_7k),
+            ("v_ree_dict", "ree32_rd_5", "plain_rd_reord", 2 * n_7k),
+            ("v_ree_dict", "dict_rd_50", "plain_rd_reord", 2 * n_7k),
+            ("v_ree_dict", "ree32_rd_50", "plain_rd_reord", 2 * n_7k),
+            ("v_small_null_ree", "dict_list_null_10", "plain_null_reord_10", 2 * n_10),
+            ("v_small_null_ree", "dict_list_null_10", "plain_st_ree16_reord_10", 2 * n_10),
+            ("v_ree_u_50", "plain_list_null_50", "plain_ree_u_fsl_reord_50", 2 * n_50),
+        ]:
+            t = spark.table(view)
+            assert (
+                t.select(F.col(lhs_col).alias("c"))
+                .unionByName(t.select(F.col(rhs_col).alias("c")))
+                .select(F.count("c"))
+                .first()[0]
+                == expected
+            ), (view, lhs_col, rhs_col)
 
         assert tuple(
             spark.sql(
@@ -7272,32 +7296,40 @@ def test_encoded_narrow_ree16_struct_span_and_union_null_regressions(spark, tmp_
 
         for err_q in [
             "SELECT COUNT(CASE WHEN flag THEN dict_null_overflow ELSE plain_null_reord END) FROM v_ree_dict",
-            "SELECT COUNT(c) FROM (SELECT dict_null_overflow AS c FROM v_ree_dict UNION ALL SELECT plain_null_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(CASE WHEN flag THEN dict_list_null_7k ELSE plain_null_reord END) FROM v_ree_dict",
-            "SELECT COUNT(c) FROM (SELECT dict_list_null_7k AS c FROM v_ree_dict UNION ALL SELECT plain_null_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(CASE WHEN flag THEN dict_list_null_7k ELSE plain_st_ree16_reord END) FROM v_ree_dict",
-            "SELECT COUNT(c) FROM (SELECT dict_list_null_7k AS c FROM v_ree_dict UNION ALL SELECT plain_st_ree16_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(CASE WHEN flag THEN dict_list_null_7k ELSE plain_fsl_ree16_reord END) FROM v_ree_dict",
-            "SELECT COUNT(c) FROM (SELECT dict_list_null_7k AS c FROM v_ree_dict UNION ALL SELECT plain_fsl_ree16_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT plain_list_null_7k AS c FROM v_ree_dict UNION ALL SELECT plain_list_fsl_7k AS c FROM v_ree_dict)",
-            "SELECT COUNT(c) FROM (SELECT dict_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_fsl_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT dict_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_fsl_reord AS c FROM v_ree_dict)",
-            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_fsl_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_fsl_reord AS c FROM v_ree_dict)",
-            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_du_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_du_reord AS c FROM v_ree_dict)",
-            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_su_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_su_reord AS c FROM v_ree_dict)",
-            "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION ALL SELECT ts_ree_su_fsl_reord AS c FROM v_ree_dict)",
             "SELECT COUNT(c) FROM (SELECT plain_date_null_7k AS c FROM v_ree_dict UNION BY NAME SELECT ts_ree_su_fsl_reord AS c FROM v_ree_dict)",
-            # UNION ALL (set_operation_coercion) unwraps outer Null + REE(X) -> X symmetrically, leaving
-            # SparseUnion<i, FSL(10, REE16)> whose 5,000 x 10 = 50,000 inner elements overflow Int16.
-            "SELECT COUNT(c) FROM (SELECT plain_list_null_500 AS c FROM v_ree_u_500 UNION ALL SELECT plain_ree_u_fsl_reord_500 AS c FROM v_ree_u_500)",
             "SELECT COUNT(COALESCE(plain_list_null_7000, plain_ree_u_fsl_reord_7000)) FROM v_ree_u_7k",
             "SELECT COUNT(concat(list_null, list_ree16)) FROM v_concat_null_40k",
         ]:
             with pytest.raises(Exception, match="overflows Int16"):
                 spark.sql(err_q).collect()
+
+        for view, lhs_col, rhs_col in [
+            ("v_ree_dict", "dict_null_overflow", "plain_null_reord"),
+            ("v_ree_dict", "dict_list_null_7k", "plain_null_reord"),
+            ("v_ree_dict", "dict_list_null_7k", "plain_st_ree16_reord"),
+            ("v_ree_dict", "dict_list_null_7k", "plain_fsl_ree16_reord"),
+            ("v_ree_dict", "dict_date_null_7k", "ts_fsl_reord"),
+            ("v_ree_dict", "plain_date_null_7k", "ts_fsl_reord"),
+            ("v_ree_dict", "plain_date_null_7k", "ts_du_reord"),
+            ("v_ree_dict", "plain_date_null_7k", "ts_su_reord"),
+            ("v_ree_dict", "plain_date_null_7k", "ts_ree_su_fsl_reord"),
+            # unionByName (set_operation_coercion) unwraps outer Null + REE(X) -> X symmetrically, leaving
+            # SparseUnion<i, FSL(10, REE16)> whose 5,000 x 10 = 50,000 inner elements overflow Int16.
+            ("v_ree_u_500", "plain_list_null_500", "plain_ree_u_fsl_reord_500"),
+        ]:
+            t = spark.table(view)
+            with pytest.raises(Exception, match="overflows Int16"):
+                t.select(F.col(lhs_col).alias("c")).unionByName(t.select(F.col(rhs_col).alias("c"))).select(
+                    F.count("c")
+                ).collect()
         assert spark.sql("SELECT 1").first()[0] == 1
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
