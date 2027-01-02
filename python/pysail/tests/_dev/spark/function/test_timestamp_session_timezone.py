@@ -3479,3 +3479,261 @@ def test_parameterized_sql_honors_session_timezone_and_nested_casts(spark):
             assert val == expected, (tz, arg_sql, val)
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_struct_positional_write_and_union_boundaries(spark, tmp_path):
+    from pyarrow import ipc
+
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+
+        # 1. Positional INSERT / column-list INSERT vs BY NAME / saveAsTable / writeTo and plan-time checks.
+        tables = [
+            "t_struct_arr_9c",
+            "t_struct_map_9c",
+            "t_struct_incompat_9c",
+            "t_struct_byname_9c",
+            "t_struct_part_9c",
+        ]
+        try:
+            spark.sql("CREATE TABLE t_struct_arr_9c (id INT, a ARRAY<STRUCT<a: INT, b: INT>>) USING parquet")
+            for bad_sql in [
+                "INSERT INTO t_struct_arr_9c SELECT 1, array(named_struct('a', 10))",
+                "INSERT INTO t_struct_arr_9c SELECT 1, array(named_struct('a', 10, 'b', 20, 'c', 30))",
+                "INSERT INTO t_struct_arr_9c SELECT 1, array(named_struct('x', 10)) WHERE 1 = 0",
+            ]:
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    spark.sql(bad_sql)
+            spark.sql("INSERT INTO t_struct_arr_9c SELECT 1, array(named_struct('x', 10, 'y', 20))")
+            assert [tuple(r) for r in spark.sql("SELECT id, CAST(a AS STRING) FROM t_struct_arr_9c").collect()] == [
+                (1, "[{10, 20}]")
+            ]
+
+            spark.sql("CREATE TABLE t_struct_map_9c (id INT, m MAP<STRING, STRUCT<a: INT, b: INT>>) USING parquet")
+            for bad_sql in [
+                "INSERT INTO t_struct_map_9c SELECT 1, map('k', named_struct('a', 10))",
+                "INSERT INTO t_struct_map_9c SELECT 1, map('k', named_struct('a', 10, 'b', 20, 'c', 30))",
+            ]:
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    spark.sql(bad_sql)
+            spark.sql("INSERT INTO t_struct_map_9c SELECT 1, map('k', named_struct('x', 10, 'y', 20))")
+            assert [tuple(r) for r in spark.sql("SELECT id, CAST(m AS STRING) FROM t_struct_map_9c").collect()] == [
+                (1, "{k -> {10, 20}}")
+            ]
+
+            spark.sql(
+                "CREATE TABLE t_struct_incompat_9c "
+                "(id INT, s STRUCT<a: INT, b: INT>, str_col STRING, int_col INT) USING parquet"
+            )
+            for bad_sql in [
+                "INSERT INTO t_struct_incompat_9c SELECT 1 AS id, 123 AS s, 'x' AS str_col, 2 AS int_col WHERE 1 = 0",
+                "INSERT INTO t_struct_incompat_9c SELECT 1 AS id, array(1, 2) AS s, 'x' AS str_col, 2 AS int_col WHERE 1 = 0",
+                "INSERT INTO t_struct_incompat_9c SELECT 1 AS id, named_struct('a', 1, 'b', 2) AS s, 'x' AS str_col, named_struct('x', 1) AS int_col WHERE 1 = 0",
+                "INSERT INTO t_struct_incompat_9c SELECT 1 AS id, named_struct('a', 1, 'b', 2) AS s, 'x' AS str_col, array(1, 2) AS int_col WHERE 1 = 0",
+                "INSERT INTO t_struct_incompat_9c SELECT 1 AS id, named_struct('a', 1, 'b', 2) AS s, named_struct('t', TIMESTAMP '2024-07-15 12:00:00') AS str_col, 2 AS int_col",
+                "INSERT INTO t_struct_incompat_9c SELECT 1 AS id, named_struct('a', 1, 'b', 2) AS s, map('k', TIMESTAMP '2024-07-15 12:00:00') AS str_col, 2 AS int_col",
+            ]:
+                with pytest.raises(Exception):  # noqa: B017, PT011
+                    spark.sql(bad_sql)
+
+            spark.sql("CREATE TABLE t_struct_byname_9c (id INT, s STRUCT<a: BIGINT, b: TIMESTAMP>) USING parquet")
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(
+                    "INSERT INTO t_struct_byname_9c BY NAME "
+                    "SELECT 1 AS id, named_struct('x', 10, 'y', TIMESTAMP_NTZ '2024-07-15 12:00:00') AS s"
+                )
+            bad_df = spark.sql("SELECT 1 AS id, named_struct('x', 10, 'y', TIMESTAMP_NTZ '2024-07-15 12:00:00') AS s")
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                bad_df.write.mode("append").saveAsTable("t_struct_byname_9c")
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                bad_df.writeTo("t_struct_byname_9c").append()
+
+            spark.sql(
+                "INSERT INTO t_struct_byname_9c (s, id) "
+                "SELECT named_struct('x', 10, 'y', TIMESTAMP_NTZ '2024-07-15 12:00:00'), 1"
+            )
+            spark.sql("INSERT INTO t_struct_byname_9c SELECT 2, named_struct('x', 20, 'y', DATE '2024-07-15')")
+            assert [
+                tuple(r)
+                for r in spark.sql("SELECT id, CAST(s AS STRING) FROM t_struct_byname_9c ORDER BY id").collect()
+            ] == [
+                (1, "{10, 2024-07-15 12:00:00}"),
+                (2, "{20, 2024-07-15 00:00:00}"),
+            ]
+
+            spark.sql(
+                "CREATE TABLE t_struct_part_9c (id INT, s STRUCT<a: INT, b: INT>, p INT) USING parquet PARTITIONED BY (p)"
+            )
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(
+                    "INSERT INTO t_struct_part_9c PARTITION (p = 3) BY NAME "
+                    "SELECT 3 AS id, named_struct('x', 10, 'y', 20) AS s"
+                )
+            spark.sql("INSERT INTO t_struct_part_9c PARTITION (p = 1) SELECT 1, named_struct('x', 10, 'y', 20)")
+            spark.sql("INSERT INTO t_struct_part_9c PARTITION (p = 2) (s, id) SELECT named_struct('x', 30, 'y', 40), 2")
+            assert [
+                tuple(r)
+                for r in spark.sql("SELECT id, CAST(s AS STRING), p FROM t_struct_part_9c ORDER BY id").collect()
+            ] == [
+                (1, "{10, 20}", 1),
+                (2, "{30, 40}", 2),
+            ]
+        finally:
+            for table in tables:
+                spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+        # 2. unionByName must never rename mismatched nested struct fields positionally.
+        df1 = spark.sql("SELECT named_struct('a', 1, 'b', 2) AS s")
+        df2 = spark.sql("SELECT named_struct('b', 20, 'c', 30) AS s")
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            df1.unionByName(df2, allowMissingColumns=False).collect()
+        df1a = spark.sql("SELECT array(named_struct('a', 1, 'b', 2)) AS arr")
+        df2a = spark.sql("SELECT array(named_struct('b', 20, 'c', 30)) AS arr")
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            df1a.unionByName(df2a, allowMissingColumns=False).collect()
+        if not is_jvm_spark():
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                df1a.unionByName(df2a, allowMissingColumns=True).collect()
+
+        # 3. TIMESTAMP_NTZ + TIMESTAMP must not mask mismatched inner struct names in positional UNION.
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(
+                """
+                SELECT named_struct('t', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'inner', named_struct('a', 1)) AS s
+                UNION ALL
+                SELECT named_struct('t', TIMESTAMP '2024-07-15 12:00:00', 'inner', named_struct('x', 2)) AS s
+                """
+            ).collect()
+        assert sorted(
+            r[0]
+            for r in spark.sql(
+                """
+                SELECT CAST(s AS STRING) FROM (
+                    SELECT named_struct('t', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'inner', named_struct('a', 1)) AS s
+                    UNION ALL
+                    SELECT named_struct('t', TIMESTAMP '2024-07-15 12:00:00', 'inner', named_struct('a', 2)) AS s
+                )
+                """
+            ).collect()
+        ) == ["{2024-07-15 12:00:00, {1}}", "{2024-07-15 12:00:00, {2}}"]
+        assert sorted(
+            r[0]
+            for r in spark.sql(
+                """
+                SELECT CAST(s AS STRING) FROM (
+                    SELECT named_struct('t', TIMESTAMP '2024-07-15 12:00:00', 'inner', named_struct('a', 1)) AS s
+                    UNION ALL
+                    SELECT named_struct('t', TIMESTAMP '2024-07-15 12:00:00', 'inner', named_struct('x', 2)) AS s
+                )
+                """
+            ).collect()
+        ) == ["{2024-07-15 12:00:00, {1}}", "{2024-07-15 12:00:00, {2}}"]
+
+        # 4. Logically equivalent Arrow physical encodings unify in positional UNION ALL without widening distinct types.
+        pa_ts_utc = pa.table(
+            {
+                "s": pa.StructArray.from_arrays(
+                    [pa.array([1_721_070_000_000_000], type=pa.timestamp("us", tz="UTC"))],
+                    fields=[pa.field("a", pa.timestamp("us", tz="UTC"))],
+                )
+            }
+        )
+        spark.createDataFrame(pa_ts_utc).createOrReplaceTempView("v_pa_ts_utc_9c")
+        ts_union = sorted(
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT CAST(s AS STRING), hour(s.a), typeof(s) FROM (
+                    SELECT s FROM v_pa_ts_utc_9c
+                    UNION ALL
+                    SELECT named_struct('x', TIMESTAMP '2024-01-15 08:30:00') AS s
+                )
+                """
+            ).collect()
+        )
+        assert ts_union == [
+            ("{2024-01-15 08:30:00}", 8, "struct<a:timestamp>"),
+            ("{2024-07-15 12:00:00}", 12, "struct<a:timestamp>"),
+        ]
+
+        if not is_jvm_spark():
+            st_a = pa.struct([pa.field("a", pa.int32(), nullable=False)])
+            st_x = pa.struct([pa.field("x", pa.int32(), nullable=False)])
+            arrow_file = tmp_path / "positional_union_encodings.arrow"
+            tbl = pa.table(
+                {
+                    "dict8_a": pa.DictionaryArray.from_arrays(
+                        pa.array([0, 1], type=pa.int8()),
+                        pa.StructArray.from_arrays([pa.array([10, 20], type=pa.int32())], fields=list(st_a)),
+                    ),
+                    "dict16_x": pa.DictionaryArray.from_arrays(
+                        pa.array([0, 0], type=pa.int16()),
+                        pa.StructArray.from_arrays([pa.array([99], type=pa.int32())], fields=list(st_x)),
+                    ),
+                    "ll_a": pa.LargeListArray.from_arrays(
+                        [0, 1, 2],
+                        pa.StructArray.from_arrays([pa.array([100, 200], type=pa.int32())], fields=list(st_a)),
+                    ),
+                    "st_uv": pa.StructArray.from_arrays(
+                        [pa.array(["hi", "yo"], type=pa.string_view())],
+                        fields=[pa.field("a", pa.string_view(), nullable=True)],
+                    ),
+                    "st_lb": pa.StructArray.from_arrays(
+                        [pa.array([b"ab", b"cd"], type=pa.large_binary())],
+                        fields=[pa.field("a", pa.large_binary(), nullable=True)],
+                    ),
+                    "ree_a": pa.RunEndEncodedArray.from_arrays(
+                        pa.array([1, 2], type=pa.int32()),
+                        pa.StructArray.from_arrays([pa.array([5, 6], type=pa.int32())], fields=list(st_a)),
+                    ),
+                }
+            )
+            with pa.OSFile(str(arrow_file), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+                writer.write_table(tbl)
+            spark.read.format("arrow").load(str(arrow_file)).createOrReplaceTempView("v_arrow_9c")
+            assert sorted(
+                r[0]
+                for r in spark.sql(
+                    "SELECT CAST(s AS STRING) FROM (SELECT dict8_a AS s FROM v_arrow_9c UNION ALL SELECT dict16_x AS s FROM v_arrow_9c)"
+                ).collect()
+            ) == ["{10}", "{20}", "{99}", "{99}"]
+            assert sorted(
+                r[0]
+                for r in spark.sql(
+                    "SELECT CAST(s AS STRING) FROM (SELECT dict8_a AS s FROM v_arrow_9c UNION ALL SELECT named_struct('x', 99) AS s)"
+                ).collect()
+            ) == ["{10}", "{20}", "{99}"]
+            assert sorted(
+                r[0]
+                for r in spark.sql(
+                    "SELECT CAST(s AS STRING) FROM (SELECT ll_a AS s FROM v_arrow_9c UNION ALL SELECT array(named_struct('x', 999)) AS s)"
+                ).collect()
+            ) == ["[{100}]", "[{200}]", "[{999}]"]
+            assert sorted(
+                r[0]
+                for r in spark.sql(
+                    "SELECT CAST(s AS STRING) FROM (SELECT st_uv AS s FROM v_arrow_9c UNION ALL SELECT named_struct('x', 'zz') AS s)"
+                ).collect()
+            ) == ["{hi}", "{yo}", "{zz}"]
+            assert sorted(
+                r[0]
+                for r in spark.sql(
+                    "SELECT CAST(s AS STRING) FROM (SELECT st_lb AS s FROM v_arrow_9c UNION ALL SELECT named_struct('x', X'EF') AS s)"
+                ).collect()
+            ) == ["{[61 62]}", "{[63 64]}", "{[EF]}"]
+            assert sorted(
+                r[0]
+                for r in spark.sql(
+                    "SELECT CAST(s AS STRING) FROM (SELECT ree_a AS s FROM v_arrow_9c UNION ALL SELECT named_struct('x', 99) AS s)"
+                ).collect()
+            ) == ["{5}", "{6}", "{99}"]
+
+        for bad_union in [
+            "SELECT named_struct('a', 1) AS s UNION ALL SELECT named_struct('x', 2L) AS s",
+            "SELECT named_struct('a', DATE '2024-07-15') AS s UNION ALL SELECT named_struct('x', TIMESTAMP '2024-07-15 12:00:00') AS s",
+        ]:
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(bad_union).collect()
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)

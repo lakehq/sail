@@ -22,11 +22,9 @@ fn coerce_greatest_least_types(name: &str, arg_types: &[DataType]) -> Result<Vec
         };
         coerced = next;
     }
-    if coerced.is_nested() {
-        let sources: Vec<&DataType> = arg_types.iter().filter(|dt| !dt.is_null()).collect();
-        if !sources.is_empty() {
-            coerced = coerce_nested_type(coerced, &sources)?;
-        }
+    let sources: Vec<&DataType> = arg_types.iter().filter(|dt| !dt.is_null()).collect();
+    if !sources.is_empty() {
+        coerced = coerce_nested_type(coerced, &sources)?;
     }
     Ok(vec![coerced; arg_types.len()])
 }

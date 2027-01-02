@@ -64,7 +64,8 @@ use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url}
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_rename::{
-    can_cast_struct_for_coercion, cast_struct_positionally, cast_struct_positionally_to_field,
+    can_cast_struct_for_coercion, can_cast_struct_positionally, cast_struct_positionally,
+    cast_struct_positionally_to_field,
 };
 use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
@@ -273,7 +274,20 @@ pub(super) enum WriteTarget {
 pub(super) enum WriteColumnMatch {
     ByPosition,
     ByName,
-    ByColumns { columns: Vec<spec::Identifier> },
+    ByColumns {
+        columns: Vec<spec::Identifier>,
+        by_name: bool,
+    },
+}
+
+impl WriteColumnMatch {
+    pub(super) fn allows_positional_struct_cast(&self) -> bool {
+        match self {
+            Self::ByPosition => true,
+            Self::ByName => false,
+            Self::ByColumns { by_name, .. } => !by_name,
+        }
+    }
 }
 
 /// A unified logical plan builder for all write or insert operations.
@@ -2920,6 +2934,16 @@ impl PlanResolver<'_> {
         field: &datafusion::arrow::datatypes::Field,
         schema: &DFSchema,
     ) -> PlanResult<Expr> {
+        self.cast_to_column_with_mode(expr, field, schema, false)
+    }
+
+    fn cast_to_column_with_mode(
+        &self,
+        expr: Expr,
+        field: &datafusion::arrow::datatypes::Field,
+        schema: &DFSchema,
+        allow_positional_struct_cast: bool,
+    ) -> PlanResult<Expr> {
         let data_type = field.data_type();
         let expr = if sail_common_datafusion::uuid::contains_uuid(field) {
             datafusion_expr::ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(
@@ -2949,7 +2973,8 @@ impl PlanResolver<'_> {
             _ => expr,
         };
         let (_, current_field) = expr.to_field(schema)?;
-        if (current_field.data_type().is_nested() || field.data_type().is_nested())
+        if allow_positional_struct_cast
+            && can_cast_struct_positionally(current_field.data_type(), field.data_type())
             && !can_cast_struct_for_coercion(current_field.data_type(), field.data_type())
         {
             let expected_meta =
@@ -3415,6 +3440,47 @@ impl PlanResolver<'_> {
         true
     }
 
+    fn rewrite_standard_write_input_by_name(
+        &self,
+        input: LogicalPlan,
+        table_schema: &Schema,
+        allow_positional_struct_cast: bool,
+    ) -> PlanResult<LogicalPlan> {
+        let expr = table_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let name = field.name();
+                let matches = input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .filter(|f| f.name().eq_ignore_ascii_case(name))
+                    .map(|f| {
+                        let expr = self.cast_to_column_with_mode(
+                            col(Column::from_name(f.name())),
+                            field,
+                            input.schema(),
+                            allow_positional_struct_cast,
+                        )?;
+                        Self::make_nullable_if_needed(expr, field, input.schema())
+                    })
+                    .collect::<PlanResult<Vec<_>>>()?;
+                if matches.is_empty() {
+                    Err(PlanError::invalid(format!(
+                        "column not found for INSERT: {name}"
+                    )))
+                } else {
+                    matches
+                        .one()
+                        .map_err(|_| PlanError::invalid(format!("ambiguous column: {name}")))
+                        .map(|expr| expr.alias(name))
+                }
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
+    }
+
     /// Fast path for tables without column-level expressions (no generated columns,
     /// no defaults, no identity). Pure schema coercion with alias/cast.
     fn rewrite_standard_write_input(
@@ -3439,7 +3505,12 @@ impl PlanResolver<'_> {
                     .into_iter()
                     .zip(table_schema.fields().iter())
                     .map(|(column, field)| {
-                        let expr = self.cast_to_column(col(column), field, input.schema())?;
+                        let expr = self.cast_to_column_with_mode(
+                            col(column),
+                            field,
+                            input.schema(),
+                            true,
+                        )?;
                         Ok(Self::make_nullable_if_needed(expr, field, input.schema())?
                             .alias(field.name()))
                     })
@@ -3447,42 +3518,9 @@ impl PlanResolver<'_> {
                 Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
             }
             WriteColumnMatch::ByName => {
-                let expr = table_schema
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        let name = field.name();
-                        let matches = input
-                            .schema()
-                            .fields()
-                            .iter()
-                            .filter(|f| f.name().eq_ignore_ascii_case(name))
-                            .map(|f| {
-                                let expr = self.cast_to_column(
-                                    col(Column::from_name(f.name())),
-                                    field,
-                                    input.schema(),
-                                )?;
-                                Self::make_nullable_if_needed(expr, field, input.schema())
-                            })
-                            .collect::<PlanResult<Vec<_>>>()?;
-                        if matches.is_empty() {
-                            Err(PlanError::invalid(format!(
-                                "column not found for INSERT: {name}"
-                            )))
-                        } else {
-                            matches
-                                .one()
-                                .map_err(|_| {
-                                    PlanError::invalid(format!("ambiguous column: {name}"))
-                                })
-                                .map(|expr| expr.alias(name))
-                        }
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
-                Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
+                self.rewrite_standard_write_input_by_name(input, &table_schema, false)
             }
-            WriteColumnMatch::ByColumns { columns } => {
+            WriteColumnMatch::ByColumns { columns, by_name } => {
                 if input.schema().fields().len() != columns.len() {
                     return Err(PlanError::invalid(format!(
                         "input schema for INSERT has {} fields, but {} columns are specified",
@@ -3498,7 +3536,7 @@ impl PlanResolver<'_> {
                     .map(|(column, name)| col(column).alias(name))
                     .collect::<Vec<_>>();
                 let plan = LogicalPlanBuilder::new(input).project(expr)?.build()?;
-                self.rewrite_standard_write_input(plan, WriteColumnMatch::ByName, info)
+                self.rewrite_standard_write_input_by_name(plan, &table_schema, !by_name)
             }
         }
     }
@@ -3557,14 +3595,19 @@ impl PlanResolver<'_> {
         // Cast each expression to the target column type so that generation expressions
         // are resolved against correctly-typed values (e.g. INT -> BIGINT, string ->
         // timestamp) and the mismatch check compares type-compatible values.
+        let allow_positional_struct_cast = column_match.allows_positional_struct_cast();
         let mut intermediate_aliases: Vec<Expr> = Vec::new();
         for (idx, provided) in provided_by_input.iter().enumerate() {
             let col = &info.columns[idx];
             if col.generated_always_as.is_some() {
                 if let Some(user_expr) = provided {
                     let check_id = state.register_hidden_field_name(format!("{}__user", col.name));
-                    let cast_expr =
-                        self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
+                    let cast_expr = self.cast_to_column_with_mode(
+                        user_expr.clone(),
+                        &col.field(),
+                        input.schema(),
+                        allow_positional_struct_cast,
+                    )?;
                     intermediate_aliases.push(cast_expr.alias(check_id.clone()));
                     gen_check_field_ids[idx] = Some(check_id);
                 }
@@ -3578,8 +3621,12 @@ impl PlanResolver<'_> {
                             col.name
                         )));
                     }
-                    let cast_expr =
-                        self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
+                    let cast_expr = self.cast_to_column_with_mode(
+                        user_expr.clone(),
+                        &col.field(),
+                        input.schema(),
+                        allow_positional_struct_cast,
+                    )?;
                     intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
                 }
                 continue;
@@ -3594,7 +3641,12 @@ impl PlanResolver<'_> {
                     col.name
                 )));
             };
-            let cast_expr = self.cast_to_column(input_expr, &col.field(), input.schema())?;
+            let cast_expr = self.cast_to_column_with_mode(
+                input_expr,
+                &col.field(),
+                input.schema(),
+                provided.is_some() && allow_positional_struct_cast,
+            )?;
             intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
         }
         let intermediate = LogicalPlanBuilder::new(input)
@@ -3865,7 +3917,7 @@ impl PlanResolver<'_> {
                     }
                 }
             }
-            WriteColumnMatch::ByColumns { columns } => {
+            WriteColumnMatch::ByColumns { columns, .. } => {
                 if columns.len() != input_field_count {
                     return Err(PlanError::invalid(format!(
                         "input schema for INSERT has {input_field_count} fields, but {} columns are specified",

@@ -19,12 +19,14 @@ use datafusion_functions::core::get_field;
 use sail_common::spec;
 use sail_common_datafusion::data_type::{
     has_unique_field_names, list_element_field, logical_values_nullable,
-    struct_names_same_unique_set, unwrap_dictionary_and_ree,
+    normalize_map_entries_nullability, struct_names_same_unique_set, unpacked_values_nullable,
+    unwrap_dictionary_and_ree, unwrap_encoded_field,
 };
 use sail_common_datafusion::metadata::{
-    TYPE_METADATA_KEYS, cast_output_nullable, cast_with_type_metadata, coerce_nested_type,
-    coerced_type_field, explicit_cast_target_field, field_time_precision,
-    fields_have_same_logical_type, overlay_type_metadata, sync_top_level_type_metadata,
+    SPARK_TIME_PRECISION_METADATA_KEY, TYPE_METADATA_KEYS, cast_output_nullable,
+    cast_with_type_metadata, coerce_nested_type, coerced_type_field, data_type_contains_ree_time,
+    explicit_cast_target_field, field_time_precision, fields_have_same_logical_type,
+    overlay_type_metadata, sync_top_level_type_metadata,
 };
 use sail_common_datafusion::schema::is_opaque_storage_field;
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
@@ -251,7 +253,7 @@ impl PlanResolver<'_> {
                     (left, right)
                 };
                 let (left, right, union_fields) =
-                    self.coerce_set_operation_inputs(left, right, true)?;
+                    self.coerce_set_operation_inputs(left, right, true, by_name)?;
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -293,7 +295,8 @@ impl PlanResolver<'_> {
                         "`EXCEPT ALL` must have the same number of columns. Left has {left_len} columns, right has {right_len} columns."
                     )));
                 }
-                let (left, right, _) = self.coerce_set_operation_inputs(left, right, false)?;
+                let (left, right, _) =
+                    self.coerce_set_operation_inputs(left, right, false, false)?;
 
                 let mut join_keys = left
                     .schema()
@@ -396,15 +399,21 @@ impl PlanResolver<'_> {
         left: LogicalPlan,
         right: LogicalPlan,
         is_union: bool,
+        by_name: bool,
     ) -> PlanResult<(LogicalPlan, LogicalPlan, Vec<Field>)> {
+        let pre_ts_left_fields = left.schema().fields().clone();
+        let pre_ts_right_fields = right.schema().fields().clone();
         let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
         let timezone = self.config.session_timezone_label();
-        let (fields, positional_renames): (Vec<Field>, Vec<bool>) =
-            left.schema()
-                .fields()
-                .iter()
-                .zip(right.schema().fields())
-                .map(|(left_field, right_field)| {
+        let allow_positional_struct_union = is_union && !by_name;
+        let (fields, positional_renames): (Vec<Field>, Vec<bool>) = left
+            .schema()
+            .fields()
+            .iter()
+            .zip(right.schema().fields())
+            .zip(pre_ts_left_fields.iter().zip(pre_ts_right_fields.iter()))
+            .map(
+                |((left_field, right_field), (pre_left_field, pre_right_field))| {
                     let (raw_data_type, positional_rename) = match set_operation_coercion(
                         left_field.data_type(),
                         right_field.data_type(),
@@ -412,15 +421,20 @@ impl PlanResolver<'_> {
                         &timezone,
                     ) {
                         Some(dt) => (dt, false),
-                        None if is_union => (
-                            merge_structurally_equal_union_type(left_field, right_field)
-                                .ok_or_else(|| {
-                                    PlanError::analysis(format!(
-                                        "incompatible set operation types: {} and {}",
-                                        left_field.data_type(),
-                                        right_field.data_type()
-                                    ))
-                                })?,
+                        None if allow_positional_struct_union => (
+                            merge_structurally_equal_union_type(
+                                pre_left_field,
+                                pre_right_field,
+                                self.config.ansi_mode,
+                                &timezone,
+                            )
+                            .ok_or_else(|| {
+                                PlanError::analysis(format!(
+                                    "incompatible set operation types: {} and {}",
+                                    pre_left_field.data_type(),
+                                    pre_right_field.data_type()
+                                ))
+                            })?,
                             true,
                         ),
                         None => {
@@ -449,10 +463,11 @@ impl PlanResolver<'_> {
                         overlay_type_metadata(&preserved, &coerced),
                         positional_rename,
                     ))
-                })
-                .collect::<PlanResult<Vec<_>>>()?
-                .into_iter()
-                .unzip();
+                },
+            )
+            .collect::<PlanResult<Vec<_>>>()?
+            .into_iter()
+            .unzip();
 
         struct RewrittenBranchColumn {
             column: Column,
@@ -877,74 +892,124 @@ fn fields_have_identical_type_metadata(left: &Field, right: &Field) -> bool {
     field_time_precision(left) == field_time_precision(right)
         && TYPE_METADATA_KEYS
             .iter()
+            .filter(|&&key| key != SPARK_TIME_PRECISION_METADATA_KEY)
             .all(|&key| left.metadata().get(key) == right.metadata().get(key))
 }
 
 /// Spark's `Union` accepts structurally equal types (`DataType.equalsStructurally(l, r,
 /// ignoreNullability = true)`) even when nested struct field names differ, preserving the left
 /// branch's field names and merging nullability (`l.is_nullable() || r.is_nullable()`).
-fn merge_structurally_equal_union_field(left: &Field, right: &Field) -> Option<Field> {
-    if !fields_have_identical_type_metadata(left, right) {
+/// Logically equivalent Arrow physical encodings (e.g. `Dictionary`/`RunEndEncoded`,
+/// `List`/`LargeList`/`ListView`/`LargeListView`, `Utf8`/`LargeUtf8`/`Utf8View`,
+/// `Binary`/`LargeBinary`/`BinaryView`, and `Timestamp(u, Some(_))` with identical units)
+/// are unified without widening distinct logical types.
+fn merge_structurally_equal_union_field(
+    left: &Field,
+    right: &Field,
+    ansi_mode: bool,
+    timezone: &str,
+) -> Option<Field> {
+    let left_unwrapped = unwrap_encoded_field(left);
+    let right_unwrapped = unwrap_encoded_field(right);
+    if !fields_have_identical_type_metadata(&left_unwrapped, &right_unwrapped) {
         return None;
     }
-    let merged_dt = merge_structurally_equal_union_type(left, right)?;
-    Some(
+    let merged_dt = merge_structurally_equal_union_type(left, right, ansi_mode, timezone)?;
+    let unpacked_nullable = !matches!(
+        merged_dt,
+        DataType::Dictionary(..) | DataType::RunEndEncoded(..)
+    ) && (unpacked_values_nullable(left.data_type())
+        || unpacked_values_nullable(right.data_type()));
+    let base_field = if matches!(merged_dt, DataType::RunEndEncoded(..)) {
         left.clone()
+    } else {
+        left_unwrapped
+    };
+    Some(
+        base_field
             .with_data_type(merged_dt)
-            .with_nullable(left.is_nullable() || right.is_nullable()),
+            .with_nullable(left.is_nullable() || right.is_nullable() || unpacked_nullable),
     )
 }
 
-fn merge_structurally_equal_union_type(left: &Field, right: &Field) -> Option<DataType> {
-    if !fields_have_identical_type_metadata(left, right) {
+fn merge_structurally_equal_union_type(
+    left: &Field,
+    right: &Field,
+    ansi_mode: bool,
+    timezone: &str,
+) -> Option<DataType> {
+    let left_unwrapped = unwrap_encoded_field(left);
+    let right_unwrapped = unwrap_encoded_field(right);
+    if !fields_have_identical_type_metadata(&left_unwrapped, &right_unwrapped) {
         return None;
     }
     match (left.data_type(), right.data_type()) {
+        (l, r) if l == r && !data_type_contains_ree_time(l) => Some(l.clone()),
+        (DataType::Dictionary(..) | DataType::RunEndEncoded(..), _)
+        | (_, DataType::Dictionary(..) | DataType::RunEndEncoded(..)) => {
+            merge_structurally_equal_union_type(
+                &left_unwrapped,
+                &right_unwrapped,
+                ansi_mode,
+                timezone,
+            )
+        }
         (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => {
             let fields = lf
                 .iter()
                 .zip(rf.iter())
-                .map(|(l, r)| merge_structurally_equal_union_field(l, r).map(Arc::new))
+                .map(|(l, r)| {
+                    merge_structurally_equal_union_field(l, r, ansi_mode, timezone).map(Arc::new)
+                })
                 .collect::<Option<Vec<_>>>()?;
             Some(DataType::Struct(fields.into()))
         }
-        (DataType::List(l), DataType::List(r)) => Some(DataType::List(Arc::new(
-            merge_structurally_equal_union_field(l, r)?,
-        ))),
-        (DataType::LargeList(l), DataType::LargeList(r)) => Some(DataType::LargeList(Arc::new(
-            merge_structurally_equal_union_field(l, r)?,
-        ))),
         (DataType::FixedSizeList(l, l_len), DataType::FixedSizeList(r, r_len))
             if l_len == r_len =>
         {
             Some(DataType::FixedSizeList(
-                Arc::new(merge_structurally_equal_union_field(l, r)?),
+                Arc::new(merge_structurally_equal_union_field(
+                    l, r, ansi_mode, timezone,
+                )?),
                 *l_len,
             ))
         }
         (DataType::ListView(l), DataType::ListView(r)) => Some(DataType::ListView(Arc::new(
-            merge_structurally_equal_union_field(l, r)?,
+            merge_structurally_equal_union_field(l, r, ansi_mode, timezone)?,
         ))),
-        (DataType::LargeListView(l), DataType::LargeListView(r)) => Some(DataType::LargeListView(
-            Arc::new(merge_structurally_equal_union_field(l, r)?),
-        )),
-        (DataType::Map(l, l_sorted), DataType::Map(r, r_sorted)) => Some(DataType::Map(
-            Arc::new(merge_structurally_equal_union_field(l, r)?),
-            *l_sorted && *r_sorted,
-        )),
-        (DataType::Dictionary(lk, lv), DataType::Dictionary(rk, rv)) if lk == rk => {
-            let lf = Field::new("", lv.as_ref().clone(), left.is_nullable());
-            let rf = Field::new("", rv.as_ref().clone(), right.is_nullable());
-            Some(DataType::Dictionary(
-                lk.clone(),
-                Box::new(merge_structurally_equal_union_type(&lf, &rf)?),
-            ))
+        (DataType::LargeListView(l), DataType::LargeListView(r)) => {
+            Some(DataType::LargeListView(Arc::new(
+                merge_structurally_equal_union_field(l, r, ansi_mode, timezone)?,
+            )))
         }
-        (DataType::RunEndEncoded(lre, lv), DataType::RunEndEncoded(rre, rv)) if lre == rre => {
-            Some(DataType::RunEndEncoded(
-                Arc::clone(lre),
-                Arc::new(merge_structurally_equal_union_field(lv, rv)?),
-            ))
+        (l_dt, r_dt)
+            if let (Some(l), Some(r)) = (list_element_field(l_dt), list_element_field(r_dt)) =>
+        {
+            let elem = Arc::new(merge_structurally_equal_union_field(
+                l, r, ansi_mode, timezone,
+            )?);
+            if matches!(l_dt, DataType::LargeList(_) | DataType::LargeListView(_))
+                || matches!(r_dt, DataType::LargeList(_) | DataType::LargeListView(_))
+            {
+                Some(DataType::LargeList(elem))
+            } else {
+                Some(DataType::List(elem))
+            }
+        }
+        (DataType::Map(l, l_sorted), DataType::Map(r, r_sorted)) => {
+            let key_nullable = match (l.data_type(), r.data_type()) {
+                (DataType::Struct(lkv), DataType::Struct(rkv))
+                    if let ([lk, _], [rk, _]) = (lkv.as_ref(), rkv.as_ref()) =>
+                {
+                    lk.is_nullable() || rk.is_nullable()
+                }
+                _ => false,
+            };
+            let entries = normalize_map_entries_nullability(
+                merge_structurally_equal_union_field(l, r, ansi_mode, timezone)?,
+                key_nullable,
+            );
+            Some(DataType::Map(Arc::new(entries), *l_sorted && *r_sorted))
         }
         (DataType::Union(lf, lm), DataType::Union(rf, rm))
             if lm == rm
@@ -958,12 +1023,24 @@ fn merge_structurally_equal_union_type(left: &Field, right: &Field) -> Option<Da
             let mut fields = Vec::with_capacity(lf.len());
             for ((lid, l), (_, r)) in lf.iter().zip(rf.iter()) {
                 ids.push(lid);
-                fields.push(Arc::new(merge_structurally_equal_union_field(l, r)?));
+                fields.push(Arc::new(merge_structurally_equal_union_field(
+                    l, r, ansi_mode, timezone,
+                )?));
             }
             let uf = UnionFields::try_new(ids, fields).ok()?;
             Some(DataType::Union(uf, *lm))
         }
-        (l, r) if l == r => Some(l.clone()),
+        (
+            l @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
+            r @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
+        )
+        | (
+            l @ (DataType::Binary | DataType::LargeBinary | DataType::BinaryView),
+            r @ (DataType::Binary | DataType::LargeBinary | DataType::BinaryView),
+        ) => set_operation_coercion(l, r, ansi_mode, timezone),
+        (DataType::Timestamp(lu, Some(_)), DataType::Timestamp(ru, Some(_))) if lu == ru => {
+            set_operation_coercion(left.data_type(), right.data_type(), ansi_mode, timezone)
+        }
         _ => None,
     }
 }

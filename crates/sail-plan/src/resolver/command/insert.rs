@@ -133,7 +133,10 @@ impl PlanResolver<'_> {
             }
             InsertMode::InsertByColumns { columns, overwrite } => (
                 Self::insert_write_mode(overwrite),
-                WriteColumnMatch::ByColumns { columns },
+                WriteColumnMatch::ByColumns {
+                    columns,
+                    by_name: false,
+                },
             ),
             InsertMode::ReplaceOn {
                 condition,
@@ -443,6 +446,7 @@ impl PlanResolver<'_> {
         values: &BTreeMap<String, ScalarValue>,
     ) -> PlanResult<(LogicalPlan, WriteColumnMatch)> {
         let input_columns = input.schema().columns();
+        let by_name = !column_match.allows_positional_struct_cast();
         let mut columns: Vec<spec::Identifier> = match &column_match {
             WriteColumnMatch::ByPosition => {
                 let remaining = info
@@ -459,7 +463,7 @@ impl PlanResolver<'_> {
                 .iter()
                 .map(|c| c.name.clone().into())
                 .collect(),
-            WriteColumnMatch::ByColumns { columns } => columns.clone(),
+            WriteColumnMatch::ByColumns { columns, .. } => columns.clone(),
         };
         if columns.len() != input_columns.len() {
             return Err(PlanError::analysis(format!(
@@ -497,7 +501,7 @@ impl PlanResolver<'_> {
         let input = LogicalPlanBuilder::new(input)
             .project(projection)?
             .build()?;
-        Ok((input, WriteColumnMatch::ByColumns { columns }))
+        Ok((input, WriteColumnMatch::ByColumns { columns, by_name }))
     }
 
     pub(super) fn static_partition_predicate(

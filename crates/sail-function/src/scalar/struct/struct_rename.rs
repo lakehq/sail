@@ -870,6 +870,77 @@ pub fn cast_struct_positionally_to_field(
     )
 }
 
+fn all_nested_structs_positionally_compatible(from: &DataType, to: &DataType) -> bool {
+    match (
+        unwrap_dictionary_and_ree(from),
+        unwrap_dictionary_and_ree(to),
+    ) {
+        (DataType::Null, _) => true,
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(fa, fb)| {
+                    all_nested_structs_positionally_compatible(fa.data_type(), fb.data_type())
+                })
+        }
+        (DataType::Struct(_), _) | (_, DataType::Struct(_)) => false,
+        (from_list, to_list)
+            if let (Some(a), Some(b)) =
+                (list_element_field(from_list), list_element_field(to_list)) =>
+        {
+            all_nested_structs_positionally_compatible(a.data_type(), b.data_type())
+        }
+        (from_list, to_list)
+            if list_element_field(from_list).is_some() || list_element_field(to_list).is_some() =>
+        {
+            false
+        }
+        (DataType::Map(a, _), DataType::Map(b, _)) => {
+            if let (DataType::Struct(akv), DataType::Struct(bkv)) = (a.data_type(), b.data_type())
+                && let ([ak, av], [bk, bv]) = (akv.as_ref(), bkv.as_ref())
+            {
+                all_nested_structs_positionally_compatible(ak.data_type(), bk.data_type())
+                    && all_nested_structs_positionally_compatible(av.data_type(), bv.data_type())
+            } else {
+                all_nested_structs_positionally_compatible(a.data_type(), b.data_type())
+            }
+        }
+        (DataType::Map(..), _) | (_, DataType::Map(..)) => false,
+        (DataType::Union(a, am), DataType::Union(b, bm)) => {
+            am == bm
+                && a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|((tid_a, fa), (tid_b, fb))| {
+                    tid_a == tid_b
+                        && all_nested_structs_positionally_compatible(
+                            fa.data_type(),
+                            fb.data_type(),
+                        )
+                })
+        }
+        (DataType::Union(..), _) | (_, DataType::Union(..)) => false,
+        _ => true,
+    }
+}
+
+/// Returns whether `from` can be cast to `to` via [`cast_struct_positionally`] (requiring both
+/// sides to contain a struct, matching container kinds and equal struct arities at every nesting
+/// level, and Arrow-castable types after positional renaming).
+pub fn can_cast_struct_positionally(from: &DataType, to: &DataType) -> bool {
+    if !data_type_contains_struct(from) || !data_type_contains_struct(to) {
+        return false;
+    }
+    if !all_nested_structs_positionally_compatible(from, to) {
+        return false;
+    }
+    let unique_to = unique_struct_field_names(to);
+    let renamed_type = build_rename_target_type_with_mode(
+        from,
+        &unique_to,
+        &unique_to,
+        StructCastMode::Positional,
+    );
+    can_cast_types(&renamed_type, &unique_to)
+}
+
 /// Returns whether `from` can be coerced to `to` via [`cast_struct_for_coercion`] (requiring
 /// matching struct field names — aligned or same unique set — and Arrow-castable child types).
 pub fn can_cast_struct_for_coercion(from: &DataType, to: &DataType) -> bool {

@@ -7477,3 +7477,43 @@ def test_greatest_least_struct_time_field_names(spark):
         "{01:02:03.12}",
         "struct<a:time(6)>",
     )
+
+
+def test_positional_struct_time_insert_and_union_boundaries(spark):
+    table = "t_struct_time_boundaries_9c"
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    try:
+        spark.sql(f"CREATE TABLE {table} (id INT, s STRUCT<a: TIME(2)>) USING parquet")
+        with pytest.raises(Exception):  # noqa: B017, PT011
+            spark.sql(f"INSERT INTO {table} BY NAME SELECT 1 AS id, named_struct('x', TIME '01:02:03.456789') AS s")
+        spark.sql(f"INSERT INTO {table} (s, id) SELECT named_struct('x', TIME '01:02:03.456789'), 1")
+        assert [
+            tuple(r)
+            for r in spark.sql(f"SELECT id, typeof(s), CAST(s AS STRING) FROM {table}").collect()  # noqa: S608
+        ] == [(1, "struct<a:time(2)>", "{01:02:03.45}")]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        spark.sql(
+            """
+            SELECT named_struct('a', CAST(TIME '01:02:03.12' AS TIME(2))) AS s
+            UNION ALL
+            SELECT named_struct('x', TIME '01:02:03.123456') AS s
+            """
+        ).collect()
+    assert sorted(
+        tuple(r)
+        for r in spark.sql(
+            """
+            SELECT CAST(s AS STRING), typeof(s) FROM (
+                SELECT named_struct('a', CAST(TIME '01:02:03.12' AS TIME(2))) AS s
+                UNION ALL
+                SELECT named_struct('x', CAST(TIME '04:05:06.78' AS TIME(2))) AS s
+            )
+            """
+        ).collect()
+    ) == [
+        ("{01:02:03.12}", "struct<a:time(2)>"),
+        ("{04:05:06.78}", "struct<a:time(2)>"),
+    ]
