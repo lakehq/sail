@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion_expr::LogicalPlan;
-pub use sail_common::spec::{ColumnChange, CreateTableMode};
+use sail_common::table::SnapshotReferenceOperation;
+pub use sail_common::table::{ColumnChange, CreateTableMode};
 use sail_common_datafusion::catalog::delta::DeltaProtocolInfo;
 pub use sail_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    TemporaryViewSource, ViewResolutionContext,
+    TemporaryViewPlan, TemporaryViewSource, ViewResolutionContext,
 };
 use serde::{Deserialize, Serialize};
 
@@ -190,6 +189,44 @@ pub struct CreateTableColumnOptions {
     pub identity: Option<CatalogTableColumnIdentity>,
 }
 
+/// Preserve column features in the serializable metadata of a staged replacement.
+pub fn pack_replacement_columns(
+    columns: Vec<CreateTableColumnOptions>,
+) -> Vec<(String, DataType, bool, BTreeMap<String, String>)> {
+    use sail_common_datafusion::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
+    columns
+        .into_iter()
+        .map(|mut column| {
+            if let Some(comment) = column.comment {
+                column.metadata.entry("comment".into()).or_insert(comment);
+            }
+            if let Some(default) = column.default {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::CurrentDefault.as_str().into())
+                    .or_insert(default);
+            }
+            if let Some(expr) = column.generated_always_as {
+                column
+                    .metadata
+                    .entry(ColumnFeatureKey::GenerationExpression.as_str().into())
+                    .or_insert(expr);
+            }
+            if let Some(identity) = &column.identity {
+                for (k, v) in ColumnFeaturesBuilder::new().with_identity(identity).build() {
+                    column.metadata.entry(k).or_insert(v);
+                }
+            }
+            (
+                column.name,
+                column.data_type,
+                column.nullable,
+                column.metadata,
+            )
+        })
+        .collect()
+}
+
 impl From<&Field> for CreateTableColumnOptions {
     fn from(field: &Field) -> Self {
         let features = sail_common_datafusion::column_features::ColumnFeatures::from_field(field);
@@ -250,6 +287,9 @@ pub struct CreateViewOptions {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CreateViewColumnOptions {
+    /// Arrow field metadata, including logical type identity.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,
     pub data_type: DataType,
     pub nullable: bool,
@@ -257,7 +297,7 @@ pub struct CreateViewColumnOptions {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
-pub struct CreateTemporaryViewOptions<I = Arc<LogicalPlan>> {
+pub struct CreateTemporaryViewOptions<I = TemporaryViewPlan> {
     pub input: I,
     pub columns: Vec<CreateTemporaryViewColumnOptions>,
     pub if_not_exists: bool,
@@ -287,7 +327,7 @@ pub struct DropTemporaryViewOptions {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum AlterTableOptions {
     AlterSnapshotReference {
-        operation: sail_common::spec::SnapshotReferenceOperation,
+        operation: SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<Vec<String>>,
@@ -315,7 +355,7 @@ pub enum AlterTableOptions {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<sail_common::spec::ColumnChange<DataType>>,
+        changes: Vec<ColumnChange<DataType>>,
         #[serde(default)]
         case_sensitive: bool,
     },

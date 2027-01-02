@@ -3,16 +3,19 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, PrimitiveArray};
-use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray};
+use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
 use datafusion::arrow::compute::CastOptions;
 use datafusion::arrow::datatypes::{
-    ArrowTimestampType, DataType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType,
+    ArrowTimestampType, DataType, Date32Type, Date64Type, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result};
-use sail_common::datetime::calendar::{offset_ticks_i64, unit_rank};
+use sail_common::datetime::calendar::{
+    MICROS_PER_DAY, MICROS_PER_MILLI, MICROS_PER_SECOND, MILLIS_PER_DAY, NANOS_PER_MICRO,
+    offset_ticks_i64, ticks_per_day, unit_rank,
+};
 use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 
 use crate::array::container_walk::{
@@ -308,5 +311,190 @@ pub fn cast_timestamp_array_tz_and_unit_masked(
         } else {
             cast_with_options_euclid(&shifted, target_type, &cast_options)
         }
+    }
+}
+
+fn map_date_to_timestamp<S: ArrowPrimitiveType, T: ArrowTimestampType>(
+    source: &ArrayRef,
+    to_tz: Option<Arc<str>>,
+    null_on_overflow: bool,
+    active_mask: Option<&NullBuffer>,
+    f: impl Fn(S::Native) -> Option<i64>,
+) -> Result<ArrayRef> {
+    let prim = source.as_primitive_opt::<S>().ok_or_else(|| {
+        DataFusionError::Internal(format!("Failed to downcast {}", source.data_type()))
+    })?;
+    let masked_storage;
+    let (effective, applied_mask) = if let Some(mask) = active_mask.filter(|m| m.null_count() > 0) {
+        if mask.len() != prim.len() {
+            return Err(DataFusionError::Internal(format!(
+                "Active mask length {} != array length {}",
+                mask.len(),
+                prim.len()
+            )));
+        }
+        masked_storage = PrimitiveArray::<S>::new(
+            prim.values().clone(),
+            NullBuffer::union(Some(mask), prim.nulls()),
+        );
+        (&masked_storage, Some(mask))
+    } else {
+        (prim, None)
+    };
+
+    let converted = if effective.is_empty() || effective.null_count() == effective.len() {
+        PrimitiveArray::<T>::new(
+            ScalarBuffer::from(vec![0i64; prim.len()]),
+            effective.nulls().cloned(),
+        )
+    } else if null_on_overflow {
+        effective.unary_opt::<_, T>(f)
+    } else {
+        effective
+            .try_unary::<_, T, _>(|v| {
+                f(v).ok_or_else(|| {
+                    ArrowError::ArithmeticOverflow(
+                        "[DATETIME_OVERFLOW] Datetime operation overflow: date to timestamp conversion; long overflow."
+                            .to_string(),
+                    )
+                })
+            })
+            .map_err(|_| {
+                DataFusionError::Execution(
+                    "[DATETIME_OVERFLOW] Datetime operation overflow: date to timestamp conversion; long overflow."
+                        .to_string(),
+                )
+            })?
+    };
+
+    let restored = match applied_mask {
+        Some(mask) => PrimitiveArray::<T>::new(
+            converted.values().clone(),
+            restore_nulls_after_mask(prim.nulls(), converted.nulls(), mask, prim.len()),
+        ),
+        None => converted,
+    };
+    Ok(Arc::new(restored.with_timezone_opt(to_tz)))
+}
+
+fn date64_days_to_utc_ticks(
+    days_i64: i64,
+    to_unit: TimeUnit,
+    spark_timezone: SparkTimeZone,
+    span_cache: &Cell<Option<LocalSafeSpan>>,
+) -> Option<i64> {
+    if let Ok(days_i32) = i32::try_from(days_i64) {
+        let prev = span_cache.get();
+        let mut span = prev;
+        let out = spark_timezone.days_to_utc_ticks_with_span(days_i32, to_unit, &mut span);
+        if span.map(|s| s.start_local_micros) != prev.map(|s| s.start_local_micros) {
+            span_cache.set(span);
+        }
+        return out;
+    }
+    if let Some(local_ticks) = days_i64.checked_mul(ticks_per_day(to_unit)) {
+        let prev = span_cache.get();
+        let mut span = prev;
+        let out = spark_timezone.local_to_utc_ticks_with_span(local_ticks, to_unit, &mut span);
+        if span.map(|s| s.start_local_micros) != prev.map(|s| s.start_local_micros) {
+            span_cache.set(span);
+        }
+        return out;
+    }
+    let local_us = i128::from(days_i64).checked_mul(i128::from(MICROS_PER_DAY))?;
+    let utc_us = spark_timezone.local_to_utc_micros_wide_i128(local_us, None, true)?;
+    let out = match to_unit {
+        TimeUnit::Second => utc_us.div_euclid(i128::from(MICROS_PER_SECOND)),
+        TimeUnit::Millisecond => utc_us.div_euclid(i128::from(MICROS_PER_MILLI)),
+        TimeUnit::Microsecond => utc_us,
+        TimeUnit::Nanosecond => utc_us.checked_mul(i128::from(NANOS_PER_MICRO))?,
+    };
+    i64::try_from(out).ok()
+}
+
+/// Converts a `Date32` or `Date64` array to `DataType::Timestamp(to_unit, to_tz)`, using
+/// `SparkTimeZone::days_to_utc_ticks_with_span` (`at_start_of_day = true`, matching Java
+/// `LocalDate.atStartOfDay(ZoneId)` on midnight DST spring-forward gaps) when `to_tz.is_some()`.
+pub fn cast_date_to_timestamp_masked(
+    source: &ArrayRef,
+    to_unit: TimeUnit,
+    to_tz: Option<Arc<str>>,
+    spark_timezone: SparkTimeZone,
+    null_on_overflow: bool,
+    active_mask: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    let day_ticks = ticks_per_day(to_unit);
+    let is_ltz = to_tz.is_some();
+
+    macro_rules! dispatch_unit {
+        ($src_ty:ty, $convert_fn:expr) => {
+            match to_unit {
+                TimeUnit::Second => map_date_to_timestamp::<$src_ty, TimestampSecondType>(
+                    source,
+                    to_tz,
+                    null_on_overflow,
+                    active_mask,
+                    $convert_fn,
+                ),
+                TimeUnit::Millisecond => {
+                    map_date_to_timestamp::<$src_ty, TimestampMillisecondType>(
+                        source,
+                        to_tz,
+                        null_on_overflow,
+                        active_mask,
+                        $convert_fn,
+                    )
+                }
+                TimeUnit::Microsecond => {
+                    map_date_to_timestamp::<$src_ty, TimestampMicrosecondType>(
+                        source,
+                        to_tz,
+                        null_on_overflow,
+                        active_mask,
+                        $convert_fn,
+                    )
+                }
+                TimeUnit::Nanosecond => map_date_to_timestamp::<$src_ty, TimestampNanosecondType>(
+                    source,
+                    to_tz,
+                    null_on_overflow,
+                    active_mask,
+                    $convert_fn,
+                ),
+            }
+        };
+    }
+
+    match source.data_type() {
+        DataType::Date32 => {
+            let cache = Cell::new(None::<LocalSafeSpan>);
+            dispatch_unit!(Date32Type, |days: i32| {
+                if !is_ltz {
+                    i64::from(days).checked_mul(day_ticks)
+                } else {
+                    let prev = cache.get();
+                    let mut span = prev;
+                    let out = spark_timezone.days_to_utc_ticks_with_span(days, to_unit, &mut span);
+                    if span.map(|s| s.start_local_micros) != prev.map(|s| s.start_local_micros) {
+                        cache.set(span);
+                    }
+                    out
+                }
+            })
+        }
+        DataType::Date64 => {
+            let cache = Cell::new(None::<LocalSafeSpan>);
+            dispatch_unit!(Date64Type, |ms: i64| {
+                let days_i64 = ms.div_euclid(MILLIS_PER_DAY);
+                if !is_ltz {
+                    days_i64.checked_mul(day_ticks)
+                } else {
+                    date64_days_to_utc_ticks(days_i64, to_unit, spark_timezone, &cache)
+                }
+            })
+        }
+        other => Err(DataFusionError::Internal(format!(
+            "Expected Date32 or Date64 source for date-to-timestamp cast, got {other}"
+        ))),
     }
 }

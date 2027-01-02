@@ -20,15 +20,6 @@ use crate::correlation_cast::same_properties;
 /// Specialize execution after aggregate combination and native predicate pushdown.
 pub(crate) fn specialize(
     plan: Arc<dyn ExecutionPlan>,
-    config: &ConfigOptions,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let config = Arc::new(config.clone());
-    plan.transform_up(|plan| rewrite_plan(plan, &config))
-        .map(|result| result.data)
-}
-
-fn rewrite_plan(
-    plan: Arc<dyn ExecutionPlan>,
     config: &Arc<ConfigOptions>,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let result: Arc<dyn ExecutionPlan> = if let Some(projection) =
@@ -245,7 +236,7 @@ mod tests {
                 vec![ProjectionExpr::new(Arc::clone(&original), "value")],
                 input,
             )?);
-            let result = specialize(Arc::clone(&plan), &ConfigOptions::default())?;
+            let result = specialize(Arc::clone(&plan), &Arc::default())?.data;
             assert_eq!(plan.schema(), result.schema());
             let Some(projection) = result.downcast_ref::<ProjectionExec>() else {
                 return internal_err!("expected projection");
@@ -291,7 +282,7 @@ mod tests {
             .apply_projection(Some(vec![0]))?
             .build()?;
         let plan: Arc<dyn ExecutionPlan> = Arc::new(filter);
-        let result = specialize(Arc::clone(&plan), &ConfigOptions::default())?;
+        let result = specialize(Arc::clone(&plan), &Arc::default())?.data;
         let Some(filter) = result.downcast_ref::<FilterExec>() else {
             return internal_err!("expected filter");
         };
@@ -335,7 +326,7 @@ mod tests {
             input,
             schema,
         )?);
-        let result = specialize(Arc::clone(&plan), &ConfigOptions::default())?;
+        let result = specialize(Arc::clone(&plan), &Arc::default())?.data;
         let Some(aggregate) = result.downcast_ref::<AggregateExec>() else {
             return internal_err!("expected aggregate");
         };
@@ -388,7 +379,7 @@ mod tests {
             vec![ProjectionExpr::new(Arc::clone(&original), "value")],
             input,
         )?);
-        let result = specialize(Arc::clone(&plan), &ConfigOptions::default())?;
+        let result = specialize(Arc::clone(&plan), &Arc::default())?.data;
         assert!(Arc::ptr_eq(&plan, &result));
         assert_eq!(result.schema().field(0).data_type(), &DataType::Float32);
         Ok(())

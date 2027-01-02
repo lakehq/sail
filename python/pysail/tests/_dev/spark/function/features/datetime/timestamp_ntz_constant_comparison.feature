@@ -44,6 +44,10 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
       INSERT INTO timestamp_ntz_constant_comparison VALUES (6, TIMESTAMP_NTZ '2020-06-14 19:00:00')
       """
 
+  # Intentional divergence from Spark's buggy UnwrapCastInBinaryComparison, which unwraps
+  # comparisons against spring-forward post-gap constants and drops gap row id = 1
+  # (2020-03-08 02:30:00 -> 03:30:00 PDT = 10:30:00Z).
+  @sail-only
   Scenario: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zone (America/Los_Angeles)
     Given config spark.sql.session.timeZone = America/Los_Angeles
     When query
@@ -67,7 +71,7 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
     Then query result ordered
       | id | equals | less_than | literal_left | in_list | between_constants | gap_equals | gap_less_than | overlap_equals | later_offset_equals | later_offset_less_than | explicit_cast |
       | 0  | false  | true      | false        | false   | true              | false      | true          | false          | false               | true                   | false         |
-      | 1  | false  | true      | false        | false   | true              | false      | true          | false          | false               | true                   | false         |
+      | 1  | false  | true      | false        | false   | false             | true       | false         | false          | false               | true                   | false         |
       | 2  | false  | true      | false        | false   | false             | true       | false         | false          | false               | true                   | false         |
       | 3  | false  | false     | true         | true    | false             | false      | false         | true           | false               | true                   | true          |
       | 4  | false  | false     | true         | false   | false             | false      | false         | false          | false               | false                  | false         |
@@ -164,6 +168,9 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
       | 5  | true   | false     | true         | true    | false             | false      | false         | false          | false               | true                   | false         |
       | 6  | false  | false     | true         | false   | false             | false      | false         | false          | false               | true                   | false         |
 
+  # Intentional divergence from Spark's buggy UnwrapCastInBinaryComparison on spring-forward gap
+  # row id = 1 (2020-03-08 02:30:00 -> 03:30:00 PDT = 10:30:00Z).
+  @sail-only
   Scenario: Filters compare TIMESTAMP_NTZ with TIMESTAMP constants in the session time zone (America/Los_Angeles)
     Given config spark.sql.session.timeZone = America/Los_Angeles
     When query
@@ -178,6 +185,7 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
       """
     Then query result ordered
       | predicate    | id |
+      | between      | 1  |
       | between      | 2  |
       | equals       | 5  |
       | in_list      | 3  |
@@ -187,7 +195,6 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
       | later_offset | 3  |
       | later_offset | 6  |
       | less_than    | 0  |
-      | less_than    | 1  |
 
   Scenario: Filters compare TIMESTAMP_NTZ with TIMESTAMP constants in the session time zone (Asia/Shanghai)
     Given config spark.sql.session.timeZone = Asia/Shanghai
@@ -270,6 +277,9 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
       | less_than    | 0  |
       | less_than    | 1  |
 
+  # Intentional divergence from Spark's buggy UnwrapCastInBinaryComparison on spring-forward gap
+  # row id = 1 (2020-03-08 02:30:00 -> 03:30:00 PDT = 10:30:00Z).
+  @sail-only
   Scenario: IN lists compare TIMESTAMP_NTZ with a DST-gap TIMESTAMP constant (America/Los_Angeles)
     Given config spark.sql.session.timeZone = America/Los_Angeles
     When query
@@ -284,13 +294,15 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
     Then query result ordered
       | id | in_one | or_equals |
       | 0  | false  | false     |
-      | 1  | false  | false     |
+      | 1  | true   | true      |
       | 2  | true   | true      |
       | 3  | false  | false     |
       | 4  | false  | false     |
       | 5  | false  | true      |
       | 6  | false  | false     |
 
+  # Intentional divergence from Spark's buggy UnwrapCastInBinaryComparison on spring-forward gap
+  # row id = 1 (2020-03-08 02:30:00 -> 03:30:00 PDT = 10:30:00Z).
   @sail-only
   Scenario: IN lists of TIMESTAMP constants match TIMESTAMP_NTZ values like OR of equalities (America/Los_Angeles)
     Given config spark.sql.session.timeZone = America/Los_Angeles
@@ -306,7 +318,7 @@ Feature: TIMESTAMP_NTZ compares with TIMESTAMP constants in the session time zon
     Then query result ordered
       | id | in_two | or_equals |
       | 0  | false  | false     |
-      | 1  | false  | false     |
+      | 1  | true   | true      |
       | 2  | true   | true      |
       | 3  | false  | false     |
       | 4  | false  | false     |

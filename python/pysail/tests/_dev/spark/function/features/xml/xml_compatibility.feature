@@ -61,11 +61,11 @@ Feature: XML functions follow Spark lexical names and XPath semantics
     Scenario: XML compatibility: String fields retain inner markup with lexical names
       When query
         """
-        SELECT from_xml('<r><a>x<p:b k="v"/>y &amp; z</a></r>', 'a STRING').a AS result
+        SELECT from_xml('<r><a>x<p:b k="v&quot;w"/>y &amp; z</a></r>', 'a STRING').a AS result
         """
       Then query result
-        | result                       |
-        | x<p:b k="v"></p:b>y & z      |
+        | result                         |
+        | x<p:b k="v"w"></p:b>y & z      |
 
     Scenario: XML compatibility: Missing value text is null and repeated value text uses the last event
       When query
@@ -268,14 +268,14 @@ Feature: XML functions follow Spark lexical names and XPath semantics
         | result  |
         | {7, 12} |
 
-    Scenario: XML compatibility: XML writer escapes the CDATA terminator
+    Scenario: XML compatibility: XML writer escapes the CDATA terminator in text but not attributes
       When query
         """
-        SELECT to_xml(named_struct('_VALUE', ']]>')) AS result
+        SELECT to_xml(named_struct('_a', ']]>', '_VALUE', ']]>')) AS result
         """
       Then query result
-        | result               |
-        | <ROW>]]&gt;</ROW>     |
+        | result                      |
+        | <ROW a="]]>">]]&gt;</ROW>   |
 
     Scenario: XML compatibility: XML writer preserves carriage returns and attribute whitespace
       When query
@@ -860,7 +860,7 @@ Feature: XML functions follow Spark lexical names and XPath semantics
         """
       Then query error (?s).*(entity|Entity).*
 
-    @sail-only
+    @sail-only @slow
     Scenario: XML compatibility: Parameter entity replacement bytes are bounded
       # Use a row value to avoid repeatedly expanding entities during constant folding.
       When query

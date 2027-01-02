@@ -58,7 +58,7 @@ impl PlanResolver<'_> {
         // Extract any NamedArgument entries embedded in arguments (Spark Connect inline path).
         // PySpark encodes kwargs as NamedArgumentExpression inside the arguments[] repeated field,
         // which are converted to spec::Expr::NamedArgument. extract_kwargs peels those out before
-        // resolve_expressions_and_names, which would otherwise reject them as standalone expressions.
+        // argument resolution, which would otherwise reject them as standalone expressions.
         let (mut arguments, mut kwarg_names) = Self::extract_kwargs(arguments);
         // Also merge named_arguments from spec::UnresolvedFunction (SQL analyzer path).
         // PySpark sends registered-UDF kwargs here rather than as embedded NamedArgument entries.
@@ -116,7 +116,7 @@ impl PlanResolver<'_> {
             )
             .await?
         } else {
-            self.resolve_expressions_and_names(arguments, schema, state)
+            self.resolve_arguments_and_names(arguments, Some(&mut kwarg_names), schema, state)
                 .await?
         };
 
@@ -136,7 +136,7 @@ impl PlanResolver<'_> {
                             "user-defined table function cannot be used as a scalar function: {function_name}"
                         )));
                     }
-                    let output_type = f.output_type().cloned().ok_or_else(|| {
+                    let output_field = f.output_field().cloned().ok_or_else(|| {
                         PlanError::internal(format!(
                             "unresolved UDF {function_name} has no scalar return type"
                         ))
@@ -145,7 +145,7 @@ impl PlanResolver<'_> {
                         python_version: f.python_version().to_string(),
                         eval_type: f.eval_type(),
                         command: f.command().to_vec(),
-                        output_type,
+                        output_field,
                     };
                     self.resolve_python_udf_expr(
                         function,
@@ -256,7 +256,7 @@ impl PlanResolver<'_> {
         };
         let func = coerce_comparison_predicate(func, schema, &self.config)?;
         let func = coerce_ansi_float_widening(func, schema, &self.config)?;
-        let func = coerce_conditional_values(func, schema)?;
+        let func = coerce_conditional_values(func, schema, self.config.ansi_mode)?;
 
         // DataFusion lambda variables carry no type until resolved against the schema.
         // Sail bypasses the DataFusion SQL planner, so resolution happens here — but

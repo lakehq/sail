@@ -8,7 +8,7 @@ use datafusion::functions::core::expr_ext::FieldAccessor;
 use datafusion::functions::expr_fn::{character_length, concat, isnan, lpad, right, to_hex, trunc};
 use datafusion::functions::regex::expr_fn::regexp_replace;
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, ScalarValue};
 use datafusion_expr::expr::{FieldMetadata, HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
     EmptyRelation, Expr, ExprSchemable, Extension, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder,
@@ -26,7 +26,7 @@ use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::datasource::{
     DataSourceRegistry, OptionLayer, SinkInfo, SourceInfo, find_path_in_options, find_write_option,
 };
-use sail_common_datafusion::error::WriteValidationError;
+use sail_common_datafusion::error::{ReadPathError, WriteValidationError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::LakeSource;
 use sail_common_datafusion::rename::schema::rename_schema;
@@ -47,7 +47,7 @@ use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{StructRename, cast_struct_positionally};
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_logical_plan::barrier::BarrierNode;
@@ -61,7 +61,6 @@ use super::write::{TableInfo, WriteColumnMatch, WriteMode};
 use crate::config::{MapKeyDedupPolicy, StoreAssignmentPolicy};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::cast::cast_struct_positionally;
 use crate::resolver::state::PlanResolverState;
 
 mod checks;
@@ -84,18 +83,38 @@ struct DeltaCheckConstraint {
     violation: DeltaConstraintViolation,
 }
 
+// A missing file inside an existing transaction log is a read failure, so only
+// fall back on errors that identify the path or the table itself as absent.
+fn is_missing_delta_target(error: &PlanError) -> bool {
+    let PlanError::DataFusionError(error) = error else {
+        return false;
+    };
+    let DataFusionError::External(cause) = error.find_root() else {
+        return false;
+    };
+    matches!(
+        cause.downcast_ref::<ReadPathError>(),
+        Some(ReadPathError::PathNotFound(_) | ReadPathError::DeltaTableNotFound(_))
+    )
+}
+
 impl PlanResolver<'_> {
-    pub(super) async fn resolve_show_partitions(
+    pub(super) async fn resolve_delta_show_partitions(
         &self,
         table: spec::ObjectName,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         state: &mut PlanResolverState,
+        catalog_error: Option<CatalogError>,
     ) -> PlanResult<LogicalPlan> {
         // Read the partition spec and the visible rows from the same Delta snapshot.
         state.lake_snapshot_pins();
         let target = self
             .resolve_lakehouse_target(&table, LakehouseOperation::Read, state)
-            .await?;
+            .await
+            .map_err(|err| match catalog_error {
+                Some(error) if is_missing_delta_target(&err) => error.into(),
+                _ => err,
+            })?;
         if !is_delta_format(&target.format) {
             return Err(PlanError::unsupported(
                 "SHOW PARTITIONS requires a Delta table",
@@ -149,9 +168,11 @@ impl PlanResolver<'_> {
     }
 
     fn delta_partition_filter(&self, field: &Field, value: ScalarValue) -> PlanResult<Expr> {
+        use std::borrow::Cow;
+
         use datafusion_expr::{Operator, binary_expr};
         use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
-        use sail_data_source::listing::cast_catalog_partition_value;
+        use sail_data_source::listing::cast_catalog_partition_value_for_field;
 
         // ShowDeltaPartitionsCommand compares the column to a string literal with <=>.
         // Unlike assignment, Spark's string promotion widens both comparison operands.
@@ -191,8 +212,22 @@ impl PlanResolver<'_> {
                 "[CAST_INVALID_INPUT] Cannot cast '{text}' to {comparison_type}"
             )));
         } else {
-            cast_catalog_partition_value(text, comparison_type, ansi, &self.config.session_timezone)
-                .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?
+            let comparison_field = if comparison_type != ty {
+                Cow::Owned(Field::new(
+                    field.name(),
+                    comparison_type.clone(),
+                    field.is_nullable(),
+                ))
+            } else {
+                Cow::Borrowed(field)
+            };
+            cast_catalog_partition_value_for_field(
+                text,
+                comparison_field.as_ref(),
+                ansi,
+                &self.config.session_timezone,
+            )
+            .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?
         };
         Ok(binary_expr(
             column,
@@ -1607,7 +1642,7 @@ impl PlanResolver<'_> {
             }
             let service = self.ctx.extension::<PlanService>()?;
             let data_type_string = service.plan_formatter().data_type_to_simple_string(to)?;
-            let session_timezone = self.config.session_timezone_label();
+            let session_timezone = Arc::clone(zone);
             return Ok(Some(
                 ScalarUDF::new_from_impl(VariantGet::new(legacy, session_timezone)).call(vec![
                     value,
@@ -2665,7 +2700,7 @@ fn strip_delta_check_constraint_prefix(key: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn is_delta_format(format: &str) -> bool {
+pub(super) fn is_delta_format(format: &str) -> bool {
     format.eq_ignore_ascii_case(DELTA_FORMAT)
 }
 

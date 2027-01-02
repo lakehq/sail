@@ -10,9 +10,14 @@ use datafusion_expr::logical_plan::Values;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use sail_common::spec;
 use sail_common_datafusion::metadata::{
-    cast_expr_to_field, coerce_nested_type, coerced_type_field, field_has_type_metadata,
+    cast_output_nullable, coerce_nested_type, coerced_type_field, field_has_type_metadata,
+    field_with_type_metadata,
 };
-use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
+use sail_common_datafusion::type_coercion::binary_type_coercion::values_coercion;
+use sail_function::scalar::r#struct::struct_rename::{
+    cast_struct_for_coercion_to_field, unique_struct_field_names,
+};
 use sail_logical_optimizer::type_coercion::cast_nested_value;
 
 use crate::error::{PlanError, PlanResult};
@@ -26,6 +31,17 @@ impl PlanResolver<'_> {
         values: Vec<Vec<spec::Expr>>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        for row in &values {
+            for cell in row {
+                if !matches!(cell, spec::Expr::DefaultColumnValue)
+                    && cell.contains_default_column_value()
+                {
+                    return Err(PlanError::invalid(
+                        "DEFAULT must be a standalone INSERT value",
+                    ));
+                }
+            }
+        }
         let schema = Arc::new(DFSchema::empty());
         let values: Vec<Vec<Expr>> = async {
             let mut results: Vec<Vec<NamedExpr>> = Vec::with_capacity(values.len());
@@ -36,16 +52,38 @@ impl PlanResolver<'_> {
                 results.push(value);
             }
             Self::resolve_values_interval_metadata(&mut results, &schema)?;
-            let mut results = results
-                .into_iter()
-                .map(|row| row.into_iter().map(|value| value.expr).collect())
-                .collect::<Vec<Vec<Expr>>>();
-            let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
-            self.resolve_values_map_and_temporal_types(&mut results, &schema)?;
-            Ok::<_, PlanError>(results)
+            Ok::<_, PlanError>(
+                results
+                    .into_iter()
+                    .map(|row| row.into_iter().map(|value| value.expr).collect())
+                    .collect::<Vec<Vec<Expr>>>(),
+            )
         }
         .await?;
-        let plan = match LogicalPlanBuilder::values(values)?.build()? {
+        let plan = self.build_coerced_values_plan(values)?;
+        let expr = plan
+            .schema()
+            .columns()
+            .into_iter()
+            .enumerate()
+            .map(|(i, col)| {
+                Expr::Column(col).alias(state.register_field_name(format!("col{}", i + 1)))
+            })
+            .collect::<Vec<_>>();
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            expr,
+            Arc::new(plan),
+        )?))
+    }
+
+    pub(in crate::resolver) fn build_coerced_values_plan(
+        &self,
+        mut values: Vec<Vec<Expr>>,
+    ) -> PlanResult<LogicalPlan> {
+        let schema = Arc::new(DFSchema::empty());
+        let _nan_column_indices = Self::resolve_values_nan_types(&mut values, &schema)?;
+        self.resolve_values_map_and_temporal_types(&mut values, &schema)?;
+        Ok(match LogicalPlanBuilder::values(values)?.build()? {
             // Spark casts the values of an inline table to the type of their column
             // (`EvaluateUnresolvedInlineTable`). Nested values are cast even if they have the
             // column type already, since constant folding can make their nested fields
@@ -64,20 +102,7 @@ impl PlanResolver<'_> {
                 LogicalPlan::Values(Values { schema, values })
             }
             plan => plan,
-        };
-        let expr = plan
-            .schema()
-            .columns()
-            .into_iter()
-            .enumerate()
-            .map(|(i, col)| {
-                Expr::Column(col).alias(state.register_field_name(format!("col{}", i + 1)))
-            })
-            .collect::<Vec<_>>();
-        Ok(LogicalPlan::Projection(Projection::try_new(
-            expr,
-            Arc::new(plan),
-        )?))
+        })
     }
 
     fn resolve_values_interval_metadata(
@@ -231,15 +256,16 @@ impl PlanResolver<'_> {
                         all_same_meta = false;
                     }
                 }
-                has_map |= matches!(field.data_type(), DataType::Map(..));
+                has_map |= contains_map_type(field.data_type());
                 has_temporal_or_meta |= contains_temporal_or_interval_type(field.data_type())
-                    || field_has_type_metadata(field.as_ref());
+                    || field_has_type_metadata(field.as_ref())
+                    || unique_struct_field_names(field.data_type()) != *field.data_type();
                 col_fields.push(field);
             }
             if (!has_map && !has_temporal_or_meta) || (all_same_type && all_same_meta) {
                 continue;
             }
-            let contributing_fields: Vec<&Field> = col_fields
+            let mut contributing_fields: Vec<&Field> = col_fields
                 .iter()
                 .map(AsRef::as_ref)
                 .filter(|field| {
@@ -247,6 +273,13 @@ impl PlanResolver<'_> {
                         && (!has_map || !is_empty_null_key_map(field.data_type()))
                 })
                 .collect();
+            if contributing_fields.is_empty() {
+                contributing_fields = col_fields
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .filter(|field| !field.data_type().is_null())
+                    .collect();
+            }
             let Some((first_field, rest_fields)) = contributing_fields.split_first() else {
                 continue;
             };
@@ -256,15 +289,13 @@ impl PlanResolver<'_> {
                 rest_fields
                     .iter()
                     .try_fold(first_field.data_type().clone(), |acc, next| {
-                        set_operation_coercion(
-                            &acc,
-                            next.data_type(),
-                            self.config.ansi_mode,
-                            &session_timezone,
-                        )
+                        values_coercion(&acc, next.data_type(), &session_timezone)
                     })
             }) else {
-                continue;
+                return Err(PlanError::AnalysisError(format!(
+                    "[INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE] Found incompatible types in column `col{}` for inline table.",
+                    col_idx + 1
+                )));
             };
             let contributing_types: Vec<&DataType> = contributing_fields
                 .iter()
@@ -276,6 +307,26 @@ impl PlanResolver<'_> {
             apply_values_column_coercion(values, col_idx, &col_fields, &unified_field);
         }
         Ok(())
+    }
+}
+
+fn contains_map_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Map(..) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::RunEndEncoded(_, field) => contains_map_type(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_map_type(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_map_type(field.data_type())),
+        DataType::Dictionary(_, value_type) => contains_map_type(value_type),
+        _ => false,
     }
 }
 
@@ -350,7 +401,20 @@ fn apply_values_column_coercion(
             Expr::Literal(sv, _) if src_field.data_type() == target_dt => {
                 Expr::Literal(sv, meta_opt.clone())
             }
-            other => cast_expr_to_field(other, src_field.as_ref(), unified_field),
+            other => {
+                let target = Arc::new(field_with_type_metadata(
+                    "cast",
+                    unified_field,
+                    cast_output_nullable(src_field.as_ref(), target_dt),
+                ));
+                let casted =
+                    cast_struct_for_coercion_to_field(other, src_field.data_type(), target, false);
+                truncate_time_expr_for_coercion_if_needed(
+                    casted,
+                    Some(src_field.as_ref()),
+                    unified_field,
+                )
+            }
         };
     }
 }

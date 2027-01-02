@@ -7,9 +7,16 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, Date32Array, new_null_array};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, TimeUnit};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
+use datafusion_expr::preimage::PreimageResult;
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, Volatility,
 };
+use datafusion_expr_common::interval_arithmetic::Interval;
+use sail_common::datetime::timezone::{MAX_ZONE_OFFSET_SECS, SparkTimeZone};
+use sail_common_datafusion::array::encoding::unpack_encoded_columnar;
+use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_sql_analyzer::parser::parse_date;
 
@@ -38,36 +45,29 @@ impl Date {
         self.is_try
     }
 
-    /// Compute the local epoch day directly. A valid date can be outside the range of a
+    /// Compute the local epoch day directly in `tz`. A valid date can be outside the range of a
     /// timestamp after applying the session offset.
-    fn fixed_offset_date(
+    fn spark_tz_date(
         &self,
         timestamp: ColumnarValue,
         unit: TimeUnit,
-        offset_seconds: i32,
+        tz: SparkTimeZone,
     ) -> Result<ColumnarValue> {
-        let ticks_per_second: i128 = match unit {
-            TimeUnit::Second => 1,
-            TimeUnit::Millisecond => 1_000,
-            TimeUnit::Microsecond => 1_000_000,
-            TimeUnit::Nanosecond => 1_000_000_000,
-        };
         let scalar = matches!(timestamp, ColumnarValue::Scalar(_));
         let array = timestamp.to_array(1)?;
         let ticks = datafusion::arrow::compute::cast(&array, &DataType::Int64)?;
         let ticks = datafusion_common::cast::as_int64_array(&ticks)?;
+        let mut cached_span = None;
         let days = ticks
             .iter()
             .map(|value| {
                 let Some(value) = value else {
                     return Ok(None);
                 };
-                let local = i128::from(value) + i128::from(offset_seconds) * ticks_per_second;
-                let day = local.div_euclid(86_400 * ticks_per_second);
-                match i32::try_from(day) {
-                    Ok(day) => Ok(Some(day)),
-                    Err(_) if self.is_try => Ok(None),
-                    Err(_) => exec_err!("[DATETIME_OVERFLOW] date out of range"),
+                match tz.utc_ticks_to_days_with_span(value, unit, &mut cached_span) {
+                    Some(day) => Ok(Some(day)),
+                    None if self.is_try => Ok(None),
+                    None => exec_err!("[DATETIME_OVERFLOW] date out of range"),
                 }
             })
             .collect::<Result<Date32Array>>()?;
@@ -126,12 +126,21 @@ impl ScalarUDFImpl for Date {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         let nullable = match args.arg_fields {
-            [timestamp, offset]
+            [timestamp, zone]
                 if !self.is_try
-                    && matches!(timestamp.data_type(), DataType::Timestamp(_, Some(_)))
-                    && offset.data_type() == &DataType::Int32 =>
+                    && matches!(
+                        unwrap_dictionary_and_ree(timestamp.data_type()),
+                        DataType::Timestamp(_, Some(_))
+                    )
+                    && {
+                        let zone_leaf = unwrap_dictionary_and_ree(zone.data_type());
+                        zone_leaf == &DataType::Int32 || zone_leaf.is_string()
+                    } =>
             {
-                timestamp.is_nullable() || offset.is_nullable()
+                timestamp.is_nullable()
+                    || logical_values_nullable(timestamp.data_type())
+                    || zone.is_nullable()
+                    || logical_values_nullable(zone.data_type())
             }
             _ => true,
         };
@@ -152,10 +161,18 @@ impl ScalarUDFImpl for Date {
             }
             _ => return exec_err!("spark_date requires 1 or 2 arguments"),
         };
-        if let DataType::Timestamp(unit, Some(_)) = arg.data_type()
-            && let Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(offset)))) = &format
-        {
-            return self.fixed_offset_date(arg, unit, *offset);
+        let arg = unpack_encoded_columnar(arg)?;
+        let format = format.map(unpack_encoded_columnar).transpose()?;
+        if let DataType::Timestamp(unit, Some(_)) = arg.data_type() {
+            if let Some(ColumnarValue::Scalar(ScalarValue::Int32(Some(offset)))) = &format {
+                return self.spark_tz_date(arg, unit, SparkTimeZone::FixedOffset(*offset));
+            }
+            if let Some(ColumnarValue::Scalar(scalar)) = &format
+                && let Some(Some(tz_str)) = scalar.try_as_str()
+            {
+                let tz = SparkTimeZone::parse(tz_str).map_err(|e| exec_datafusion_err!("{e}"))?;
+                return self.spark_tz_date(arg, unit, tz);
+            }
         }
         let is_try = self.is_try;
         match (arg, format) {
@@ -230,6 +247,62 @@ impl ScalarUDFImpl for Date {
                 Ok(ColumnarValue::Scalar(ScalarValue::Date32(value)))
             }
         }
+    }
+
+    fn preimage(
+        &self,
+        args: &[Expr],
+        lit_expr: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        if self.is_try {
+            return Ok(PreimageResult::None);
+        }
+        let [ts_expr, tz_expr] = args else {
+            return Ok(PreimageResult::None);
+        };
+        let DataType::Timestamp(unit, Some(label)) = ts_expr.get_type(info.schema())? else {
+            return Ok(PreimageResult::None);
+        };
+        let tz = match tz_expr {
+            Expr::Literal(ScalarValue::Int32(Some(offset)), _)
+                if (-MAX_ZONE_OFFSET_SECS..=MAX_ZONE_OFFSET_SECS).contains(offset) =>
+            {
+                SparkTimeZone::FixedOffset(*offset)
+            }
+            Expr::Literal(scalar, _) => {
+                let Some(Some(tz_str)) = scalar.try_as_str() else {
+                    return Ok(PreimageResult::None);
+                };
+                let Ok(tz) = SparkTimeZone::parse(tz_str) else {
+                    return Ok(PreimageResult::None);
+                };
+                tz
+            }
+            _ => return Ok(PreimageResult::None),
+        };
+        let Expr::Literal(ScalarValue::Date32(Some(days)), _) = lit_expr else {
+            return Ok(PreimageResult::None);
+        };
+        let Some((start, end)) = tz.date_utc_bounds_ticks(*days, unit) else {
+            return Ok(PreimageResult::None);
+        };
+        let make_ts = |ticks: i64| match unit {
+            TimeUnit::Second => ScalarValue::TimestampSecond(Some(ticks), Some(Arc::clone(&label))),
+            TimeUnit::Millisecond => {
+                ScalarValue::TimestampMillisecond(Some(ticks), Some(Arc::clone(&label)))
+            }
+            TimeUnit::Microsecond => {
+                ScalarValue::TimestampMicrosecond(Some(ticks), Some(Arc::clone(&label)))
+            }
+            TimeUnit::Nanosecond => {
+                ScalarValue::TimestampNanosecond(Some(ticks), Some(Arc::clone(&label)))
+            }
+        };
+        Ok(PreimageResult::Range {
+            expr: ts_expr.clone(),
+            interval: Box::new(Interval::try_new(make_ts(start), make_ts(end))?),
+        })
     }
 }
 

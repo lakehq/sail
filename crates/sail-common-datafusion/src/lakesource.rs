@@ -4,24 +4,37 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
-use datafusion::catalog::Session;
+use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::datasource::{TableType, provider_as_source};
 use datafusion::execution::TaskContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::logical_expr::{LogicalPlan, TableSource};
-use datafusion_common::{Result, not_impl_err};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, TableSource};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion_common::{
+    DFSchema, Result, TableReference, not_impl_err, plan_datafusion_err, plan_err,
+};
+use sail_common::table::{ColumnChange, CreateTableMode, SnapshotReferenceOperation};
+use sail_common::utils::string::spark_case_insensitive_name_eq;
 
 use crate::catalog::delta::{DeltaCreatedVersion, DeltaProtocolInfo};
 use crate::catalog::{
-    CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext, TableColumnStatus,
-    TableKind, TableStatus,
+    CatalogPartitionField, CatalogTableColumnIdentity, ExistingCatalogSchema,
+    LakehouseExecutionContext, TableColumnStatus, TableKind, TableStatus,
 };
-use crate::column_features::ColumnFeatures;
+use crate::column_features::{ColumnFeatureKey, ColumnFeatures};
 use crate::datasource::{
-    DataSource, DeleteInfo, MergeInfo, OptionLayer, RowLevelTarget, SourceInfo, UpdateInfo,
+    DataSource, DeleteInfo, DeltaCheckConstraintExpr, DeltaConstraintViolation, MergeAssignment,
+    MergeInfo, MergeIntoOptions, MergeMatchedAction, MergeMatchedClause,
+    MergeNotMatchedBySourceAction, MergeNotMatchedBySourceClause, MergeNotMatchedByTargetAction,
+    MergeNotMatchedByTargetClause, OptionLayer, RowLevelTarget, SourceInfo, UpdateAssignment,
+    UpdateInfo,
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
+use crate::logical_expr::ExprWithSource;
 
 /// A scan extended with the metadata fields requested by a query.
 /// Ordinary data columns keep their original names and positions.
@@ -88,6 +101,106 @@ pub struct LakeSourceClone {
     pub publish: futures::future::BoxFuture<'static, Result<()>>,
     /// Best-effort storage maintenance to run after successful publication.
     pub post_commit: LakeSourcePostCommit,
+}
+
+/// Physical request for a lakehouse `DELETE` operation without requiring callers to construct a
+/// DataFusion `LogicalPlan`.
+#[derive(Debug, Clone)]
+pub struct PhysicalDeleteRequest {
+    pub source_info: SourceInfo,
+    pub target: RowLevelTarget,
+    pub table_alias: Option<String>,
+    pub condition: Option<ExprWithSource>,
+    pub case_sensitive: bool,
+}
+
+/// Physical request for a lakehouse `UPDATE` operation without requiring callers to construct a
+/// DataFusion `LogicalPlan`.
+#[derive(Debug, Clone)]
+pub struct PhysicalUpdateRequest {
+    pub source_info: SourceInfo,
+    pub target: RowLevelTarget,
+    pub table_alias: Option<String>,
+    pub assignments: Vec<UpdateAssignment>,
+    pub condition: Option<ExprWithSource>,
+    pub case_sensitive: bool,
+    pub generated_column_expressions: Vec<(String, Expr)>,
+    pub check_constraint_expressions: Vec<DeltaCheckConstraintExpr>,
+}
+
+/// Physical request for a lakehouse `TRUNCATE TABLE` operation.
+#[derive(Debug, Clone)]
+pub struct PhysicalTruncateRequest {
+    pub source_info: SourceInfo,
+    pub target: RowLevelTarget,
+}
+
+/// Physical request for a lakehouse `MERGE INTO` operation without requiring callers to construct a
+/// DataFusion `LogicalPlan`.
+#[derive(Debug, Clone)]
+pub struct PhysicalMergeRequest {
+    pub target_source_info: SourceInfo,
+    pub target: RowLevelTarget,
+    pub target_alias: Option<String>,
+    pub source_alias: Option<String>,
+    pub source_plan: Arc<dyn ExecutionPlan>,
+    pub with_schema_evolution: bool,
+    pub merge_nested_type_coercion: bool,
+    pub case_sensitive: bool,
+    pub session_timezone: Arc<str>,
+    pub write_fields: Option<Fields>,
+    pub source_column_aliases: Vec<(String, String)>,
+    pub on_condition: ExprWithSource,
+    pub matched_clauses: Vec<MergeMatchedClause>,
+    pub not_matched_by_source_clauses: Vec<MergeNotMatchedBySourceClause>,
+    pub not_matched_by_target_clauses: Vec<MergeNotMatchedByTargetClause>,
+    pub join_key_pairs: Vec<(Expr, Expr)>,
+    pub residual_predicates: Vec<Expr>,
+    pub target_only_predicates: Vec<Expr>,
+    pub generated_column_expressions: Vec<(String, Expr)>,
+    pub default_column_expressions: Vec<(String, Expr)>,
+    pub check_constraint_expressions: Vec<DeltaCheckConstraintExpr>,
+}
+
+#[derive(Debug)]
+struct StreamingExecTableProvider {
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+#[async_trait]
+impl TableProvider for StreamingExecTableProvider {
+    fn schema(&self) -> SchemaRef {
+        self.plan.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Temporary
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if let Some(indices) = projection {
+            let schema = self.plan.schema();
+            let exprs: Vec<_> = indices
+                .iter()
+                .map(|&idx| {
+                    let name = schema.field(idx).name().clone();
+                    ProjectionExpr::new(Arc::new(Column::new(&name, idx)), name)
+                })
+                .collect();
+            Ok(Arc::new(ProjectionExec::try_new(
+                exprs,
+                Arc::clone(&self.plan),
+            )?))
+        } else {
+            Ok(Arc::clone(&self.plan))
+        }
+    }
 }
 
 /// Information needed by a lake source to convert an existing Parquet table
@@ -378,7 +491,7 @@ pub enum RowLevelOperation {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LakeSourceAlterTableOperation {
     AlterSnapshotReference {
-        operation: sail_common::spec::SnapshotReferenceOperation,
+        operation: SnapshotReferenceOperation,
     },
     AlterIdentifierFields {
         names: Vec<Vec<String>>,
@@ -404,14 +517,14 @@ pub enum LakeSourceAlterTableOperation {
         case_sensitive: bool,
     },
     AlterColumns {
-        changes: Vec<sail_common::spec::ColumnChange<DataType>>,
+        changes: Vec<ColumnChange<DataType>>,
         case_sensitive: bool,
     },
     /// Alters table properties (SET/UNSET TBLPROPERTIES).
     ///
     /// `changes` is a list of `(key, value)` pairs where `value` is `Some(v)` to set a property,
     /// or `None` to unset/remove it. When `if_exists` is `false`, implementations MUST error if
-    /// an UNSET key is not present on the table; when `if_exists` is `true`, UNSET for a missing
+    /// an UNSET key is not present on the table. When `if_exists` is `true`, UNSET for a missing
     /// key is a no-op. The implementation is responsible for committing these changes to the
     /// underlying table storage (e.g., writing a new Delta log entry).
     SetTableProperties {
@@ -455,9 +568,217 @@ pub enum LakeSourceAlterTableOperation {
 /// Owned callback that invalidates format-specific table caches for `(provider_id, catalog_tables, locations)`.
 pub type TableCacheInvalidator = Box<dyn Fn(&str, &[Vec<String>], &[&str]) + Send + Sync>;
 
-/// A lakehouse data source with table metadata, DML, and DDL semantics.
+/// Kind of write operation whose output schema is queried from a storage provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WriteOutputKind {
+    Insert,
+    Delete,
+    Update,
+    Merge,
+    CreateTableAsSelect,
+}
+
+/// Static write and maintenance capabilities exposed by a storage provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LakeWriteCapabilities {
+    pub append: bool,
+    pub overwrite: bool,
+    pub conditional_overwrite: bool,
+    pub replace_on: bool,
+    pub replace_using: bool,
+    pub delete: bool,
+    pub update: bool,
+    pub merge: bool,
+    pub schema_evolution: bool,
+    pub atomic_publication: bool,
+    pub partition_writes: bool,
+    pub check_constraints: bool,
+    pub generated_columns: bool,
+    pub identity_columns: bool,
+    pub in_place_table_replace: bool,
+    pub staged_table_replace: bool,
+    pub liquid_clustering: bool,
+    pub convert_to_format: bool,
+    pub shallow_clone: bool,
+    pub empty_string_partition_to_null: bool,
+    pub allows_nullable_column_omission: bool,
+    pub allows_positional_omittable_columns: bool,
+    pub requires_absolute_location_url: bool,
+    pub rejects_small_int_schema_evolution: bool,
+}
+
+/// Request sent to a storage provider to retrieve portable write planning requirements
+/// (check constraints, generated columns, default column expressions, and option policies).
+#[derive(Debug, Clone)]
+pub struct LakeWriteRequirementsRequest {
+    pub table_properties: Vec<(String, String)>,
+    pub write_options: Vec<(String, String)>,
+    pub schema: SchemaRef,
+    pub kind: WriteOutputKind,
+    pub is_replace: bool,
+}
+
+/// One check, not-null, or column invariant constraint requirement returned by a storage provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LakeCheckConstraint {
+    pub name: String,
+    pub expression: String,
+    pub violation: DeltaConstraintViolation,
+}
+
+/// One required input sort key returned by a storage provider for a write operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LakeWriteSortKey {
+    pub column: String,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// Required input partitioning/distribution returned by a storage provider for a write operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LakeWriteDistribution {
+    #[default]
+    Unspecified,
+    SinglePartition,
+    HashPartitioned(Vec<String>),
+}
+
+/// Publication contract required by a storage provider for a write or table-creation operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LakeWritePublication {
+    #[default]
+    Direct,
+    Atomic,
+    Staged,
+    InPlaceReplace,
+}
+
+/// Additional execution mutation categories declared by a storage provider for a write operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LakeWriteEffects {
+    pub session: bool,
+    pub catalog: bool,
+    pub data: bool,
+    pub external: bool,
+}
+
+/// Portable planning requirements returned by a storage provider for a write or table creation
+/// operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LakeWriteRequirements {
+    /// Table-level CHECK constraints and column-level NOT NULL or invariant constraints enforced
+    /// on written rows, sorted in deterministic evaluation order.
+    pub check_constraints: Vec<LakeCheckConstraint>,
+    /// Generated columns `(column_name, sql_expression)` computed or validated on write.
+    pub generated_columns: Vec<(String, String)>,
+    /// Default column expressions `(column_name, sql_expression)` from storage metadata.
+    pub default_columns: Vec<(String, String)>,
+    /// Required input ordering for the write stream.
+    pub required_ordering: Vec<LakeWriteSortKey>,
+    /// Required input distribution for the write stream.
+    pub required_distribution: LakeWriteDistribution,
+    /// Storage publication mechanism required for this write.
+    pub publication: LakeWritePublication,
+    /// Additional execution effects beyond the default write effect.
+    pub extra_effects: LakeWriteEffects,
+}
+
+/// A lakehouse data source with table metadata, write, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
+    /// Returns the static write capabilities supported by this storage provider.
+    fn write_capabilities(&self) -> LakeWriteCapabilities {
+        LakeWriteCapabilities::default()
+    }
+
+    /// Returns portable storage-specific write requirements (constraints, generated expressions,
+    /// column defaults) derived from table metadata and options.
+    async fn write_requirements(
+        &self,
+        _ctx: &dyn Session,
+        request: LakeWriteRequirementsRequest,
+    ) -> Result<LakeWriteRequirements> {
+        let mut default_columns = Vec::new();
+        for field in request.schema.fields() {
+            let features = ColumnFeatures::from_field(field);
+            if features.current_default_value()?.is_none()
+                && let Some(expr) = features.current_default()
+            {
+                default_columns.push((field.name().clone(), expr));
+            }
+        }
+        Ok(LakeWriteRequirements {
+            check_constraints: Vec::new(),
+            generated_columns: Vec::new(),
+            default_columns,
+            required_ordering: Vec::new(),
+            required_distribution: LakeWriteDistribution::Unspecified,
+            publication: if request.is_replace {
+                LakeWritePublication::Atomic
+            } else {
+                LakeWritePublication::Direct
+            },
+            extra_effects: LakeWriteEffects::default(),
+        })
+    }
+
+    /// Returns whether table-level type widening is enabled for the given table properties.
+    fn type_widening_enabled(&self, _properties: &[(String, String)]) -> bool {
+        false
+    }
+
+    /// Returns whether this storage provider supports a user-supplied read schema on load.
+    fn supports_user_read_schema(&self) -> bool {
+        true
+    }
+
+    /// Returns whether a single bare load path without path separators resolves as a catalog table
+    /// identifier for this storage provider.
+    fn resolves_single_path_as_table(&self) -> bool {
+        false
+    }
+
+    /// Returns whether this storage provider can convert an existing table in `source_format`
+    /// into this provider format (`CONVERT TO <format>`).
+    fn supports_convert_from(&self, _source_format: &str) -> bool {
+        false
+    }
+
+    /// Returns whether a write option key is per-write/ephemeral and must not be persisted into
+    /// table properties during table creation.
+    fn is_ephemeral_write_option(&self, _key: &str) -> bool {
+        false
+    }
+
+    /// Returns the time-travel version option key used by this storage provider (for example
+    /// `"versionAsOf"` or `"snapshotId"`).
+    fn version_option_key(&self) -> &'static str {
+        "versionAsOf"
+    }
+
+    /// Returns whether `CREATE TABLE ... LIKE` inherits user table properties and comments from a
+    /// source table into this provider format.
+    fn inherits_table_like_properties(&self) -> bool {
+        false
+    }
+
+    /// Returns whether `CREATE TABLE ... LIKE` inherits a specific user table property key into
+    /// this provider format.
+    fn inherits_table_like_property(&self, _key: &str) -> bool {
+        self.inherits_table_like_properties()
+    }
+
+    /// Returns the user-facing Arrow output schema for the given write operation kind.
+    fn write_output_schema(&self, _kind: WriteOutputKind) -> SchemaRef {
+        Arc::new(Schema::empty())
+    }
+
+    /// Returns whether merge planning should pre-compute an evolved target schema from source
+    /// proposals given the resolved target table options/properties.
+    fn pre_evolves_merge_target_schema(&self, _options: &[OptionLayer]) -> bool {
+        false
+    }
+
     /// Returns an owned cache invalidation callback bound to `ctx` for catalog-level DDL
     /// (such as `RENAME TABLE`), or `None` when no relevant cache is active in this session.
     fn prepare_table_cache_invalidation(
@@ -570,7 +891,7 @@ pub trait LakeSource: DataSource {
         ctx: &TaskContext,
         source: futures::future::BoxFuture<'_, Result<String>>,
         destination: &str,
-        mode: sail_common::spec::CreateTableMode,
+        mode: CreateTableMode,
         options: LakeSourceCloneOptions,
     ) -> Result<LakeSourceClone> {
         let _ = (ctx, source, destination, mode, options);
@@ -625,6 +946,293 @@ pub trait LakeSource: DataSource {
                 self.name()
             ),
         }
+    }
+
+    /// Plans a physical execution plan for a row-level `DELETE` operation.
+    async fn plan_physical_delete(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalDeleteRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table_source = self.create_source(ctx, request.source_info).await?;
+        let table_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let mut target_plan = LogicalPlanBuilder::scan(table_name, table_source, None)?.build()?;
+        if let Some(alias) = request.table_alias {
+            target_plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(target_plan),
+                TableReference::Bare {
+                    table: Arc::from(alias),
+                },
+            )?);
+        }
+        let input_schema = target_plan.schema().clone();
+        let resolved_target_field_names: Vec<String> = input_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let delete_info = DeleteInfo {
+            target_plan: Arc::new(target_plan),
+            target: request.target,
+            condition: request.condition,
+            input_schema,
+            resolved_target_field_names,
+            case_sensitive: request.case_sensitive,
+        };
+        let plan = self
+            .plan_row_level_operation(ctx, RowLevelOperation::Delete(Box::new(delete_info)))
+            .await?;
+        ctx.create_physical_plan(&plan).await
+    }
+
+    /// Plans a physical execution plan for a row-level `UPDATE` operation.
+    async fn plan_physical_update(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalUpdateRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table_source = self.create_source(ctx, request.source_info).await?;
+        let table_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let mut target_plan = LogicalPlanBuilder::scan(table_name, table_source, None)?.build()?;
+        if let Some(alias) = request.table_alias {
+            target_plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(target_plan),
+                TableReference::Bare {
+                    table: Arc::from(alias),
+                },
+            )?);
+        }
+        let input_schema = target_plan.schema().clone();
+        let resolved_target_field_names: Vec<String> = input_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let update_info = UpdateInfo {
+            target_plan: Arc::new(target_plan),
+            target: request.target,
+            condition: request.condition,
+            assignments: request.assignments,
+            input_schema,
+            resolved_target_field_names,
+            case_sensitive: request.case_sensitive,
+            generated_column_exprs: request.generated_column_expressions,
+            check_constraint_exprs: request.check_constraint_expressions,
+        };
+        let plan = self
+            .plan_row_level_operation(ctx, RowLevelOperation::Update(Box::new(update_info)))
+            .await?;
+        ctx.create_physical_plan(&plan).await
+    }
+
+    /// Plans a physical execution plan for a row-level `TRUNCATE TABLE` operation.
+    async fn plan_physical_truncate(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalTruncateRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table_source = self.create_source(ctx, request.source_info).await?;
+        let table_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let target_plan = LogicalPlanBuilder::scan(table_name, table_source, None)?.build()?;
+        let plan = self
+            .plan_row_level_operation(
+                ctx,
+                RowLevelOperation::Truncate {
+                    target_plan: Arc::new(target_plan),
+                    target: Box::new(request.target),
+                },
+            )
+            .await?;
+        ctx.create_physical_plan(&plan).await
+    }
+
+    /// Plans a physical execution plan for a row-level `MERGE INTO` operation.
+    async fn plan_physical_merge(
+        &self,
+        ctx: &dyn Session,
+        request: PhysicalMergeRequest,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let target_source = self.create_source(ctx, request.target_source_info).await?;
+        let target_name = request
+            .target
+            .table_name
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "target".to_string());
+        let mut target_plan =
+            LogicalPlanBuilder::scan(target_name, target_source, None)?.build()?;
+        if let Some(alias) = &request.target_alias {
+            target_plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(target_plan),
+                TableReference::Bare {
+                    table: Arc::from(alias.as_str()),
+                },
+            )?);
+        }
+        let source_provider = provider_as_source(Arc::new(StreamingExecTableProvider {
+            plan: request.source_plan,
+        }));
+        let source_table_name = request
+            .source_alias
+            .clone()
+            .unwrap_or_else(|| "__sail_merge_source".to_string());
+        let source_plan =
+            LogicalPlanBuilder::scan(source_table_name, source_provider, None)?.build()?;
+        let resolved_target_schema = target_plan.schema().clone();
+        let resolved_source_schema = source_plan.schema().clone();
+        let resolved_target_field_names: Vec<String> = resolved_target_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let resolved_source_field_names: Vec<String> = if request.source_column_aliases.is_empty() {
+            resolved_source_schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        } else {
+            request
+                .source_column_aliases
+                .iter()
+                .map(|(original, _)| original.clone())
+                .collect()
+        };
+        let write_fields: Fields = if let Some(explicit) = request.write_fields {
+            explicit
+        } else if request.with_schema_evolution {
+            use datafusion_expr::ExprSchemable;
+            let mut fields = resolved_target_schema.inner().fields().to_vec();
+            let names_match = |a: &str, b: &str| {
+                if request.case_sensitive {
+                    a == b
+                } else {
+                    a.eq_ignore_ascii_case(b)
+                }
+            };
+            let has_star_action = request
+                .matched_clauses
+                .iter()
+                .any(|c| matches!(c.action, MergeMatchedAction::UpdateAll))
+                || request
+                    .not_matched_by_target_clauses
+                    .iter()
+                    .any(|c| matches!(c.action, MergeNotMatchedByTargetAction::InsertAll));
+            if has_star_action {
+                for (src_field, src_name) in resolved_source_schema
+                    .inner()
+                    .fields()
+                    .iter()
+                    .zip(resolved_source_field_names.iter())
+                {
+                    if !fields.iter().any(|f| names_match(f.name(), src_name)) {
+                        fields.push(Arc::new(
+                            src_field
+                                .as_ref()
+                                .clone()
+                                .with_name(src_name.clone())
+                                .with_nullable(true),
+                        ));
+                    }
+                }
+            }
+            for clause in &request.matched_clauses {
+                if let MergeMatchedAction::UpdateSet(assignments) = &clause.action {
+                    for asgn in assignments {
+                        if !fields.iter().any(|f| names_match(f.name(), &asgn.column))
+                            && let Ok(dt) = asgn.value.get_type(&resolved_source_schema)
+                        {
+                            fields.push(Arc::new(Field::new(asgn.column.clone(), dt, true)));
+                        }
+                    }
+                }
+            }
+            for clause in &request.not_matched_by_target_clauses {
+                if let MergeNotMatchedByTargetAction::InsertColumns { columns, values } =
+                    &clause.action
+                {
+                    for (col, val) in columns.iter().zip(values.iter()) {
+                        if !fields.iter().any(|f| names_match(f.name(), col))
+                            && let Ok(dt) = val.get_type(&resolved_source_schema)
+                        {
+                            fields.push(Arc::new(Field::new(col.clone(), dt, true)));
+                        }
+                    }
+                }
+            }
+            fields.into()
+        } else {
+            resolved_target_schema.inner().fields().clone()
+        };
+        let mut combined_fields = resolved_target_schema.inner().fields().to_vec();
+        combined_fields.extend(resolved_source_schema.inner().fields().iter().cloned());
+        let input_schema = Arc::new(DFSchema::try_from(Schema::new(combined_fields))?);
+        let original_source_names: Vec<String> = request
+            .source_column_aliases
+            .iter()
+            .map(|(original, _)| original.clone())
+            .collect();
+        let identity_columns = extract_and_validate_merge_identity_columns(
+            &resolved_target_schema,
+            &resolved_target_field_names,
+            &original_source_names,
+            &request.matched_clauses,
+            &request.not_matched_by_source_clauses,
+            &request.not_matched_by_target_clauses,
+            request.with_schema_evolution,
+            request.case_sensitive,
+        )?;
+        let options = MergeIntoOptions {
+            target_alias: request.target_alias,
+            source_alias: request.source_alias,
+            target: request.target,
+            with_schema_evolution: request.with_schema_evolution,
+            merge_nested_type_coercion: request.merge_nested_type_coercion,
+            case_sensitive: request.case_sensitive,
+            session_timezone: request.session_timezone,
+            resolved_target_schema,
+            resolved_source_schema,
+            resolved_target_field_names,
+            resolved_source_field_names,
+            write_fields,
+            source_column_aliases: request.source_column_aliases,
+            on_condition: request.on_condition,
+            matched_clauses: request.matched_clauses,
+            not_matched_by_source_clauses: request.not_matched_by_source_clauses,
+            not_matched_by_target_clauses: request.not_matched_by_target_clauses,
+            join_key_pairs: request.join_key_pairs,
+            residual_predicates: request.residual_predicates,
+            target_only_predicates: request.target_only_predicates,
+            generated_column_exprs: request.generated_column_expressions,
+            identity_columns,
+            default_column_exprs: request.default_column_expressions,
+            check_constraint_exprs: request.check_constraint_expressions,
+        };
+        let info = MergeInfo {
+            target: Arc::new(target_plan),
+            source: Arc::new(source_plan),
+            options,
+            input_schema,
+        };
+        let plan = self
+            .plan_row_level_operation(ctx, RowLevelOperation::Merge(Box::new(info)))
+            .await?;
+        ctx.create_physical_plan(&plan).await
     }
 
     /// Alters storage metadata for an existing lake source.
@@ -695,7 +1303,7 @@ pub trait LakeSource: DataSource {
     ///
     /// `changes` is a list of `(key, value)` pairs where `value` is `Some(v)` to set a property,
     /// or `None` to unset/remove it. When `if_exists` is `false`, implementations MUST error if
-    /// an UNSET key is not present on the table; when `if_exists` is `true`, UNSET for a missing
+    /// an UNSET key is not present on the table. When `if_exists` is `true`, UNSET for a missing
     /// key is a no-op. The implementation is responsible for committing these changes to the
     /// underlying table storage (e.g., writing a new Delta log entry).
     async fn alter_table_properties(
@@ -742,4 +1350,95 @@ pub trait LakeSource: DataSource {
             self.name()
         )
     }
+}
+
+fn extract_and_validate_merge_identity_columns(
+    target_schema: &DFSchema,
+    target_names: &[String],
+    source_names: &[String],
+    matched: &[MergeMatchedClause],
+    target_only: &[MergeNotMatchedBySourceClause],
+    inserts: &[MergeNotMatchedByTargetClause],
+    with_schema_evolution: bool,
+    case_sensitive: bool,
+) -> Result<Vec<(String, CatalogTableColumnIdentity)>> {
+    let names_equal = |left: &str, right: &str| {
+        if case_sensitive {
+            left == right
+        } else {
+            spark_case_insensitive_name_eq(left, right)
+        }
+    };
+    let mut identities = Vec::new();
+    for (field, name) in target_schema.fields().iter().zip(target_names) {
+        let features = ColumnFeatures::from_field(field);
+        let has_identity = [
+            ColumnFeatureKey::IdentityStart,
+            ColumnFeatureKey::IdentityStep,
+            ColumnFeatureKey::IdentityAllowExplicitInsert,
+            ColumnFeatureKey::IdentityHighWaterMark,
+        ]
+        .into_iter()
+        .any(|key| features.raw(key).is_some());
+        if !has_identity {
+            continue;
+        }
+        let identity = features
+            .identity()
+            .ok_or_else(|| plan_datafusion_err!("Invalid identity metadata for `{name}`"))?;
+        if field.data_type() != &DataType::Int64 || identity.step == 0 {
+            return plan_err!("Identity column `{name}` requires BIGINT and a nonzero step");
+        }
+        if features
+            .raw(ColumnFeatureKey::IdentityHighWaterMark)
+            .is_some()
+            && identity.high_water_mark.is_none()
+        {
+            return plan_err!("Invalid identity watermark for `{name}`");
+        }
+        if let Some(hwm) = identity.high_water_mark {
+            let offset = i128::from(hwm) - i128::from(identity.start);
+            if offset % i128::from(identity.step) != 0 || offset / i128::from(identity.step) < 0 {
+                return plan_err!("Invalid identity watermark for `{name}`");
+            }
+        }
+        let source_supplies_identity = source_names.iter().any(|source| names_equal(source, name));
+        let assigns_identity = |assignments: &[MergeAssignment]| {
+            assignments
+                .iter()
+                .any(|assignment| names_equal(&assignment.column, name))
+        };
+        if matched.iter().any(|clause| match &clause.action {
+            MergeMatchedAction::UpdateAll => !with_schema_evolution || source_supplies_identity,
+            MergeMatchedAction::UpdateSet(assignments) => assigns_identity(assignments),
+            MergeMatchedAction::Delete => false,
+        }) || target_only.iter().any(|clause| match &clause.action {
+            MergeNotMatchedBySourceAction::UpdateSet(assignments) => assigns_identity(assignments),
+            MergeNotMatchedBySourceAction::Delete => false,
+        }) {
+            return plan_err!("MERGE UPDATE cannot assign Delta identity column `{name}`");
+        }
+        for clause in inserts {
+            let supplied = match &clause.action {
+                MergeNotMatchedByTargetAction::InsertAll => {
+                    if !source_supplies_identity && !with_schema_evolution {
+                        return not_impl_err!(
+                            "MERGE INSERT * omitting identity columns is not supported; use named columns or schema evolution"
+                        );
+                    }
+                    source_supplies_identity
+                }
+                MergeNotMatchedByTargetAction::InsertColumns { columns, .. } => {
+                    columns.iter().any(|column| names_equal(column, name))
+                }
+            };
+            if supplied && !identity.allow_explicit_insert {
+                return plan_err!(
+                    "Providing values for GENERATED ALWAYS AS IDENTITY column `{name}` is not supported"
+                );
+            }
+        }
+        identities.push((field.name().clone(), identity));
+    }
+    Ok(identities)
 }

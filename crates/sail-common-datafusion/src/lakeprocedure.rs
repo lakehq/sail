@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
 use datafusion::common::Result;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::plan_datafusion_err;
 use datafusion_expr::LogicalPlan;
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,68 @@ pub enum LakeProcedureAccess {
     MetadataCommit,
 }
 
+/// Execution mutation categories declared by a lake procedure.
+#[derive(
+    Debug, Clone, Copy, Default, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub struct LakeProcedureEffects {
+    pub session: bool,
+    pub catalog: bool,
+    pub data: bool,
+    pub external: bool,
+}
+
+impl LakeProcedureEffects {
+    pub const fn read_only() -> Self {
+        Self {
+            session: false,
+            catalog: false,
+            data: false,
+            external: false,
+        }
+    }
+
+    pub const fn session_only() -> Self {
+        Self {
+            session: true,
+            catalog: false,
+            data: false,
+            external: false,
+        }
+    }
+
+    pub const fn data_only() -> Self {
+        Self {
+            session: false,
+            catalog: false,
+            data: true,
+            external: false,
+        }
+    }
+
+    pub const fn catalog_and_data() -> Self {
+        Self {
+            session: false,
+            catalog: true,
+            data: true,
+            external: false,
+        }
+    }
+
+    pub fn from_access_and_target(
+        access: LakeProcedureAccess,
+        target: &LakeProcedureTarget,
+    ) -> Self {
+        match (access, target) {
+            (LakeProcedureAccess::MetadataRead, _) => Self::read_only(),
+            (LakeProcedureAccess::MetadataCommit, LakeProcedureTarget::Catalog) => {
+                Self::catalog_and_data()
+            }
+            (LakeProcedureAccess::MetadataCommit, _) => Self::data_only(),
+        }
+    }
+}
+
 /// Object selected by a procedure descriptor.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LakeProcedureTarget {
@@ -181,6 +244,8 @@ pub struct LakeProcedure {
     pub output: Vec<LakeProcedureField>,
     pub access: LakeProcedureAccess,
     pub target: LakeProcedureTarget,
+    #[serde(default)]
+    pub effects: LakeProcedureEffects,
 }
 
 impl LakeProcedure {
@@ -406,6 +471,13 @@ pub enum LakeProcedureRootPlacement {
     Distributed,
 }
 
+/// Provider-owned physical implementation plan plus engine scheduling requirements.
+#[derive(Debug, Clone)]
+pub struct LakeProcedurePhysicalPlan {
+    pub implementation: Arc<dyn ExecutionPlan>,
+    pub root_placement: LakeProcedureRootPlacement,
+}
+
 /// Provider-owned implementation plan plus engine scheduling requirements for one invocation.
 #[derive(Debug, Clone)]
 pub struct LakeProcedurePlan {
@@ -460,7 +532,7 @@ pub trait LakeProcedureProvider: Send + Sync {
         LakeProcedureResolution::Unrecognized
     }
 
-    /// Looks up a provider-owned procedure for native SQL planning and execution revalidation.
+    /// Looks up a provider-owned procedure for SQL planning and execution revalidation.
     /// This does not register the procedure as a public SQL CALL name.
     fn get_procedure(&self, name: &str) -> LakeProcedureResolution;
 
@@ -485,6 +557,21 @@ pub trait LakeProcedureProvider: Send + Sync {
         target: LakeProcedurePlanningTarget,
         call: &LakeProcedureCall,
     ) -> Result<LakeProcedurePlan>;
+
+    /// Plans the physical execution plan for a fully bound procedure call.
+    async fn plan_physical_procedure(
+        &self,
+        session: &dyn Session,
+        target: LakeProcedurePlanningTarget,
+        call: &LakeProcedureCall,
+    ) -> Result<LakeProcedurePhysicalPlan> {
+        let plan = self.plan_procedure(session, target, call).await?;
+        let implementation = session.create_physical_plan(&plan.implementation).await?;
+        Ok(LakeProcedurePhysicalPlan {
+            implementation,
+            root_placement: plan.root_placement,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -506,6 +593,7 @@ mod tests {
             )],
             access: LakeProcedureAccess::MetadataRead,
             target: LakeProcedureTarget::Catalog,
+            effects: LakeProcedureEffects::read_only(),
         }
     }
 

@@ -1347,13 +1347,14 @@ impl CatalogProvider for MemoryCatalogProvider {
             .into_iter()
             .map(|x| {
                 let CreateViewColumnOptions {
+                    metadata,
                     name,
                     data_type,
                     nullable,
                     comment,
                 } = x;
                 TableColumnStatus {
-                    metadata: Default::default(),
+                    metadata: metadata.into_iter().collect(),
                     name,
                     data_type,
                     nullable,

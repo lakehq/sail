@@ -22,6 +22,7 @@ use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::array::array_zip_with::ArrayZipWith;
 use sail_function::scalar::array::sequence::SequenceLazy;
 use sail_function::scalar::conditional::coalesce_lazy::CoalesceLazy;
+use sail_function::scalar::conditional::nullif::NullIfOnce;
 use sail_function::scalar::datetime::convert_tz::ConvertTzLazy;
 use sail_function::scalar::map::map_filter::MapFilter;
 use sail_function::scalar::map::map_zip_with::MapZipWith;
@@ -162,26 +163,36 @@ pub(super) fn try_encode_higher_order_udf(
     hof: &HigherOrderFunctionExpr,
 ) -> Result<r#gen::HigherOrderUdf> {
     let udf_inner = hof.fun().inner().as_ref() as &dyn std::any::Any;
+    let encode_metadata = |metadata: Option<&std::collections::BTreeMap<String, String>>| {
+        metadata
+            .map(|meta| meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    };
     let udf_kind = if let Some(filter) = udf_inner.downcast_ref::<ArrayFilter>() {
         HigherOrderUdfKind::Filter(r#gen::SparkArrayFilterUdf {
             index_first: filter.is_index_first(),
         })
     } else if udf_inner.is::<MapFilter>() {
         HigherOrderUdfKind::MapFilter(r#gen::SparkMapFilterUdf {})
-    } else if udf_inner.is::<TransformValues>() {
-        HigherOrderUdfKind::TransformValues(r#gen::SparkTransformValuesUdf {})
+    } else if let Some(transform_values) = udf_inner.downcast_ref::<TransformValues>() {
+        HigherOrderUdfKind::TransformValues(r#gen::SparkTransformValuesUdf {
+            return_metadata: encode_metadata(transform_values.return_metadata()),
+        })
     } else if let Some(transform_keys) = udf_inner.downcast_ref::<TransformKeys>() {
         HigherOrderUdfKind::TransformKeys(r#gen::SparkTransformKeysUdf {
             last_value_wins: transform_keys.is_last_value_wins(),
             preserve_duplicates: transform_keys.preserves_duplicates(),
+            return_metadata: encode_metadata(transform_keys.return_metadata()),
         })
     } else if let Some(transform) = udf_inner.downcast_ref::<ArrayTransform>() {
         HigherOrderUdfKind::Transform(r#gen::SparkArrayTransformUdf {
             index_first: transform.is_index_first(),
+            return_metadata: encode_metadata(transform.return_metadata()),
         })
     } else if let Some(aggregate) = udf_inner.downcast_ref::<ArrayAggregate>() {
         HigherOrderUdfKind::Aggregate(r#gen::SparkArrayAggregateUdf {
             element_first: aggregate.is_element_first(),
+            return_metadata: encode_metadata(aggregate.return_metadata()),
         })
     } else if udf_inner.is::<ArrayExists>() {
         HigherOrderUdfKind::Exists(r#gen::SparkArrayExistsUdf {})
@@ -197,11 +208,11 @@ pub(super) fn try_encode_higher_order_udf(
             ansi_mode: sequence.ansi_mode(),
         })
     } else if let Some(coalesce_lazy) = udf_inner.downcast_ref::<CoalesceLazy>() {
-        let return_metadata = coalesce_lazy
-            .return_metadata()
-            .map(|meta| meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
-        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf { return_metadata })
+        HigherOrderUdfKind::CoalesceLazy(r#gen::CoalesceLazyUdf {
+            return_metadata: encode_metadata(coalesce_lazy.return_metadata()),
+        })
+    } else if udf_inner.is::<NullIfOnce>() {
+        HigherOrderUdfKind::NullifOnce(r#gen::NullIfOnceUdf {})
     } else if let Some(convert_tz) = udf_inner.downcast_ref::<ConvertTzLazy>() {
         HigherOrderUdfKind::ConvertTzLazy(r#gen::ConvertTzUdf {
             classic: convert_tz.classic(),
@@ -212,12 +223,15 @@ pub(super) fn try_encode_higher_order_udf(
         HigherOrderUdfKind::RegexpInstr(r#gen::SparkRegexpInstrUdf {
             ansi_mode: regexp_instr.ansi_mode(),
         })
-    } else if udf_inner.is::<ArrayZipWith>() {
-        HigherOrderUdfKind::ZipWith(r#gen::SparkArrayZipWithUdf {})
+    } else if let Some(zip_with) = udf_inner.downcast_ref::<ArrayZipWith>() {
+        HigherOrderUdfKind::ZipWith(r#gen::SparkArrayZipWithUdf {
+            return_metadata: encode_metadata(zip_with.return_metadata()),
+        })
     } else if let Some(map_zip_with) = udf_inner.downcast_ref::<MapZipWith>() {
         HigherOrderUdfKind::MapZipWith(r#gen::SparkMapZipWithUdf {
             ansi_mode: map_zip_with.ansi_mode(),
             session_timezone: map_zip_with.session_timezone().to_owned(),
+            return_metadata: encode_metadata(map_zip_with.return_metadata()),
         })
     } else {
         return plan_err!("unsupported higher-order function: {}", hof.name());

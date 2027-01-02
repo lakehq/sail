@@ -274,6 +274,22 @@ def test_drop_schema(unity_catalog: _native._catalog._unity.UnityCatalogProvider
         _cleanup_database(unity_catalog, cascade_database)
 
 
+def test_drop_nonempty_schema(
+    unity_catalog: _native._catalog._unity.UnityCatalogProvider,
+    unity_database: list[str],
+) -> None:
+    unity_catalog.create_table(
+        unity_database,
+        "t1",
+        _ID_COLUMN,
+        format="delta",
+        location=_location(unity_database, "t1"),
+    )
+    with pytest.raises(ValueError, match="Cannot delete schema with tables"):
+        unity_catalog.drop_database(unity_database)
+    assert unity_catalog.get_table(unity_database, "t1").name == "t1"
+
+
 def test_create_table(
     unity_catalog: _native._catalog._unity.UnityCatalogProvider,
     unity_database: list[str],

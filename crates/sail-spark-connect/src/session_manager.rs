@@ -24,6 +24,7 @@ use sail_session::session_manager::{
 };
 
 use crate::error::SparkResult;
+use crate::service::spark_broadcast_threshold;
 use crate::session::{SparkSession, SparkSessionOptions};
 
 /// The session mutator that makes a server session a Spark session.
@@ -71,7 +72,13 @@ impl ServerSessionMutator for SparkSessionMutator {
             .plan_config()
             .map_err(|e| internal_datafusion_err!("{e}"))?;
         let mut config = config;
+        let bytes =
+            spark_broadcast_threshold(&spark).map_err(|e| internal_datafusion_err!("{e}"))?;
         let options = config.options_mut();
+        options.optimizer.hash_join_single_partition_threshold = bytes;
+        if bytes == 0 {
+            options.optimizer.hash_join_single_partition_threshold_rows = 0;
+        }
         options.execution.enable_ansi_mode = plan_config.ansi_mode;
         set_spark_session_time_zone(options, &plan_config.session_timezone_id)?;
         Ok(config

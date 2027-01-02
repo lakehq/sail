@@ -38,6 +38,7 @@ use crate::parquet_schema::{
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, parquet_unscaled_integer,
     validate_parquet_field,
 };
+use crate::time_truncate::{field_needs_time_truncation, truncate_array_time_to_field};
 use crate::variant::{is_binary_variant_field, is_variant_arrow_field, is_variant_storage_type};
 
 pub const FIELD_DEFAULT_METADATA_KEY: &str = "sail.schema_evolution.default";
@@ -392,11 +393,24 @@ impl PhysicalExprAdapter for SchemaEvolutionPhysicalExprAdapter {
             matching: self.matching,
             cast_mode: self.cast_mode,
         };
-        if self.cast_mode == SchemaEvolutionCastMode::Parquet {
-            return rewriter.rewrite_parquet(expr);
-        }
-        expr.transform(|expr| rewriter.rewrite_expr(Arc::clone(&expr)))
-            .data()
+        // Resolve field projections before adapting columns, since a schema
+        // evolution cast can hide the original column from the Parquet reader.
+        expr.transform_down_up(
+            |expr| {
+                if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
+                    && (function.name() == "array_struct_field"
+                        || (self.cast_mode == SchemaEvolutionCastMode::Parquet
+                            && function.fun().inner().is::<GetFieldFunc>()))
+                    && let Some(value) =
+                        rewriter.project_parquet_access(&expr, function.return_type())?
+                {
+                    return Ok(Transformed::new(value, true, TreeNodeRecursion::Jump));
+                }
+                Ok(Transformed::no(expr))
+            },
+            |expr| rewriter.rewrite_expr(expr),
+        )
+        .data()
     }
 }
 
@@ -409,26 +423,6 @@ struct SchemaEvolutionPhysicalExprRewriter<'a> {
 }
 
 impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
-    fn rewrite_parquet(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
-        expr.transform_down(|expr| {
-            if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
-                && (function.name() == "array_struct_field"
-                    || ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(expr.as_ref())
-                        .is_some())
-                && let Some(value) = self.project_parquet_access(&expr, function.return_type())?
-            {
-                return Ok(Transformed::new(value, true, TreeNodeRecursion::Jump));
-            }
-            if let Some(column) = expr.downcast_ref::<Column>() {
-                let mut rewritten = self.rewrite_column(Arc::clone(&expr), column)?;
-                rewritten.tnr = TreeNodeRecursion::Jump;
-                return Ok(rewritten);
-            }
-            Ok(Transformed::no(expr))
-        })
-        .data()
-    }
-
     /// Push the requested result type through each accessor to the file column. Each
     /// enclosing struct or collection then casts only the children needed by the result.
     fn project_parquet_access(
@@ -436,9 +430,61 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         expr: &Arc<dyn PhysicalExpr>,
         requested: &DataType,
     ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-        let mut path = Vec::new();
-        if let Some(column) = parquet_struct_access(expr, &mut path) {
-            return self.project_parquet_path(column, &path, expr, requested);
+        // Delta ID scans strip internal field aliases before returning the
+        // logical column. Keep those aliases on the input side of the cast
+        // so that the file adapter can still resolve the projected field.
+        if let Some(cast) = expr.downcast_ref::<SchemaEvolutionCastColumnExpr>()
+            && cast.matching == StructFieldMatching::Name
+            && cast.cast_mode == SchemaEvolutionCastMode::Strict
+            && is_pure_name_structural_narrowing(&cast.input_field, &cast.target_field)
+        {
+            let target = cast
+                .target_field
+                .as_ref()
+                .clone()
+                .with_data_type(requested.clone());
+            let Some(input) = physical_projection(&cast.input_field, &target, cast.matching)?
+            else {
+                return Ok(None);
+            };
+            let Some(value) = self.project_parquet_access(&cast.expr, input.data_type())? else {
+                return Ok(None);
+            };
+            return Ok(Some(Arc::new(SchemaEvolutionCastColumnExpr {
+                expr: value,
+                input_field: input,
+                target_field: Arc::new(target),
+                ..cast.clone()
+            })));
+        }
+        // A scan projection may already carry a pruning cast for files
+        // whose schema needs no adaptation. Rebind only an exact subset of
+        // the logical column, never a cast that changes a value or field.
+        if let Some(cast) = expr.downcast_ref::<CastExpr>()
+            && let Some(column) = cast.expr().downcast_ref::<Column>()
+            && cast.cast_type() == requested
+            && let Ok(index) = self.logical_file_schema.index_of(column.name())
+            && physical_projection(
+                &self.logical_file_schema.fields()[index],
+                cast.target_field(),
+                StructFieldMatching::Name,
+            )?
+            .is_some_and(|field| field.data_type() == requested)
+        {
+            return self.project_parquet_path(column, &[], expr, requested);
+        }
+        if let Some(column) = expr.downcast_ref::<Column>() {
+            return self.project_parquet_path(column, &[], expr, requested);
+        }
+        if self.cast_mode == SchemaEvolutionCastMode::Parquet {
+            let mut path = Vec::new();
+            if let Some(column) = parquet_struct_access(expr, &mut path) {
+                return self.project_parquet_path(column, &path, expr, requested);
+            }
+        } else if !expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| {
+            f.name() == "array_struct_field" || f.fun().inner().is::<GetFieldFunc>()
+        }) {
+            return Ok(None);
         }
         if let Some(case) = expr.downcast_ref::<expressions::CaseExpr>()
             && case.expr().is_none()
@@ -488,7 +534,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
             {
                 Some(requested.clone())
             }
-            "array_struct_field" | "map_keys" | "map_values" | "map_extract" => {
+            "array_struct_field" | "map_keys" | "spark_map_keys" | "map_values" | "map_extract" => {
                 let item = match requested {
                     DataType::List(item)
                     | DataType::LargeList(item)
@@ -502,9 +548,9 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                         };
                         narrow_parquet_collection(field.data_type(), &[name], item.data_type())
                     }
-                    ("map_values" | "map_keys", []) => narrow_parquet_map(
+                    ("map_values" | "map_keys" | "spark_map_keys", []) => narrow_parquet_map(
                         field.data_type(),
-                        function.name() == "map_keys",
+                        matches!(function.name(), "map_keys" | "spark_map_keys"),
                         item.data_type(),
                     ),
                     ("map_extract", [key]) if key.is::<Literal>() => {
@@ -660,8 +706,33 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
             )?);
         }
         let target = logical.as_ref().clone().with_data_type(requested.clone());
-        validate_parquet_field(logical.name(), &target, physical, self.matching)?;
-        if requested == physical.data_type() && !field_needs_same_type_nullability_check(&target) {
+        if self.cast_mode == SchemaEvolutionCastMode::Parquet {
+            validate_parquet_field(logical.name(), &target, physical, self.matching)?;
+        }
+        // DataFusion clips nested casts by name. Expose a cast in the file's
+        // own schema, then adapt the retained fields by ID or physical name
+        // as usual, including renames and type promotions.
+        let clipped;
+        if path.is_empty() && requested != physical.data_type() {
+            let Some(projected) = physical_projection(physical, &target, self.matching)? else {
+                // An older file can lack the requested child. Evolve the full
+                // column first so the cast still has overlapping fields.
+                return Ok(None);
+            };
+            clipped = projected;
+            if clipped.data_type() != physical.data_type() {
+                leaf = Arc::new(CastExpr::new_with_target_field(
+                    leaf,
+                    Arc::clone(&clipped),
+                    None,
+                ));
+                physical = &clipped;
+            }
+        }
+        if requested == physical.data_type()
+            && !field_needs_same_type_nullability_check(&target)
+            && !field_needs_time_truncation(Some(physical), &target)
+        {
             return Ok(Some(leaf));
         }
         Ok(Some(self.apply_type_cast(leaf, &target, physical)?.data))
@@ -671,7 +742,9 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         &self,
         expr: Arc<dyn PhysicalExpr>,
     ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-        if let Some(transformed) = self.try_rewrite_struct_field_access(&expr)? {
+        if self.cast_mode != SchemaEvolutionCastMode::Parquet
+            && let Some(transformed) = self.try_rewrite_struct_field_access(&expr)?
+        {
             return Ok(Transformed::yes(transformed));
         }
         if let Some(column) = expr.downcast_ref::<Column>() {
@@ -833,7 +906,8 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         let needs_column_update =
             column.index() != physical_index || column.name() != physical_field.name();
         let needs_type_cast = logical_field.data_type() != physical_field.data_type()
-            || field_needs_same_type_nullability_check(logical_field);
+            || field_needs_same_type_nullability_check(logical_field)
+            || field_needs_time_truncation(Some(physical_field), logical_field);
 
         match (needs_column_update, needs_type_cast) {
             (false, false) => Ok(Transformed::no(expr)),
@@ -881,8 +955,6 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
             );
         }
 
-        // TODO: Expose a pruning target for PhysicalName and FieldId casts so Delta and Iceberg
-        // can prune nested Parquet leaves without weakening their field-identity semantics.
         if matches!(
             self.matching,
             StructFieldMatching::Name | StructFieldMatching::CaseInsensitiveName
@@ -907,6 +979,36 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         );
         Ok(Transformed::yes(Arc::new(cast)))
     }
+}
+
+/// Translate a projected array field path back to the physical schema.
+/// Decline the whole projection when any child is absent or ambiguous.
+fn physical_projection(
+    source: &Arc<Field>,
+    target: &Field,
+    matching: StructFieldMatching,
+) -> Result<Option<Arc<Field>>> {
+    let ty = match (source.data_type(), target.data_type()) {
+        (DataType::List(item), DataType::List(requested)) => {
+            physical_projection(item, requested, matching)?.map(DataType::List)
+        }
+        (DataType::LargeList(item), DataType::LargeList(requested)) => {
+            physical_projection(item, requested, matching)?.map(DataType::LargeList)
+        }
+        (DataType::Struct(fields), DataType::Struct(requested)) if requested.len() == 1 => {
+            let Some((_, child)) = find_matching_struct_field(fields, &requested[0], matching)?
+            else {
+                return Ok(None);
+            };
+            if fields.iter().filter(|f| f.name() == child.name()).count() != 1 {
+                return Ok(None);
+            }
+            physical_projection(child, &requested[0], matching)?
+                .map(|field| DataType::Struct(vec![field].into()))
+        }
+        _ => return Ok(Some(Arc::clone(source))),
+    };
+    Ok(ty.map(|ty| Arc::new(source.as_ref().clone().with_data_type(ty))))
 }
 
 fn narrow_parquet_struct(ty: &DataType, path: &[&str], requested: &DataType) -> Option<DataType> {
@@ -1044,6 +1146,7 @@ fn is_pure_name_structural_narrowing_inner(
             source.data_type() == target.data_type()
                 && !source.data_type().is_nested()
                 && !target.data_type().is_nested()
+                && !field_needs_time_truncation(Some(source), target)
         }
     }
 }
@@ -2512,17 +2615,7 @@ fn cast_array_with_schema_evolution_inner(
         );
     }
 
-    // 2. Variant storage
-    if is_variant_arrow_field(target_field) && is_variant_storage_type(source.data_type()) {
-        return cast_variant_array_with_schema_evolution(
-            source,
-            target_field,
-            parent_nulls,
-            cast_options,
-        );
-    }
-
-    // 3. Same DataType
+    // 2. Same DataType
     if source.data_type() == target_field.data_type() {
         if type_needs_same_type_nullability_check(target_field.data_type()) {
             validate_same_type_unchecked_nullability(
@@ -2532,7 +2625,17 @@ fn cast_array_with_schema_evolution_inner(
                 parent_nulls,
             )?;
         }
-        return Ok(Arc::clone(source));
+        return truncate_array_time_to_field(source, target_field);
+    }
+
+    // 3. Variant storage
+    if is_variant_arrow_field(target_field) && is_variant_storage_type(source.data_type()) {
+        return cast_variant_array_with_schema_evolution(
+            source,
+            target_field,
+            parent_nulls,
+            cast_options,
+        );
     }
 
     // 4. Target::RunEndEncoded (REE -> REE and Non-REE incl. Dict -> REE)
@@ -2774,7 +2877,10 @@ fn cast_array_with_schema_evolution_inner(
             matching,
             cast_mode,
         ),
-        _ => cast_with_options_euclid(source, target_field.data_type(), cast_options),
+        _ => {
+            let casted = cast_with_options_euclid(source, target_field.data_type(), cast_options)?;
+            truncate_array_time_to_field(&casted, target_field)
+        }
     }
 }
 
@@ -4795,6 +4901,34 @@ mod tests {
             Field::new(name, DataType::Int64, true)
                 .with_metadata(HashMap::from([(metadata_key.to_string(), id.to_string())])),
         )
+    }
+
+    #[test]
+    fn projected_list_uses_physical_field_identity() -> Result<()> {
+        let list = |fields: Vec<Arc<Field>>| {
+            let item = Field::new("element", DataType::Struct(fields.into()), true);
+            Arc::new(Field::new("a", DataType::List(Arc::new(item)), true))
+        };
+        let field = |name, id| field_with_id(name, PARQUET_FIELD_ID_META_KEY, id);
+        let source = list(vec![field("x", 7), field("old_x", 5)]);
+        let project = |target| {
+            physical_projection(&source, &list(vec![target]), StructFieldMatching::FieldId)
+        };
+        assert_eq!(project(field("x", 5))?, Some(list(vec![field("old_x", 5)])));
+        assert_eq!(project(field("x", 9))?, None);
+        let mapped = Field::new("x", DataType::Int64, true).with_metadata(HashMap::from([(
+            DELTA_COLUMN_MAPPING_PHYSICAL_NAME_METADATA_KEY.to_owned(),
+            "old_x".to_owned(),
+        )]));
+        assert_eq!(
+            physical_projection(
+                &source,
+                &list(vec![Arc::new(mapped)]),
+                StructFieldMatching::PhysicalName
+            )?,
+            Some(list(vec![field("old_x", 5)]))
+        );
+        Ok(())
     }
 
     #[test]

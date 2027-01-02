@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_expr::create_physical_expr;
-use datafusion_common::config::ConfigOptions;
 use datafusion_common::{DFSchema, Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -14,6 +11,7 @@ pub struct LiteralEvaluator {
     schema: DFSchema,
     input: RecordBatch,
     props: ExecutionProps,
+    ansi_mode: bool,
 }
 
 impl Default for LiteralEvaluator {
@@ -36,18 +34,24 @@ impl LiteralEvaluator {
             schema,
             input,
             props: ExecutionProps::new(),
+            ansi_mode: true,
         }
     }
 
-    pub fn with_config_options(config_options: Arc<ConfigOptions>) -> Self {
-        let mut out = Self::new();
-        out.props.mark_start_execution(config_options);
-        out
+    pub fn with_ansi_mode(mut self, ansi_mode: bool) -> Self {
+        self.ansi_mode = ansi_mode;
+        self
     }
 
     pub fn evaluate(&self, expr: &Expr) -> Result<ScalarValue> {
+        let expr = crate::string_to_time::rewrite_string_to_time_casts_in_expr(
+            expr.clone(),
+            &self.schema,
+            self.ansi_mode,
+        )?
+        .data;
         let expr = create_physical_expr(
-            expr,
+            &expr,
             &self.schema,
             &self.props,
             &PhysicalPlanningContext::default(),

@@ -8,17 +8,20 @@ use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanBuilder, Int32Array, MapArray, StructArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{cast, filter, take};
+use datafusion::arrow::compute::{filter, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use sail_common::spec::{SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME};
+use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
 use sail_common_datafusion::metadata::coerced_type_field;
 
 pub fn get_element_field(data_type: &DataType) -> Result<FieldRef> {
     match data_type {
-        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
-            Ok(field.clone())
-        }
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field) => Ok(field.clone()),
         _ => Ok(Arc::new(Field::new_list_field(
             get_element_type(data_type)?.clone(),
             true,
@@ -164,8 +167,8 @@ pub fn map_from_keys_values_offsets_nulls(
     let [key_field, value_field] = fields.as_ref() else {
         return internal_err!("expected two map entry fields");
     };
-    let keys = cast(&keys, key_field.data_type())?;
-    let values = cast(&values, value_field.data_type())?;
+    let keys = cast_array_positionally_recursively(&keys, key_field.data_type())?;
+    let values = cast_array_positionally_recursively(&values, value_field.data_type())?;
     let entries = StructArray::try_new(fields.clone(), vec![keys, values], None)?;
     Ok(Arc::new(MapArray::try_new(
         field.clone(),

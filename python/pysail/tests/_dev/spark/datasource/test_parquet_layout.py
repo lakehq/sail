@@ -154,6 +154,7 @@ def check_partitioned_rows(spark, path, rows, keys):
     return files
 
 
+@pytest.mark.suite(name="slow")
 def test_parquet_partitioned_write_file_count(spark, tmp_path):
     rows, keys = 100_000, 500
     df = spark.range(0, rows, 1, 4).selectExpr("id", f"id % {keys} AS p")
@@ -229,6 +230,7 @@ def test_parquet_partitioned_write_has_one_file_for_each_key_in_each_partition_o
     assert len(check_partitioned_rows(spark, path, rows, keys)) == tasks * keys
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.parametrize(
     "partitions",
     [lambda df: df.repartition("p"), lambda df: df.repartition(3, "p"), lambda df: df.repartitionByRange(5, "p")],
@@ -430,6 +432,7 @@ def test_parquet_write_preserves_repartition_across_union_subquery_and_cte(spark
         spark.sql("DROP VIEW IF EXISTS v_small")
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.skipif(is_jvm_spark(), reason="Sail option")
 def test_parquet_partitioned_write_with_more_keys_than_open_files(spark, tmp_path):
     rows, keys = 20_000, 500
@@ -1241,6 +1244,7 @@ def test_parquet_row_group_sizing_with_large_rows_and_shifting_column_skew(spark
     assert all(r <= 1400 for r in rg_rows), rg_rows
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.skipif(is_jvm_spark(), reason="Checks Sail Parquet sizing on sub-additive Arrow types")
 def test_parquet_sub_additive_arrow_types_sizing_and_readback(spark, tmp_path):
     # 1. RunEndEncoded(Int32, Utf8) under default settings must slice uniformly instead of
@@ -1431,6 +1435,7 @@ def _non_byte_array_dict_case(case):
     return spec
 
 
+@pytest.mark.suite(name="slow")
 @pytest.mark.timeout(120)
 @pytest.mark.skipif(is_jvm_spark(), reason="Arrow IPC non-byte-array Dictionary source is specific to Sail")
 @pytest.mark.parametrize(

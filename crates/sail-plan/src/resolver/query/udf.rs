@@ -52,8 +52,8 @@ impl PlanResolver<'_> {
             .await?;
         let input_names = Self::get_field_names(input.schema(), state)?;
         let function = self.resolve_python_udf(function, state)?;
-        let output_schema = match function.output_type {
-            DataType::Struct(fields) => Arc::new(Schema::new(fields)),
+        let output_schema = match function.output_field.data_type() {
+            DataType::Struct(fields) => Arc::new(Schema::new(fields.clone())),
             _ => {
                 return Err(PlanError::invalid(
                     "MapPartitions UDF output type must be struct",
@@ -170,8 +170,8 @@ impl PlanResolver<'_> {
         } = function;
         let function_name: String = function_name.into();
         let function = self.resolve_python_udf(function, state)?;
-        let output_fields = match function.output_type {
-            DataType::Struct(fields) => fields,
+        let output_fields = match function.output_field.data_type() {
+            DataType::Struct(fields) => fields.clone(),
             _ => {
                 return Err(PlanError::invalid(
                     "GroupMap UDF output type must be struct",
@@ -268,7 +268,10 @@ impl PlanResolver<'_> {
                 output_fields
                     .iter()
                     .map(|f| {
-                        let expr = Expr::Column(output_col.clone()).field(f.name());
+                        let expr = Self::finalize_python_udf_output_expr(
+                            Expr::Column(output_col.clone()).field(f.name()),
+                            f,
+                        );
                         let name = state.register_field(f);
                         Ok(expr.alias(name))
                     })
@@ -338,8 +341,8 @@ impl PlanResolver<'_> {
         }
         let function_name: String = function_name.into();
         let function = self.resolve_python_udf(function, state)?;
-        let output_fields = match function.output_type {
-            DataType::Struct(fields) => fields,
+        let output_fields = match function.output_field.data_type() {
+            DataType::Struct(fields) => fields.clone(),
             _ => {
                 return Err(PlanError::invalid(
                     "GroupMap UDF output type must be struct",
@@ -399,7 +402,10 @@ impl PlanResolver<'_> {
                 output_fields
                     .iter()
                     .map(|f| {
-                        let expr = Expr::Column(output_col.clone()).field(f.name());
+                        let expr = Self::finalize_python_udf_output_expr(
+                            Expr::Column(output_col.clone()).field(f.name()),
+                            f,
+                        );
                         let name = state.register_field(f);
                         Ok(expr.alias(name))
                     })

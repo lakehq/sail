@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
+use datafusion_common::metadata::ScalarAndMetadata;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
+use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
@@ -227,8 +228,10 @@ struct SharedCatalogTableKey {
 #[derive(Debug, Clone, Copy)]
 enum FieldVisibility {
     Visible,
-    /// An internal binding or a USING join key, available to qualified references.
+    /// A hidden input such as a USING join key, available to qualified references.
     Hidden,
+    /// A temporary binding for a previous expression in the same SELECT list.
+    Lateral,
     /// Scan metadata can be referenced by name, but never expanded by a star.
     Metadata {
         through_projection: bool,
@@ -263,6 +266,14 @@ impl FieldInfo {
 
     pub fn is_hidden(&self) -> bool {
         !matches!(self.visibility, FieldVisibility::Visible)
+    }
+
+    pub fn visible_in_wildcard(&self, qualified: bool) -> bool {
+        match self.visibility {
+            FieldVisibility::Visible => true,
+            FieldVisibility::Hidden => qualified,
+            FieldVisibility::Lateral | FieldVisibility::Metadata { .. } => false,
+        }
     }
 
     pub fn is_metadata(&self) -> bool {
@@ -361,9 +372,9 @@ pub(super) struct PlanResolverState {
     config: PlanResolverStateConfig,
     /// Named parameter values available while resolving a `WithParameters` query node.
     /// These provide placeholder types and support early `IDENTIFIER` evaluation.
-    param_values: std::collections::HashMap<String, ScalarValue>,
+    param_values: std::collections::HashMap<String, ScalarAndMetadata>,
     /// Positional parameter values available alongside `param_values`.
-    positional_param_values: Vec<ScalarValue>,
+    positional_param_values: Vec<ScalarAndMetadata>,
     /// Stack of in-scope lambda parameter frames (innermost last).
     /// Each frame holds the declared parameter names of one enclosing lambda
     /// function, along with the parameter field when the enclosing
@@ -485,8 +496,7 @@ impl PlanResolverState {
                 plan_ids,
                 origin,
                 name: String::new(),
-                // Temporary bindings must not participate in wildcard expansion.
-                visibility: FieldVisibility::Hidden,
+                visibility: FieldVisibility::Lateral,
             },
         );
         Ok(field_id)
@@ -961,7 +971,7 @@ impl PlanResolverState {
         &mut self.config
     }
 
-    pub fn placeholder_value(&self, id: &str) -> Option<&ScalarValue> {
+    pub fn placeholder_value(&self, id: &str) -> Option<&ScalarAndMetadata> {
         let key = id.get(1..)?;
         self.param_values.get(key).or_else(|| {
             let index = key.parse::<usize>().ok()?.checked_sub(1)?;
@@ -973,9 +983,12 @@ impl PlanResolverState {
     pub fn bind_query_parameters(&self, expr: Expr) -> datafusion_common::Result<Expr> {
         expr.transform(|expr| {
             if let Expr::Placeholder(parameter) = &expr
-                && let Some(value) = self.placeholder_value(&parameter.id)
+                && let Some(param) = self.placeholder_value(&parameter.id)
             {
-                return Ok(Transformed::yes(Expr::Literal(value.clone(), None)));
+                return Ok(Transformed::yes(Expr::Literal(
+                    param.value.clone(),
+                    param.metadata.clone(),
+                )));
             }
             Ok(Transformed::no(expr))
         })
@@ -1012,12 +1025,12 @@ impl PlanResolverState {
         let plan = if self.positional_param_values.is_empty() {
             plan
         } else {
-            plan.with_param_values(ParamValues::from(self.positional_param_values.clone()))?
+            plan.with_param_values(ParamValues::List(self.positional_param_values.clone()))?
         };
         if self.param_values.is_empty() {
             Ok(plan)
         } else {
-            Ok(plan.with_param_values(ParamValues::from(self.param_values.clone()))?)
+            Ok(plan.with_param_values(ParamValues::Map(self.param_values.clone()))?)
         }
     }
 
@@ -1025,8 +1038,8 @@ impl PlanResolverState {
     /// The previous parameter values are restored when the scope is dropped.
     pub fn enter_param_values_scope(
         &mut self,
-        named: std::collections::HashMap<String, ScalarValue>,
-        positional: Vec<ScalarValue>,
+        named: std::collections::HashMap<String, ScalarAndMetadata>,
+        positional: Vec<ScalarAndMetadata>,
     ) -> ParamValuesScope<'_> {
         ParamValuesScope::new(self, named, positional)
     }
@@ -1035,15 +1048,15 @@ impl PlanResolverState {
 /// Scope for parameter values used by IDENTIFIER clause evaluation.
 pub(crate) struct ParamValuesScope<'a> {
     state: &'a mut PlanResolverState,
-    previous_param_values: std::collections::HashMap<String, ScalarValue>,
-    previous_positional_param_values: Vec<ScalarValue>,
+    previous_param_values: std::collections::HashMap<String, ScalarAndMetadata>,
+    previous_positional_param_values: Vec<ScalarAndMetadata>,
 }
 
 impl<'a> ParamValuesScope<'a> {
     fn new(
         state: &'a mut PlanResolverState,
-        named: std::collections::HashMap<String, ScalarValue>,
-        positional: Vec<ScalarValue>,
+        named: std::collections::HashMap<String, ScalarAndMetadata>,
+        positional: Vec<ScalarAndMetadata>,
     ) -> Self {
         let previous_param_values = std::mem::replace(&mut state.param_values, named);
         let previous_positional_param_values =

@@ -5,8 +5,14 @@ public import Aeneas
 public import CoreModels
 public import PlanEngine.Extraction.TypesExternal
 public import PlanCore.Extraction
-public import PlanAnalyzer.Extraction
-public import PlanOptimizer.Extraction
+public import PlanAnalyzerImports.Extraction
+public import PlanAnalyzerScopes.Extraction
+public import PlanAnalyzerDesugar.Extraction
+public import PlanAnalyzerColumns.Extraction
+public import PlanAnalyzerTypes.Extraction
+public import PlanOptimizerLogical.Extraction
+public import PlanOptimizerSubqueries.Extraction
+public import PlanOptimizerPhysical.Extraction
 @[expose] public section
 open CoreModels Aeneas
 open Aeneas.Std hiding namespace core alloc
@@ -28,265 +34,323 @@ set_option maxRecDepth 2048
 
 namespace sail_plan_engine
 
-/-- [sail_plan_engine::computation::branch::Branch]
-    Source: 'crates/sail-plan-engine/src/computation/branch.rs', lines 6:0-6:38
-    Visibility: public -/
-def computation.branch.Branch (A : Type _) (B : Type _) := A × B
-
-/-- [sail_plan_engine::computation::Either]
-    Source: 'crates/sail-plan-engine/src/computation/mod.rs', lines 53:0-56:1
-    Visibility: public -/
-@[discriminant isize]
-inductive computation.Either (L : Type _) (R : Type _) where
-| Left : L → computation.Either L R
-| Right : R → computation.Either L R
-
-/-- Trait declaration: [sail_plan_engine::computation::Runtime]
-    Source: 'crates/sail-plan-engine/src/computation/mod.rs', lines 28:0-28:38
-    Visibility: public -/
-structure computation.Runtime (Self : Type _) (Responses : Type _) (Error :
-  Type _) where
-
-/-- [sail_plan_engine::computation::Progress]
-    Source: 'crates/sail-plan-engine/src/computation/mod.rs', lines 22:0-25:1
-    Visibility: public -/
-@[discriminant isize]
-inductive computation.Progress (O : Type _) (S : Type _) where
-| Complete : O → computation.Progress O S
-| Suspended : S → computation.Progress O S
-
-/-- Trait declaration: [sail_plan_engine::computation::Computation]
-    Source: 'crates/sail-plan-engine/src/computation/mod.rs', lines 31:0-50:1
-    Visibility: public -/
-structure computation.Computation (Self : Type _) (I : Type _) (R : Type _)
-  (Resp : Type _) (Err : Type _) (Self_Output : Type _) (Self_Suspension :
-  Type _) where
-  RuntimeInst : computation.Runtime R Resp Err
-  start : Self → I → R → RustM ((core.result.Result (computation.Progress
-    Self_Output Self_Suspension) Err) × R)
-  resume : Self → Self_Suspension → Resp → R → RustM
-    ((core.result.Result (computation.Progress Self_Output Self_Suspension)
-    Err) × R)
-
-/-- [sail_plan_engine::computation::loop::LoopControl]
-    Source: 'crates/sail-plan-engine/src/computation/loop.rs', lines 6:0-9:1
-    Visibility: public -/
-@[discriminant isize]
-inductive computation.loop.LoopControl (S : Type _) (O : Type _) where
-| Continue : S → computation.loop.LoopControl S O
-| Break : O → computation.loop.LoopControl S O
-
-/-- [sail_plan_engine::computation::loop::LoopOutcome]
-    Source: 'crates/sail-plan-engine/src/computation/loop.rs', lines 12:0-15:1
-    Visibility: public -/
-@[discriminant isize]
-inductive computation.loop.LoopOutcome (S : Type _) (O : Type _) where
-| Completed : O → computation.loop.LoopOutcome S O
-| LimitReached : S → computation.loop.LoopOutcome S O
-
-/-- [sail_plan_engine::computation::loop::LoopSuspension]
-    Source: 'crates/sail-plan-engine/src/computation/loop.rs', lines 18:0-21:1
-    Visibility: public -/
-structure computation.loop.LoopSuspension (SA : Type _) where
-  remaining : Std.U32
-  inner : SA
-
-/-- [sail_plan_engine::computation::loop::Loop]
-    Source: 'crates/sail-plan-engine/src/computation/loop.rs', lines 24:0-27:1
-    Visibility: public -/
-structure computation.loop.Loop (A : Type _) where
-  body : A
-  max_iterations : Std.U32
-
-/-- [sail_plan_engine::computation::Never]
-    Source: 'crates/sail-plan-engine/src/computation/mod.rs', lines 19:0-19:17
-    Visibility: public -/
-inductive computation.Never where
-
-/-- Trait declaration: [sail_plan_engine::computation::pure::PureStep]
-    Source: 'crates/sail-plan-engine/src/computation/pure.rs', lines 6:0-10:1
-    Visibility: public -/
-structure computation.pure.PureStep (Self : Type _) (I : Type _) (R : Type _)
-  (Err : Type _) (Self_Output : Type _) where
-  run : Self → I → R → RustM ((core.result.Result Self_Output Err) × R)
-
-/-- [sail_plan_engine::computation::pure::Pure]
-    Source: 'crates/sail-plan-engine/src/computation/pure.rs', lines 13:0-13:26
+/-- [sail_plan_engine::runtime::messages::RequestId]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 20:0-20:30
     Visibility: public -/
 @[reducible]
-def computation.pure.Pure (T : Type _) := T
+def runtime.messages.RequestId := Std.U64
 
-/-- [sail_plan_engine::computation::then::Then]
-    Source: 'crates/sail-plan-engine/src/computation/then.rs', lines 6:0-6:36
-    Visibility: public -/
-def computation.then.Then (A : Type _) (B : Type _) := A × B
-
-/-- [sail_plan_engine::computation::traverse::Traverse]
-    Source: 'crates/sail-plan-engine/src/computation/traverse.rs', lines 8:0-8:30
+/-- [sail_plan_engine::runtime::messages::ScopeId]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 25:0-25:28
     Visibility: public -/
 @[reducible]
-def computation.traverse.Traverse (A : Type _) := A
+def runtime.messages.ScopeId := Std.U32
 
-/-- [sail_plan_engine::computation::traverse::TraverseStep]
-    Source: 'crates/sail-plan-engine/src/computation/traverse.rs', lines 10:0-13:1 -/
-structure computation.traverse.TraverseStep (Output : Type _) (Suspension :
-  Type _) where
-  states : alloc.vec.Vec (computation.Progress Output Suspension)
-  any_suspended : Bool
-
-/-- [sail_plan_engine::computation::with_context::WithContext]
-    Source: 'crates/sail-plan-engine/src/computation/with_context.rs', lines 6:0-6:33
-    Visibility: public -/
-@[reducible]
-def computation.with_context.WithContext (A : Type _) := A
-
-/-- [sail_plan_engine::runtime::RequestId]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 16:0-16:30
-    Visibility: public -/
-@[reducible]
-def runtime.RequestId := Std.U64
-
-/-- [sail_plan_engine::runtime::ScopeId]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 20:0-20:28
-    Visibility: public -/
-@[reducible]
-def runtime.ScopeId := Std.U32
-
-/-- [sail_plan_engine::runtime::RequestKind]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 24:0-27:1
+/-- [sail_plan_engine::runtime::messages::RequestKind]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 30:0-38:1
     Visibility: public -/
 @[discriminant isize]
-inductive runtime.RequestKind where
-| ResolveSource : runtime.RequestKind
-| PlanScanRead : runtime.RequestKind
+inductive runtime.messages.RequestKind where
+| ResolveSource : runtime.messages.RequestKind
+| DiscoverFunction : runtime.messages.RequestKind
+| ResolvePivot : runtime.messages.RequestKind
+| BindFunction : runtime.messages.RequestKind
+| CommandAnalysis : runtime.messages.RequestKind
+| PlanScanRead : runtime.messages.RequestKind
+| PrepareCommand : runtime.messages.RequestKind
 
-/-- [sail_plan_engine::runtime::DecodedSourceOption]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 31:0-34:1
+/-- [sail_plan_engine::runtime::messages::CommandPrepareRequest]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 254:0-260:1
     Visibility: public -/
-structure runtime.DecodedSourceOption where
-  key : alloc.string.String
-  value : alloc.string.String
-
-/-- [sail_plan_engine::runtime::SourceLookupSyntax]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 38:0-48:1
-    Visibility: public -/
-@[discriminant isize]
-inductive runtime.SourceLookupSyntax where
-| NamedTable :
-  alloc.vec.Vec alloc.string.String →
-  alloc.vec.Vec runtime.DecodedSourceOption →
-  runtime.SourceLookupSyntax
-| DataSource :
-  core.option.Option alloc.string.String →
-  alloc.vec.Vec alloc.string.String →
-  alloc.vec.Vec runtime.DecodedSourceOption →
-  runtime.SourceLookupSyntax
-
-/-- [sail_plan_engine::runtime::SnapshotLookupSelector]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 52:0-57:1
-    Visibility: public -/
-@[discriminant isize]
-inductive runtime.SnapshotLookupSelector where
-| Latest : runtime.SnapshotLookupSelector
-| Version : Std.I64 → runtime.SnapshotLookupSelector
-| TimestampMicroseconds : Std.I64 → runtime.SnapshotLookupSelector
-| BranchOrTag : alloc.string.String → runtime.SnapshotLookupSelector
-
-/-- [sail_plan_engine::runtime::SourceLookupRequest]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 61:0-65:1
-    Visibility: public -/
-structure runtime.SourceLookupRequest where
+structure runtime.messages.CommandPrepareRequest where
   site : sail_plan_core.graph.id.SiteId
-  «syntax» : runtime.SourceLookupSyntax
-  selector : runtime.SnapshotLookupSelector
+  command : sail_plan_core.graph.id.CommandId
+  origin : sail_plan_core.graph.origin.Origin
+  for_explain : Bool
+  command_fragment : sail_plan_core.graph.PlanGraph
 
-/-- [sail_plan_engine::runtime::ScanReadLookupRequest]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 69:0-77:1
+/-- [sail_plan_engine::runtime::messages::CommandAnalysisRequest]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 243:0-249:1
     Visibility: public -/
-structure runtime.ScanReadLookupRequest where
+structure runtime.messages.CommandAnalysisRequest where
+  site : sail_plan_core.graph.id.SiteId
+  command : sail_plan_core.graph.id.CommandId
+  origin : sail_plan_core.graph.origin.Origin
+  round : Std.U8
+  command_fragment : sail_plan_core.graph.PlanGraph
+
+/-- [sail_plan_engine::runtime::messages::ScanReadLookupRequest]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 227:0-236:1
+    Visibility: public -/
+structure runtime.messages.ScanReadLookupRequest where
   site : sail_plan_core.graph.id.SiteId
   scan_relation : sail_plan_core.graph.id.RelationId
+  origin : sail_plan_core.graph.origin.Origin
   source_format : alloc.string.String
   source_identifier : alloc.string.String
   snapshot_version : core.option.Option alloc.string.String
-  candidate_filters : alloc.vec.Vec sail_plan_core.graph.id.ExpressionId
-  graph_snapshot : sail_plan_core.graph.PlanGraph
+  candidate_indices : alloc.vec.Vec Std.U32
+  filter_fragment : core.option.Option
+    sail_plan_core.graph.expression.fragment.ExpressionFragment
 
-/-- [sail_plan_engine::runtime::RequestPayload]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 81:0-84:1
+/-- [sail_plan_engine::runtime::messages::FunctionBindArgumentDescriptor]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 217:0-223:1
+    Visibility: public -/
+structure runtime.messages.FunctionBindArgumentDescriptor where
+  field : sail_plan_core.graph.data_type.Field
+  «alias» : core.option.Option alloc.string.String
+  lambda_parameters : core.option.Option (alloc.vec.Vec alloc.string.String)
+  literal_value : core.option.Option sail_plan_core.graph.value.TypedValue
+  constant_fragment : core.option.Option
+    sail_plan_core.graph.expression.fragment.ExpressionFragment
+
+/-- [sail_plan_engine::runtime::messages::FunctionBindLookupRequest]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 193:0-213:1
+    Visibility: public -/
+structure runtime.messages.FunctionBindLookupRequest where
+  site : sail_plan_core.graph.id.SiteId
+  expression : sail_plan_core.graph.id.ExpressionId
+  origin : sail_plan_core.graph.origin.Origin
+  «name» : alloc.vec.Vec alloc.string.String
+  inline_id : core.option.Option Std.U32
+  discovered_target_handle : core.option.Option Std.U32
+  is_distinct : Bool
+  is_user_defined : Bool
+  is_internal : core.option.Option Bool
+  ignore_nulls : core.option.Option Bool
+  has_filter : Bool
+  has_order_by : Bool
+  is_window : Bool
+  is_generator : Bool
+  symbols : sail_plan_core.graph.symbol.SymbolTable
+  data_types : alloc.vec.Vec sail_plan_core.graph.data_type.DataType
+  values : sail_plan_core.graph.value.ValueStore
+  arguments : alloc.vec.Vec runtime.messages.FunctionBindArgumentDescriptor
+  order_by_fields : alloc.vec.Vec sail_plan_core.graph.data_type.Field
+
+/-- [sail_plan_engine::runtime::messages::PivotLookupRequest]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 184:0-189:1
+    Visibility: public -/
+structure runtime.messages.PivotLookupRequest where
+  site : sail_plan_core.graph.id.SiteId
+  relation : sail_plan_core.graph.id.RelationId
+  origin : sail_plan_core.graph.origin.Origin
+  pivot_fragment : sail_plan_core.graph.PlanGraph
+
+/-- [sail_plan_engine::runtime::messages::FunctionDiscoverLookupRequest]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 169:0-178:1
+    Visibility: public -/
+structure runtime.messages.FunctionDiscoverLookupRequest where
+  site : sail_plan_core.graph.id.SiteId
+  expression : sail_plan_core.graph.id.ExpressionId
+  origin : sail_plan_core.graph.origin.Origin
+  «name» : alloc.vec.Vec alloc.string.String
+  inline_id : core.option.Option Std.U32
+  inline_is_aggregate : Bool
+  is_user_defined : Bool
+  is_internal : core.option.Option Bool
+
+/-- [sail_plan_engine::runtime::messages::SnapshotLookupSelector]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 151:0-164:1
     Visibility: public -/
 @[discriminant isize]
-inductive runtime.RequestPayload where
-| ResolveSource : runtime.SourceLookupRequest → runtime.RequestPayload
-| PlanScanRead : runtime.ScanReadLookupRequest → runtime.RequestPayload
+inductive runtime.messages.SnapshotLookupSelector where
+| Latest : runtime.messages.SnapshotLookupSelector
+| Version : Std.I64 → runtime.messages.SnapshotLookupSelector
+| TimestampMicroseconds : Std.I64 → runtime.messages.SnapshotLookupSelector
+| BranchOrTag : alloc.string.String → runtime.messages.SnapshotLookupSelector
+| VersionExpression :
+  sail_plan_core.graph.id.ExpressionId →
+  sail_plan_core.graph.expression.fragment.ExpressionFragment →
+  runtime.messages.SnapshotLookupSelector
+| TimestampExpression :
+  sail_plan_core.graph.id.ExpressionId →
+  sail_plan_core.graph.expression.fragment.ExpressionFragment →
+  runtime.messages.SnapshotLookupSelector
 
-/-- [sail_plan_engine::runtime::Request]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 88:0-94:1
+/-- [sail_plan_engine::runtime::messages::SourceSchemaDescriptor]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 143:0-147:1
     Visibility: public -/
-structure runtime.Request where
-  id : runtime.RequestId
+structure runtime.messages.SourceSchemaDescriptor where
+  symbols : sail_plan_core.graph.symbol.SymbolTable
+  data_types : alloc.vec.Vec sail_plan_core.graph.data_type.DataType
+  schema : sail_plan_core.graph.data_type.Schema
+
+/-- [sail_plan_engine::runtime::messages::DecodedSourceOption]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 136:0-139:1
+    Visibility: public -/
+structure runtime.messages.DecodedSourceOption where
+  key : alloc.string.String
+  value : alloc.string.String
+
+/-- [sail_plan_engine::runtime::messages::SourceLookupSyntax]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 98:0-132:1
+    Visibility: public -/
+@[discriminant isize]
+inductive runtime.messages.SourceLookupSyntax where
+| NamedTable :
+  alloc.vec.Vec alloc.string.String →
+  alloc.vec.Vec runtime.messages.DecodedSourceOption →
+  runtime.messages.SourceLookupSyntax
+| DataSource :
+  core.option.Option alloc.string.String →
+  core.option.Option runtime.messages.SourceSchemaDescriptor →
+  alloc.vec.Vec alloc.string.String →
+  alloc.vec.Vec runtime.messages.DecodedSourceOption →
+  Bool →
+  runtime.messages.SourceLookupSyntax
+| TableFunction :
+  alloc.vec.Vec alloc.string.String →
+  core.option.Option
+    sail_plan_core.graph.expression.fragment.ExpressionFragment →
+  alloc.vec.Vec (core.option.Option alloc.string.String) →
+  alloc.vec.Vec runtime.messages.DecodedSourceOption →
+  sail_plan_core.graph.id.RelationId →
+  runtime.messages.SourceLookupSyntax
+| DynamicTable :
+  alloc.vec.Vec runtime.messages.DecodedSourceOption →
+  sail_plan_core.graph.id.RelationId →
+  runtime.messages.SourceLookupSyntax
+| LocalRelation : alloc.string.String → runtime.messages.SourceLookupSyntax
+| Extension :
+  alloc.string.String →
+  sail_plan_core.graph.id.RelationId →
+  Std.U32 →
+  runtime.messages.SourceLookupSyntax
+| Command :
+  sail_plan_core.graph.PlanGraph →
+  runtime.messages.SourceLookupSyntax
+
+/-- [sail_plan_engine::runtime::messages::SourceLookupRequest]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 87:0-94:1
+    Visibility: public -/
+structure runtime.messages.SourceLookupRequest where
+  site : sail_plan_core.graph.id.SiteId
+  origin : sail_plan_core.graph.origin.Origin
+  «syntax» : runtime.messages.SourceLookupSyntax
+  selector : runtime.messages.SnapshotLookupSelector
+  metadata_references : alloc.vec.Vec (alloc.vec.Vec alloc.string.String)
+  use_temp_view_schema_stub : Bool
+
+/-- [sail_plan_engine::runtime::messages::RequestPayload]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 52:0-60:1
+    Visibility: public -/
+@[discriminant isize]
+inductive runtime.messages.RequestPayload where
+| ResolveSource :
+  runtime.messages.SourceLookupRequest →
+  runtime.messages.RequestPayload
+| DiscoverFunction :
+  runtime.messages.FunctionDiscoverLookupRequest →
+  runtime.messages.RequestPayload
+| ResolvePivot :
+  runtime.messages.PivotLookupRequest →
+  runtime.messages.RequestPayload
+| BindFunction :
+  runtime.messages.FunctionBindLookupRequest →
+  runtime.messages.RequestPayload
+| AnalyzeCommand :
+  runtime.messages.CommandAnalysisRequest →
+  runtime.messages.RequestPayload
+| PlanScanRead :
+  runtime.messages.ScanReadLookupRequest →
+  runtime.messages.RequestPayload
+| PrepareCommand :
+  runtime.messages.CommandPrepareRequest →
+  runtime.messages.RequestPayload
+
+/-- [sail_plan_engine::runtime::messages::Request]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 42:0-48:1
+    Visibility: public -/
+structure runtime.messages.Request where
+  id : runtime.messages.RequestId
   operation_id : Std.U64
-  scope : runtime.ScopeId
-  kind : runtime.RequestKind
-  payload : runtime.RequestPayload
+  scope : runtime.messages.ScopeId
+  kind : runtime.messages.RequestKind
+  payload : runtime.messages.RequestPayload
 
-/-- [sail_plan_engine::runtime::ScanReadLookupResponse]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 98:0-101:1
+/-- [sail_plan_engine::runtime::messages::CommandPrepareResponse]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 274:0-276:1
     Visibility: public -/
-structure runtime.ScanReadLookupResponse where
+structure runtime.messages.CommandPrepareResponse where
+  requires_driver_handle : core.option.Option Bool
+
+/-- [sail_plan_engine::runtime::messages::ScanReadLookupResponse]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 264:0-267:1
+    Visibility: public -/
+structure runtime.messages.ScanReadLookupResponse where
   filter_statuses : alloc.vec.Vec
-    sail_plan_optimizer.physical.reads.FilterPushdownStatus
+    sail_plan_optimizer.physical.import_scan_reads.FilterPushdownStatus
   partition_count : Std.U32
 
-/-- [sail_plan_engine::runtime::ResponsePayload]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 105:0-108:1
+/-- [sail_plan_engine::runtime::messages::ResponsePayload]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 74:0-82:1
     Visibility: public -/
 @[discriminant isize]
-inductive runtime.ResponsePayload where
+inductive runtime.messages.ResponsePayload where
 | SourceResolved :
-  sail_plan_analyzer.analysis.source.ExternalSourceDescription →
-  runtime.ResponsePayload
-| ScanReadPlanned : runtime.ScanReadLookupResponse → runtime.ResponsePayload
+  sail_plan_analyzer.analysis.source.types.ResolvedSourcePayload →
+  runtime.messages.ResponsePayload
+| FunctionDiscovered :
+  sail_plan_core.graph.expression.FunctionInvocationCapabilities →
+  runtime.messages.ResponsePayload
+| PivotResolved :
+  sail_plan_analyzer.analysis.pivot.ExternalPivotResolution →
+  runtime.messages.ResponsePayload
+| FunctionBound :
+  sail_plan_core.graph.resources.ExternalFunctionBinding →
+  runtime.messages.ResponsePayload
+| CommandAnalyzed :
+  sail_plan_analyzer.analysis.source.types.ExternalCommandAnalysis →
+  runtime.messages.ResponsePayload
+| ScanReadPlanned :
+  runtime.messages.ScanReadLookupResponse →
+  runtime.messages.ResponsePayload
+| CommandPrepared :
+  runtime.messages.CommandPrepareResponse →
+  runtime.messages.ResponsePayload
 
-/-- [sail_plan_engine::runtime::Response]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 112:0-118:1
+/-- [sail_plan_engine::runtime::messages::Response]
+    Source: 'crates/sail-plan-engine/src/runtime/messages.rs', lines 64:0-70:1
     Visibility: public -/
-structure runtime.Response where
-  id : runtime.RequestId
+structure runtime.messages.Response where
+  id : runtime.messages.RequestId
   operation_id : Std.U64
-  scope : runtime.ScopeId
-  kind : runtime.RequestKind
-  payload : runtime.ResponsePayload
+  scope : runtime.messages.ScopeId
+  kind : runtime.messages.RequestKind
+  payload : runtime.messages.ResponsePayload
 
-/-- [sail_plan_engine::runtime::RequestSlot]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 122:0-125:1 -/
-structure runtime.RequestSlot where
-  index : Std.Usize
-  id : runtime.RequestId
+/-- [sail_plan_engine::runtime::state::RequestExpectation]
+    Source: 'crates/sail-plan-engine/src/runtime/state.rs', lines 183:0-188:1 -/
+structure runtime.state.RequestExpectation where
+  id : runtime.messages.RequestId
+  scope : runtime.messages.ScopeId
+  kind : runtime.messages.RequestKind
+  origin : sail_plan_core.graph.origin.Origin
 
-/-- [sail_plan_engine::runtime::ResponseBatch]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 128:0-128:47 -/
-@[reducible]
-def runtime.ResponseBatch := alloc.vec.Vec runtime.Response
-
-/-- [sail_plan_engine::runtime::RequestExpectation]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 149:0-153:1 -/
-structure runtime.RequestExpectation where
-  id : runtime.RequestId
-  scope : runtime.ScopeId
-  kind : runtime.RequestKind
-
-/-- [sail_plan_engine::runtime::PlanningRuntime]
-    Source: 'crates/sail-plan-engine/src/runtime/mod.rs', lines 156:0-165:1 -/
-structure runtime.PlanningRuntime where
+/-- [sail_plan_engine::runtime::state::PlanningRuntime]
+    Source: 'crates/sail-plan-engine/src/runtime/state.rs', lines 15:0-24:1 -/
+structure runtime.state.PlanningRuntime where
   operation_id : Std.U64
-  current_scope : runtime.ScopeId
+  current_scope : runtime.messages.ScopeId
+  next_scope_id : Std.U32
   next_request_id : Std.U64
-  remaining_rewrite_steps : Std.U32
-  remaining_requests : Std.U32
-  pending_requests : alloc.vec.Vec runtime.Request
-  expectations : alloc.vec.Vec runtime.RequestExpectation
-  retired_scopes : alloc.vec.Vec runtime.ScopeId
+  active_scopes : alloc.vec.Vec runtime.messages.ScopeId
+  pending_requests : alloc.vec.Vec runtime.messages.Request
+  expectations : alloc.vec.Vec runtime.state.RequestExpectation
+  retired_scopes : alloc.vec.Vec runtime.messages.ScopeId
+
+/-- [sail_plan_engine::runtime::state::RequestSlot]
+    Source: 'crates/sail-plan-engine/src/runtime/state.rs', lines 154:0-158:1 -/
+structure runtime.state.RequestSlot where
+  index : Std.Usize
+  id : runtime.messages.RequestId
+  origin : sail_plan_core.graph.origin.Origin
+
+/-- [sail_plan_engine::runtime::state::ResponseBatch]
+    Source: 'crates/sail-plan-engine/src/runtime/state.rs', lines 161:0-161:47 -/
+@[reducible]
+def runtime.state.ResponseBatch := alloc.vec.Vec runtime.messages.Response
 
 /-- [sail_plan_engine::schedule::markers::AnalyzedPlan]
     Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 20:0-22:1
@@ -295,171 +359,333 @@ structure schedule.markers.AnalyzedPlan where
   graph : sail_plan_core.graph.PlanGraph
 
 /-- [sail_plan_engine::schedule::markers::Plan]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 84:0-87:1 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 109:0-112:1 -/
 structure schedule.markers.Plan (M : Type _) where
   graph : sail_plan_core.graph.PlanGraph
   marker : core.marker.PhantomData M
 
-/-- [sail_plan_engine::schedule::markers::DispatchPlan]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 48:0-50:1
-    Visibility: public -/
-structure schedule.markers.DispatchPlan where
-  graph : sail_plan_core.graph.PlanGraph
-
-/-- [sail_plan_engine::schedule::markers::InputValidatedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 140:0-140:39 -/
-@[reducible]
-def schedule.markers.InputValidatedMarker := Unit
-
 /-- [sail_plan_engine::schedule::markers::AnalyzedMarker]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 145:0-145:33 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 232:0-232:33 -/
 @[reducible]
 def schedule.markers.AnalyzedMarker := Unit
 
+/-- [sail_plan_engine::schedule::markers::PhysicalPlan]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 56:0-58:1
+    Visibility: public -/
+structure schedule.markers.PhysicalPlan where
+  graph : sail_plan_core.graph.PlanGraph
+
+/-- [sail_plan_engine::schedule::markers::InputValidatedMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 217:0-217:39 -/
+@[reducible]
+def schedule.markers.InputValidatedMarker := Unit
+
+/-- [sail_plan_engine::schedule::markers::DesugaredMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 220:0-220:34 -/
+@[reducible]
+def schedule.markers.DesugaredMarker := Unit
+
+/-- [sail_plan_engine::schedule::markers::ColumnsResolvedMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 223:0-223:40 -/
+@[reducible]
+def schedule.markers.ColumnsResolvedMarker := Unit
+
+/-- [sail_plan_engine::schedule::markers::FunctionsResolvedMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 227:0-227:42 -/
+@[reducible]
+def schedule.markers.FunctionsResolvedMarker := Unit
+
 /-- [sail_plan_engine::schedule::markers::LogicalInvariant]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 153:0-153:35 -/
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 238:0-238:35 -/
 @[reducible]
 def schedule.markers.LogicalInvariant := Unit
 
-/-- [sail_plan_engine::schedule::markers::Apply]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 183:0-183:41 -/
+/-- [sail_plan_engine::schedule::markers::SourcesPreparedMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 245:0-245:40 -/
 @[reducible]
-def schedule.markers.Apply (R : Type _) := R
+def schedule.markers.SourcesPreparedMarker := Unit
 
-/-- [sail_plan_engine::schedule::markers::Optional]
-    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 213:0-216:1 -/
-structure schedule.markers.Optional (A : Type _) where
-  enabled : Bool
-  inner : A
+/-- [sail_plan_engine::schedule::markers::EffectsPlannedMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 253:0-253:39 -/
+@[reducible]
+def schedule.markers.EffectsPlannedMarker := Unit
 
-/-- [sail_plan_engine::schedule::pipeline::PlanningOperation]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 21:0-24:1
+/-- [sail_plan_engine::schedule::markers::DomainsConsistentMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 262:0-262:42 -/
+@[reducible]
+def schedule.markers.DomainsConsistentMarker := Unit
+
+/-- [sail_plan_engine::schedule::markers::StrategiesSelectedMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 272:0-272:43 -/
+@[reducible]
+def schedule.markers.StrategiesSelectedMarker := Unit
+
+/-- [sail_plan_engine::schedule::markers::RequirementsMetMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 283:0-283:40 -/
+@[reducible]
+def schedule.markers.RequirementsMetMarker := Unit
+
+/-- [sail_plan_engine::schedule::markers::ExchangesValidMarker]
+    Source: 'crates/sail-plan-engine/src/schedule/markers.rs', lines 295:0-295:39 -/
+@[reducible]
+def schedule.markers.ExchangesValidMarker := Unit
+
+/-- [sail_plan_engine::schedule::pipeline::ancestry::ViewSiteRange]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/ancestry.rs', lines 12:0-16:1 -/
+structure schedule.pipeline.ancestry.ViewSiteRange where
+  start_site : Std.U32
+  end_site : Std.U32
+  child_ancestry : alloc.vec.Vec alloc.string.String
+
+/-- [sail_plan_engine::schedule::steps::checks::PendingCommandPrepareItem]
+    Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 21:0-25:1 -/
+structure schedule.steps.checks.PendingCommandPrepareItem where
+  command : sail_plan_core.graph.id.CommandId
+  site : sail_plan_core.graph.id.SiteId
+  origin : sail_plan_core.graph.origin.Origin
+
+/-- [sail_plan_engine::schedule::steps::checks::PendingCommandAnalysisItem]
+    Source: 'crates/sail-plan-engine/src/schedule/steps/checks.rs', lines 14:0-19:1 -/
+structure schedule.steps.checks.PendingCommandAnalysisItem where
+  command : sail_plan_core.graph.id.CommandId
+  site : sail_plan_core.graph.id.SiteId
+  origin : sail_plan_core.graph.origin.Origin
+  round : Std.U8
+
+/-- [sail_plan_engine::schedule::pipeline::state::PendingWait]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 130:0-134:1 -/
+structure schedule.pipeline.state.PendingWait (T : Type _) where
+  item : T
+  origin : sail_plan_core.graph.origin.Origin
+  slot : runtime.state.RequestSlot
+
+/-- [sail_plan_engine::schedule::pipeline::state::EngineStage]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 136:0-221:1 -/
+@[discriminant isize]
+inductive schedule.pipeline.state.EngineStage where
+| BindScopes :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  schedule.pipeline.state.EngineStage
+| CollectSources :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  schedule.pipeline.state.EngineStage
+| WaitSources :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    sail_plan_analyzer.analysis.source.types.PendingSourceItem) →
+  schedule.pipeline.state.EngineStage
+| CollectDiscoveries :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  schedule.pipeline.state.EngineStage
+| WaitDiscoveries :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem)
+    →
+  schedule.pipeline.state.EngineStage
+| CollectPivots :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  schedule.pipeline.state.EngineStage
+| WaitPivots :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  runtime.messages.ScopeId →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    sail_plan_analyzer.analysis.pivot.PendingPivotItem) →
+  schedule.pipeline.state.EngineStage
+| RetirePivotScope :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  runtime.messages.ScopeId →
+  schedule.pipeline.state.EngineStage
+| Desugar :
+  schedule.markers.Plan schedule.markers.InputValidatedMarker →
+  schedule.pipeline.state.EngineStage
+| CollectDesugaredDiscoveries :
+  schedule.markers.Plan schedule.markers.DesugaredMarker →
+  schedule.pipeline.state.EngineStage
+| WaitDesugaredDiscoveries :
+  schedule.markers.Plan schedule.markers.DesugaredMarker →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionDiscoveryItem)
+    →
+  schedule.pipeline.state.EngineStage
+| ResolveColumns :
+  schedule.markers.Plan schedule.markers.DesugaredMarker →
+  schedule.pipeline.state.EngineStage
+| PropagateAndCollectFunctions :
+  schedule.markers.Plan schedule.markers.ColumnsResolvedMarker →
+  schedule.pipeline.state.EngineStage
+| CollectReadyFunctions :
+  schedule.markers.Plan schedule.markers.ColumnsResolvedMarker →
+  sail_plan_analyzer.analysis.resolve_functions.queue.FunctionBindingQueue →
+  schedule.pipeline.state.EngineStage
+| WaitFunctions :
+  schedule.markers.Plan schedule.markers.ColumnsResolvedMarker →
+  sail_plan_analyzer.analysis.resolve_functions.queue.FunctionBindingQueue →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    sail_plan_analyzer.analysis.resolve_functions.discover.PendingFunctionItem)
+    →
+  schedule.pipeline.state.EngineStage
+| ResolveFunctions :
+  schedule.markers.Plan schedule.markers.ColumnsResolvedMarker →
+  schedule.pipeline.state.EngineStage
+| CheckTypes :
+  schedule.markers.Plan schedule.markers.FunctionsResolvedMarker →
+  schedule.pipeline.state.EngineStage
+| CollectCommandAnalysis :
+  schedule.markers.Plan schedule.markers.AnalyzedMarker →
+  schedule.pipeline.state.EngineStage
+| WaitCommandAnalysis :
+  schedule.markers.Plan schedule.markers.AnalyzedMarker →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    schedule.steps.checks.PendingCommandAnalysisItem) →
+  schedule.pipeline.state.EngineStage
+| FinishOrOptimize :
+  schedule.markers.Plan schedule.markers.AnalyzedMarker →
+  schedule.pipeline.state.EngineStage
+| WaitPreparedSubqueryFunctions :
+  schedule.markers.Plan schedule.markers.AnalyzedMarker →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    sail_plan_optimizer.logical.rewrite_subqueries.PreparedSystemCallSpec) →
+  schedule.pipeline.state.EngineStage
+| LogicalSimplify :
+  schedule.markers.Plan schedule.markers.LogicalInvariant →
+  Bool →
+  Std.U32 →
+  schedule.pipeline.state.EngineStage
+| LogicalPushDown :
+  schedule.markers.Plan schedule.markers.LogicalInvariant →
+  Bool →
+  Std.U32 →
+  schedule.pipeline.state.EngineStage
+| LogicalOptimizeProjections :
+  schedule.markers.Plan schedule.markers.LogicalInvariant →
+  Bool →
+  Std.U32 →
+  schedule.pipeline.state.EngineStage
+| CollectScanReads :
+  schedule.markers.Plan schedule.markers.LogicalInvariant →
+  schedule.pipeline.state.EngineStage
+| WaitScanReads :
+  schedule.markers.Plan schedule.markers.LogicalInvariant →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    sail_plan_optimizer.physical.import_scan_reads.ScanReadCandidate) →
+  schedule.pipeline.state.EngineStage
+| CollectCommandPreparations :
+  schedule.markers.Plan schedule.markers.SourcesPreparedMarker →
+  schedule.pipeline.state.EngineStage
+| WaitCommandPreparations :
+  schedule.markers.Plan schedule.markers.SourcesPreparedMarker →
+  alloc.vec.Vec (schedule.pipeline.state.PendingWait
+    schedule.steps.checks.PendingCommandPrepareItem) →
+  schedule.pipeline.state.EngineStage
+| PlanEffects :
+  schedule.markers.Plan schedule.markers.SourcesPreparedMarker →
+  schedule.pipeline.state.EngineStage
+| CheckDomains :
+  schedule.markers.Plan schedule.markers.EffectsPlannedMarker →
+  schedule.pipeline.state.EngineStage
+| SelectPhysicalStrategies :
+  schedule.markers.Plan schedule.markers.DomainsConsistentMarker →
+  schedule.pipeline.state.EngineStage
+| EnforcePhysicalRequirements :
+  schedule.markers.Plan schedule.markers.StrategiesSelectedMarker →
+  schedule.pipeline.state.EngineStage
+| ValidateExchanges :
+  schedule.markers.Plan schedule.markers.RequirementsMetMarker →
+  schedule.pipeline.state.EngineStage
+| BindColumns :
+  schedule.markers.Plan schedule.markers.ExchangesValidMarker →
+  schedule.pipeline.state.EngineStage
+| FinalizePhysical :
+  schedule.markers.PhysicalPlan →
+  schedule.pipeline.state.EngineStage
+
+/-- [sail_plan_engine::schedule::pipeline::state::ScheduleMode]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 27:0-30:1
     Visibility: public -/
 @[discriminant isize]
-inductive schedule.pipeline.PlanningOperation where
-| Analyze : schedule.pipeline.PlanningOperation
-| Compile : schedule.pipeline.PlanningOperation
+inductive schedule.pipeline.state.ScheduleMode where
+| Analyze : schedule.pipeline.state.ScheduleMode
+| Compile : schedule.pipeline.state.ScheduleMode
 
-/-- [sail_plan_engine::schedule::pipeline::PlanningOutput]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 28:0-31:1
+/-- [sail_plan_engine::schedule::pipeline::state::PlanningState]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 63:0-70:1
+    Visibility: public -/
+structure schedule.pipeline.state.PlanningState where
+  mode : schedule.pipeline.state.ScheduleMode
+  observable : Bool
+  max_optimization_rounds : Std.U32
+  runtime : runtime.state.PlanningRuntime
+  site_ancestry : alloc.vec.Vec (sail_plan_core.graph.id.SiteId ×
+    (alloc.vec.Vec alloc.string.String))
+  stage : schedule.pipeline.state.EngineStage
+
+/-- [sail_plan_engine::schedule::pipeline::state::PlanningStep]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 41:0-44:1
+    Visibility: public -/
+structure schedule.pipeline.state.PlanningStep where
+  rule : alloc.string.String
+  scope : runtime.messages.ScopeId
+
+/-- [sail_plan_engine::schedule::pipeline::state::PlanningOutput]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 34:0-37:1
     Visibility: public -/
 @[discriminant isize]
-inductive schedule.pipeline.PlanningOutput where
-| Analyzed : schedule.markers.AnalyzedPlan → schedule.pipeline.PlanningOutput
-| Dispatch : schedule.markers.DispatchPlan → schedule.pipeline.PlanningOutput
+inductive schedule.pipeline.state.PlanningOutput where
+| Analyzed :
+  schedule.markers.AnalyzedPlan →
+  schedule.pipeline.state.PlanningOutput
+| Physical :
+  schedule.markers.PhysicalPlan →
+  schedule.pipeline.state.PlanningOutput
 
-/-- [sail_plan_engine::schedule::steps::LookupScanReadSuspension]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 303:0-306:1 -/
-structure schedule.steps.LookupScanReadSuspension where
-  candidate : sail_plan_optimizer.physical.reads.ScanReadCandidate
-  slot : runtime.RequestSlot
-
-/-- [sail_plan_engine::schedule::steps::LookupSourceSuspension]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 79:0-82:1 -/
-structure schedule.steps.LookupSourceSuspension where
-  item : sail_plan_analyzer.analysis.source.PendingSourceItem
-  slot : runtime.RequestSlot
-
-/-- [sail_plan_engine::schedule::pipeline::ScheduleSuspension]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 115:0-118:1 -/
-structure schedule.pipeline.ScheduleSuspension where
-  inner : computation.Either (computation.Either computation.Never
-    (computation.Either computation.Never (computation.Either
-    ((schedule.markers.Plan schedule.markers.InputValidatedMarker) ×
-    (alloc.vec.Vec (computation.Progress
-    sail_plan_analyzer.analysis.source.ResolvedSourceEntry
-    schedule.steps.LookupSourceSuspension))) computation.Never)))
-    (computation.Either computation.Never (computation.Either computation.Never
-    (computation.Either (computation.Either computation.Never
-    (computation.Either (computation.loop.LoopSuspension computation.Never)
-    computation.Never)) (computation.Either computation.Never
-    (computation.Either ((schedule.markers.Plan
-    schedule.markers.LogicalInvariant) × (alloc.vec.Vec (computation.Progress
-    sail_plan_optimizer.physical.reads.ScanReadDecision
-    schedule.steps.LookupScanReadSuspension))) computation.Never)))))
-  max_rounds : Std.U32
-
-/-- [sail_plan_engine::schedule::pipeline::Continuation]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 45:0-49:1
-    Visibility: public -/
-structure schedule.pipeline.Continuation where
-  operation : schedule.pipeline.PlanningOperation
-  runtime : runtime.PlanningRuntime
-  state : schedule.pipeline.ScheduleSuspension
-
-/-- [sail_plan_engine::schedule::pipeline::PlanningStep]
-    Source: 'crates/sail-plan-engine/src/schedule/pipeline.rs', lines 34:0-42:1
+/-- [sail_plan_engine::schedule::pipeline::state::PlanningProgress]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 47:0-59:1
     Visibility: public -/
 @[discriminant isize]
-inductive schedule.pipeline.PlanningStep where
-| Complete :
-  schedule.pipeline.PlanningOutput →
-  schedule.pipeline.PlanningStep
+inductive schedule.pipeline.state.PlanningProgress where
+| Advanced :
+  schedule.pipeline.state.PlanningState →
+  schedule.pipeline.state.PlanningStep →
+  schedule.pipeline.state.PlanningProgress
 | Suspended :
-  schedule.pipeline.Continuation →
-  alloc.vec.Vec runtime.Request →
-  alloc.vec.Vec runtime.ScopeId →
-  schedule.pipeline.PlanningStep
-| Failed : sail_plan_core.error.PlanError → schedule.pipeline.PlanningStep
+  schedule.pipeline.state.PlanningState →
+  alloc.vec.Vec runtime.messages.Request →
+  alloc.vec.Vec runtime.messages.ScopeId →
+  schedule.pipeline.state.PlanningProgress
+| Complete :
+  schedule.pipeline.state.PlanningOutput →
+  schedule.pipeline.state.PlanningProgress
+| Failed :
+  sail_plan_core.error.PlanError →
+  schedule.pipeline.state.PlanningProgress
 
-/-- [sail_plan_engine::schedule::steps::FinalizePhysicalAndDispatchStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 369:0-369:50 -/
-@[reducible]
-def schedule.steps.FinalizePhysicalAndDispatchStep := Unit
+/-- [sail_plan_engine::schedule::pipeline::state::StateHead]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 109:0-115:1 -/
+structure schedule.pipeline.state.StateHead where
+  mode : schedule.pipeline.state.ScheduleMode
+  observable : Bool
+  max_optimization_rounds : Std.U32
+  runtime : runtime.state.PlanningRuntime
+  site_ancestry : alloc.vec.Vec (sail_plan_core.graph.id.SiteId ×
+    (alloc.vec.Vec alloc.string.String))
 
-/-- [sail_plan_engine::schedule::steps::LookupScanRead]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 301:0-301:33 -/
-@[reducible]
-def schedule.steps.LookupScanRead := Unit
-
-/-- [sail_plan_engine::schedule::steps::CollectScanReadRequestsStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 282:0-282:46 -/
-@[reducible]
-def schedule.steps.CollectScanReadRequestsStep := Unit
-
-/-- [sail_plan_engine::schedule::steps::AcceptBestEffortLogicalStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 258:0-258:46 -/
-@[reducible]
-def schedule.steps.AcceptBestEffortLogicalStep := Unit
-
-/-- [sail_plan_engine::schedule::steps::LogicalOptimizationRound]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 204:0-204:43 -/
-@[reducible]
-def schedule.steps.LogicalOptimizationRound := Unit
-
-/-- [sail_plan_engine::schedule::steps::PrepareLogicalStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 188:0-188:37 -/
-@[reducible]
-def schedule.steps.PrepareLogicalStep := Unit
-
-/-- [sail_plan_engine::schedule::steps::FinishAnalyzeStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 172:0-172:36 -/
-@[reducible]
-def schedule.steps.FinishAnalyzeStep := Unit
-
-/-- [sail_plan_engine::schedule::steps::SelectOperationArmStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 153:0-155:1 -/
-structure schedule.steps.SelectOperationArmStep where
-  operation : schedule.pipeline.PlanningOperation
-
-/-- [sail_plan_engine::schedule::steps::ImportSourcesAndAnalyzeStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 126:0-126:46 -/
-@[reducible]
-def schedule.steps.ImportSourcesAndAnalyzeStep := Unit
-
-/-- [sail_plan_engine::schedule::steps::LookupSource]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 77:0-77:31 -/
-@[reducible]
-def schedule.steps.LookupSource := Unit
-
-/-- [sail_plan_engine::schedule::steps::BuildPendingSourceRequestsStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 56:0-56:49 -/
-@[reducible]
-def schedule.steps.BuildPendingSourceRequestsStep := Unit
-
-/-- [sail_plan_engine::schedule::steps::CollectPendingSourcesStep]
-    Source: 'crates/sail-plan-engine/src/schedule/steps.rs', lines 39:0-39:44 -/
-@[reducible]
-def schedule.steps.CollectPendingSourcesStep := Unit
+/-- [sail_plan_engine::schedule::pipeline::state::StepOutcome]
+    Source: 'crates/sail-plan-engine/src/schedule/pipeline/state.rs', lines 102:0-107:1 -/
+@[discriminant isize]
+inductive schedule.pipeline.state.StepOutcome where
+| Continue :
+  schedule.pipeline.state.PlanningState →
+  schedule.pipeline.state.StepOutcome
+| Advanced :
+  schedule.pipeline.state.PlanningState →
+  alloc.string.String →
+  schedule.pipeline.state.StepOutcome
+| Suspended :
+  schedule.pipeline.state.PlanningState →
+  schedule.pipeline.state.StepOutcome
+| Complete :
+  schedule.pipeline.state.PlanningOutput →
+  schedule.pipeline.state.StepOutcome
 
 end sail_plan_engine

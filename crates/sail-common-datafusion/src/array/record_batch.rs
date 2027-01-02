@@ -2,17 +2,22 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use datafusion::arrow::compute::CastOptions;
-use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
-use datafusion_common::{DataFusionError, Result};
-
-use crate::array::container_walk::{StructMatchMode, WalkConfig, walk_arrow_array};
-pub use crate::array::container_walk::{
-    cast_timestamp_relaxed_tz_euclid, cast_with_options_euclid, mask_inactive_slots,
-    prepare_list_values_and_offsets, restore_inactive_nulls_after_mask,
-    transform_arrow_array_with_fields, visible_offset_slice,
+use datafusion::arrow::datatypes::{
+    DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit, UnionFields,
 };
+use datafusion_common::format::DEFAULT_CAST_OPTIONS;
+use datafusion_common::{DataFusionError, Result};
+use datafusion_expr::ColumnarValue;
+use sail_common::datetime::timezone::SparkTimeZone;
+
+pub use crate::array::container_walk::{
+    StructMatchMode, WalkConfig, cast_timestamp_relaxed_tz_euclid, cast_with_options_euclid,
+    mask_inactive_slots, prepare_list_values_and_offsets, restore_inactive_nulls_after_mask,
+    transform_arrow_array_with_fields, visible_offset_slice, walk_arrow_array,
+};
+use crate::array::encoding::try_new_null_array;
 pub use crate::array::ipc::{read_record_batches, record_batch_with_schema, write_record_batches};
 pub use crate::array::relabel::{
     can_relabel_allowing_dropped_type_metadata, can_relabel_zero_copy,
@@ -22,9 +27,48 @@ pub use crate::array::relabel::{
     relabel_schema_timestamps,
 };
 pub use crate::array::timestamp_shift::{
-    TimestampShiftDirection, cast_timestamp_array_tz_and_unit_masked, shift_timestamp_array_ticks,
+    TimestampShiftDirection, cast_date_to_timestamp_masked,
+    cast_timestamp_array_tz_and_unit_masked, shift_timestamp_array_ticks,
     shift_timestamp_array_ticks_masked,
 };
+use crate::data_type::normalize_map_entries_nullability;
+use crate::metadata::{
+    SPARK_TIME_PRECISION_METADATA_KEY, field_with_time_precision,
+    may_contain_nested_field_metadata, time_data_type_for_precision, time_precision_for_data_type,
+};
+use crate::time_truncate::{
+    field_needs_time_truncation_for_coercion, truncate_array_time_to_field,
+};
+use crate::utils::scalar::scalar_from_array;
+
+/// Adapts a [`ColumnarValue`] whose physical storage already matches `target_type` so nested
+/// child [`Field`] definitions (metadata and nullability) match `target_type`.
+pub fn relabel_columnar_to_type(
+    value: ColumnarValue,
+    target_type: &DataType,
+) -> Result<ColumnarValue> {
+    if !may_contain_nested_field_metadata(target_type) || &value.data_type() == target_type {
+        return Ok(value);
+    }
+    match value {
+        ColumnarValue::Array(array) => {
+            if can_relabel_zero_copy(array.data_type(), target_type) {
+                relabel_array(&array, target_type).map(ColumnarValue::Array)
+            } else {
+                cast_array_positionally_recursively(&array, target_type).map(ColumnarValue::Array)
+            }
+        }
+        ColumnarValue::Scalar(scalar) => {
+            let array = scalar.to_array_of_size(1)?;
+            let relabeled = if can_relabel_zero_copy(array.data_type(), target_type) {
+                relabel_array(&array, target_type)?
+            } else {
+                cast_array_positionally_recursively(&array, target_type)?
+            };
+            scalar_from_array(&relabeled, 0).map(ColumnarValue::Scalar)
+        }
+    }
+}
 
 pub fn cast_record_batch_positionally(
     batch: RecordBatch,
@@ -35,7 +79,10 @@ pub fn cast_record_batch_positionally(
     let columns = fields
         .iter()
         .zip(columns)
-        .map(|(field, column)| cast_array_positionally_recursively(column, field.data_type()))
+        .map(|(field, column)| {
+            let casted = cast_array_positionally_recursively(column, field.data_type())?;
+            truncate_array_time_to_field(&casted, field)
+        })
         .collect::<Result<Vec<_>>>()?;
     if columns.is_empty() {
         Ok(RecordBatch::try_new_with_options(
@@ -45,6 +92,150 @@ pub fn cast_record_batch_positionally(
         )?)
     } else {
         Ok(RecordBatch::try_new(schema, columns)?)
+    }
+}
+
+/// Normalizes an inbound Spark Connect `LocalRelation` Arrow schema when no explicit Spark
+/// schema accompanies the IPC stream, matching Spark's `ArrowUtils.fromArrowSchema`:
+/// - `Time64(Nanosecond)` tagged with valid `"SPARK::time::precision"` (`0..=9`) resolves to the
+///   2-tier physical `Time64` representation for `TIME(p)`.
+/// - Untagged `Time64(Nanosecond)` defaults to `TIME(6)` (`Time64(Microsecond)`), because PySpark's
+///   Arrow wire conversion (`to_arrow_type(TimeType)`) serializes `TimeType(6)` as untagged
+///   `time64[ns]`.
+pub fn normalize_local_relation_schema(schema: &Schema) -> Schema {
+    let fields: Fields = schema
+        .fields()
+        .iter()
+        .map(|f| Arc::new(normalize_local_relation_field(f)))
+        .collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+fn replace_encoded_leaf_time_type(dt: &DataType, target_leaf: DataType) -> DataType {
+    match dt {
+        DataType::Dictionary(k, v) => DataType::Dictionary(
+            k.clone(),
+            Box::new(replace_encoded_leaf_time_type(v, target_leaf)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => {
+            let mut inner = values
+                .as_ref()
+                .clone()
+                .with_data_type(replace_encoded_leaf_time_type(
+                    values.data_type(),
+                    target_leaf,
+                ));
+            inner
+                .metadata_mut()
+                .remove(SPARK_TIME_PRECISION_METADATA_KEY);
+            DataType::RunEndEncoded(Arc::clone(run_ends), Arc::new(inner))
+        }
+        _ => target_leaf,
+    }
+}
+
+fn normalize_local_relation_field(field: &Field) -> Field {
+    normalize_local_relation_field_inner(field, true)
+}
+
+fn normalize_local_relation_field_inner(field: &Field, promote_nullable: bool) -> Field {
+    let nullable = field.is_nullable()
+        || (promote_nullable && crate::data_type::logical_values_nullable(field.data_type()));
+    let field = field.clone().with_nullable(nullable);
+    if crate::schema::is_opaque_storage_field(&field) {
+        return field;
+    }
+    let leaf = crate::data_type::unwrap_encoded_field(&field);
+    let raw_p = leaf
+        .metadata()
+        .get(SPARK_TIME_PRECISION_METADATA_KEY)
+        .and_then(|raw| raw.parse::<u8>().ok());
+    match leaf.data_type() {
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let p = raw_p.filter(|&p| p <= 9).unwrap_or(6);
+            let target_dt =
+                replace_encoded_leaf_time_type(field.data_type(), time_data_type_for_precision(p));
+            field_with_time_precision(field.with_data_type(target_dt), p)
+        }
+        DataType::Time64(TimeUnit::Microsecond)
+        | DataType::Time32(TimeUnit::Millisecond | TimeUnit::Second) => {
+            if let Some(default_p) = time_precision_for_data_type(leaf.data_type()) {
+                let p = raw_p.filter(|&p| p <= default_p).unwrap_or(default_p);
+                let target_dt =
+                    replace_encoded_leaf_time_type(field.data_type(), leaf.data_type().clone());
+                field_with_time_precision(field.with_data_type(target_dt), p)
+            } else {
+                field
+            }
+        }
+        _ => {
+            let normalized_dt = normalize_local_relation_data_type(field.data_type());
+            field.with_data_type(normalized_dt)
+        }
+    }
+}
+
+fn normalize_local_relation_data_type(data_type: &DataType) -> DataType {
+    if crate::variant::is_marked_variant_storage_type(data_type) {
+        return data_type.clone();
+    }
+    match data_type {
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| Arc::new(normalize_local_relation_field(f)))
+                .collect(),
+        ),
+        DataType::List(item) => DataType::List(Arc::new(normalize_local_relation_field(item))),
+        DataType::LargeList(item) => {
+            DataType::LargeList(Arc::new(normalize_local_relation_field(item)))
+        }
+        DataType::FixedSizeList(item, size) => {
+            DataType::FixedSizeList(Arc::new(normalize_local_relation_field(item)), *size)
+        }
+        DataType::ListView(item) => {
+            DataType::ListView(Arc::new(normalize_local_relation_field(item)))
+        }
+        DataType::LargeListView(item) => {
+            DataType::LargeListView(Arc::new(normalize_local_relation_field(item)))
+        }
+        DataType::Map(entries, sorted) => {
+            let entries_dt = match entries.data_type() {
+                DataType::Struct(kv) if let [key_field, val_field] = kv.as_ref() => {
+                    DataType::Struct(
+                        vec![
+                            Arc::new(normalize_local_relation_field_inner(key_field, false)),
+                            Arc::new(normalize_local_relation_field_inner(val_field, true)),
+                        ]
+                        .into(),
+                    )
+                }
+                other => normalize_local_relation_data_type(other),
+            };
+            let normalized_entries = normalize_map_entries_nullability(
+                entries.as_ref().clone().with_data_type(entries_dt),
+                false,
+            );
+            DataType::Map(Arc::new(normalized_entries), *sorted)
+        }
+        DataType::Dictionary(key_type, val_type) => DataType::Dictionary(
+            key_type.clone(),
+            Box::new(normalize_local_relation_data_type(val_type)),
+        ),
+        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
+            Arc::clone(run_ends),
+            Arc::new(normalize_local_relation_field(values)),
+        ),
+        DataType::Union(fields, mode) => {
+            let (type_ids, new_fields): (Vec<i8>, Vec<FieldRef>) = fields
+                .iter()
+                .map(|(id, f)| (id, Arc::new(normalize_local_relation_field(f))))
+                .unzip();
+            UnionFields::try_new(type_ids, new_fields)
+                .map(|uf| DataType::Union(uf, *mode))
+                .unwrap_or_else(|_| data_type.clone())
+        }
+        _ => data_type.clone(),
     }
 }
 
@@ -114,6 +305,8 @@ pub fn cast_array_recursively(src: &ArrayRef, target_type: &DataType) -> Result<
         WalkConfig {
             cast_options: &cast_options,
             mask_inactive: false,
+            compact_inactive_buffers: false,
+            try_cast_bubble_up: false,
             struct_matching: StructMatchMode::ByNameCaseInsensitive,
         },
         &mut |arr, _, tf, _| {
@@ -159,6 +352,97 @@ pub fn cast_array_positionally_recursively(
             Ok(None)
         },
     )
+}
+
+/// Strictly casts `src` to `target_field` using coercion struct-matching semantics (reordering
+/// unique same-name-set structs by name, and matching renamed or duplicate-name structs
+/// positionally), skipping inactive container child slots, converting session-timezone
+/// `DATE`/`TIMESTAMP` leaves when `spark_timezone` is `Some`, and truncating sub-precision
+/// `TIME(p)` digits when needed.
+pub fn cast_array_for_coercion(
+    src: &ArrayRef,
+    source_field: Option<&Field>,
+    target_field: &Field,
+    spark_timezone: Option<SparkTimeZone>,
+) -> Result<ArrayRef> {
+    let needs_trunc = field_needs_time_truncation_for_coercion(source_field, target_field);
+    if src.data_type() == target_field.data_type() && !needs_trunc {
+        return Ok(Arc::clone(src));
+    }
+
+    let fallback_src;
+    let src_field = match source_field {
+        Some(f) => f,
+        None => {
+            fallback_src = Field::new("item", src.data_type().clone(), true);
+            &fallback_src
+        }
+    };
+
+    let casted = walk_arrow_array(
+        src,
+        src_field,
+        target_field,
+        None,
+        WalkConfig {
+            cast_options: &DEFAULT_CAST_OPTIONS,
+            mask_inactive: true,
+            compact_inactive_buffers: false,
+            try_cast_bubble_up: false,
+            struct_matching: StructMatchMode::Coercion,
+        },
+        &mut |arr, _, tf, active_mask| {
+            if arr.data_type().is_null() {
+                return Ok(Some(try_new_null_array(tf.data_type(), arr.len())?));
+            }
+            if matches!(
+                arr.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) && matches!(tf.data_type(), DataType::Time32(_) | DataType::Time64(_))
+            {
+                return Ok(Some(crate::string_to_time::cast_string_array_to_time_leaf(
+                    arr,
+                    tf,
+                    false,
+                    active_mask,
+                )?));
+            }
+            if let Some(tz) = spark_timezone {
+                match (arr.data_type(), tf.data_type()) {
+                    (DataType::Timestamp(_, _), DataType::Timestamp(_, _)) => {
+                        return Ok(Some(cast_timestamp_array_tz_and_unit_masked(
+                            arr,
+                            tf.data_type(),
+                            tz,
+                            false,
+                            active_mask,
+                        )?));
+                    }
+                    (
+                        DataType::Date32 | DataType::Date64,
+                        DataType::Timestamp(to_unit, to_tz @ Some(_)),
+                    ) => {
+                        return Ok(Some(cast_date_to_timestamp_masked(
+                            arr,
+                            *to_unit,
+                            to_tz.clone(),
+                            tz,
+                            false,
+                            active_mask,
+                        )?));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None)
+        },
+    )?;
+
+    if needs_trunc {
+        truncate_array_time_to_field(&casted, target_field)
+    } else {
+        Ok(casted)
+    }
 }
 
 #[cfg(test)]

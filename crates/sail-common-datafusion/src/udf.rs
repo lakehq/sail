@@ -23,8 +23,7 @@ use datafusion_expr::{
 use sail_common::impl_dyn_object_traits;
 use sail_common::utils::object::DynObject;
 
-use crate::array::record_batch::cast_array_positionally_recursively;
-use crate::array::relabel::{can_relabel_zero_copy, relabel_array};
+pub use crate::array::record_batch::relabel_columnar_to_type;
 use crate::data_type::unwrap_dictionary_and_ree;
 use crate::metadata::{
     TYPE_METADATA_KEYS, coerced_type_field, field_has_type_metadata, field_time_precision,
@@ -74,36 +73,6 @@ fn has_child_fields(dt: &DataType) -> bool {
         DataType::Dictionary(_, v) => has_child_fields(v.as_ref()),
         DataType::RunEndEncoded(_, _) => true,
         other => other.is_nested(),
-    }
-}
-
-/// Relabels (zero-copy whenever physical storage matches) a [`ColumnarValue`] so nested child
-/// [`Field`] metadata matches `target_type` (required by `RecordBatch::try_new`'s strict
-/// `Field::PartialEq` verification).
-pub fn relabel_columnar_to_type(
-    value: ColumnarValue,
-    target_type: &DataType,
-) -> Result<ColumnarValue> {
-    if !has_child_fields(target_type) || &value.data_type() == target_type {
-        return Ok(value);
-    }
-    match value {
-        ColumnarValue::Array(array) => {
-            if can_relabel_zero_copy(array.data_type(), target_type) {
-                relabel_array(&array, target_type).map(ColumnarValue::Array)
-            } else {
-                cast_array_positionally_recursively(&array, target_type).map(ColumnarValue::Array)
-            }
-        }
-        ColumnarValue::Scalar(scalar) => {
-            let array = scalar.to_array_of_size(1)?;
-            let relabeled = if can_relabel_zero_copy(array.data_type(), target_type) {
-                relabel_array(&array, target_type)?
-            } else {
-                cast_array_positionally_recursively(&array, target_type)?
-            };
-            ScalarValue::try_from_array(&relabeled, 0).map(ColumnarValue::Scalar)
-        }
     }
 }
 

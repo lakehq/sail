@@ -19,7 +19,7 @@ use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
-    pub(super) fn resolve_expression_literal(
+    pub(in crate::resolver) fn resolve_expression_literal(
         &self,
         literal: spec::Literal,
         state: &mut PlanResolverState,

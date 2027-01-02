@@ -935,17 +935,25 @@ fn format_timestamp_field(
 /// the forbidden CDATA terminator in ordinary text.
 /// StAX uses hexadecimal whitespace references.
 fn escape_text(s: &str) -> String {
-    quick_xml::escape::minimal_escape(s)
-        .replace("]]>", "]]&gt;")
-        .replace("&#13;", "&#xd;")
+    quick_xml::escape::minimal_escape(s).replace("&#13;", "&#xd;")
 }
 
+/// Match StAX attribute escaping rules without escaping `]]>` (which is valid
+/// in attribute values and left literal by StAX).
 fn escape_attr(s: &str) -> String {
-    quick_xml::escape::minimal_escape(s)
-        .replace('"', "&quot;")
-        .replace("&#13;", "&#xd;")
-        .replace('\n', "&#xa;")
-        .replace('\t', "&#x9;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#xd;"),
+            '\n' => out.push_str("&#xa;"),
+            '\t' => out.push_str("&#x9;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn push_element(
@@ -1021,16 +1029,19 @@ mod tests {
 
     #[test]
     fn test_escape_text() {
-        // Spark escapes only `&` and `<`. `>` stays literal.
+        // Spark escapes `&`, `<`, `\r`, and `]]>` in text content. Standalone `>` stays literal.
         assert_eq!(escape_text("a & b < c > d"), "a &amp; b &lt; c > d");
+        assert_eq!(escape_text("a]]>b"), "a]]&gt;b");
         assert_eq!(escape_text("clean"), "clean");
     }
 
     #[test]
     fn test_escape_attr() {
-        // Spark escapes `&`, `<` and `"` in attributes. `>` and `'` stay literal.
+        // Spark escapes `&`, `<`, `"`, and whitespace controls in attributes. `>`, `'`, and `]]>` stay literal.
         assert_eq!(escape_attr(r#"say "hi""#), "say &quot;hi&quot;");
         assert_eq!(escape_attr("it's > that"), "it's > that");
+        assert_eq!(escape_attr("a]]>b"), "a]]>b");
+        assert_eq!(escape_attr("a\r\n\tb"), "a&#xd;&#xa;&#x9;b");
     }
 
     #[test]

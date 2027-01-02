@@ -243,6 +243,9 @@ Feature: TIMESTAMP cast to TIMESTAMP_NTZ compares with TIMESTAMP_NTZ constants
       | ntz    | 5  |
       | ntz    | 6  |
 
+  # Intentional divergence from Spark's buggy UnwrapCastInBinaryComparison on spring-forward gap
+  # row id = 1 (2020-03-08 02:30:00 -> 03:30:00 PDT = 10:30:00Z).
+  @sail-only
   Scenario: Filters on a UNION of TIMESTAMP_NTZ and TIMESTAMP columns compare with a DST-gap constant (America/Los_Angeles)
     Given config spark.sql.session.timeZone = America/Los_Angeles
     When query
@@ -258,4 +261,5 @@ Feature: TIMESTAMP cast to TIMESTAMP_NTZ compares with TIMESTAMP_NTZ constants
     Then query result ordered
       | branch | id |
       | ltz    | 2  |
+      | ntz    | 1  |
       | ntz    | 2  |

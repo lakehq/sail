@@ -12,7 +12,7 @@ use sail_common_datafusion::datasource::{
     get_partition_columns_and_file_schema,
 };
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
-use sail_data_source::listing::{RegisteredTableSource, cast_catalog_partition_value};
+use sail_data_source::listing::{RegisteredTableSource, cast_catalog_partition_value_for_field};
 use sail_data_source::parse_absolute_directory_url;
 use url::Position;
 
@@ -65,6 +65,13 @@ impl PlanResolver<'_> {
             .as_ref()
             .ok_or_else(|| PlanError::internal("missing catalog schema"))?;
         if partitions.is_empty() {
+            log::warn!(
+                "reading partitioned catalog table '{}' (partitioned by [{}]) with 0 registered partitions; \
+                 query will return 0 rows even if data files exist under the table location. \
+                 Run SHOW PARTITIONS to inspect registered partitions or register partitions in the catalog.",
+                reference.join("."),
+                info.partition_by.join(", "),
+            );
             return Ok(vec![Arc::new(RegisteredTableSource::try_new(
                 format.to_string(),
                 info,
@@ -94,9 +101,9 @@ impl PlanResolver<'_> {
                 .into_iter()
                 .zip(&fields)
                 .map(|(value, field)| {
-                    cast_catalog_partition_value(
+                    cast_catalog_partition_value_for_field(
                         value,
-                        field.data_type(),
+                        field.as_ref(),
                         self.config.ansi_mode,
                         zone,
                     )

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// [CREDIT]: https://github.com/openjdk/jdk17u/blob/jdk-17.0.13-ga/src/java.base/share/data/tzdata/jdk11_backward
-// [CREDIT]: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L45-L56
+// SPDX-FileComment: Credit: https://github.com/openjdk/jdk17u/blob/jdk-17.0.13-ga/src/java.base/share/data/tzdata/jdk11_backward
+// SPDX-FileComment: Credit: https://github.com/apache/spark/blob/98bc0212c94705434471627068f41e374ccab143/sql/api/src/main/scala/org/apache/spark/sql/catalyst/util/SparkDateTimeUtils.scala#L45-L56
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use arrow::datatypes::TimeUnit;
-use chrono::{DateTime, LocalResult, Offset, TimeZone};
+use chrono::{DateTime, Datelike, LocalResult, NaiveDateTime, Offset, TimeZone};
 use chrono_tz::{GapInfo, OffsetComponents, OffsetName};
 
 use crate::datetime::calendar::{
@@ -17,7 +17,7 @@ use crate::datetime::calendar::{
     civil_from_days_i128, civil_to_micros_i64, civil_to_micros_i128, days_from_civil,
     days_from_civil_i128, is_leap_year, iso_weekday_zero_monday, last_sunday_of_month,
     offset_ticks_i64, split_ticks_i128_to_civil, split_ticks_to_civil, ticks_per_day,
-    ticks_per_second,
+    ticks_per_second, unit_rank, unit_scale_factor,
 };
 use crate::error::{CommonError, CommonResult};
 
@@ -1008,6 +1008,55 @@ impl SparkTimeZone {
         }
     }
 
+    /// Evaluates the local UTC offset(s) in seconds for a wall-clock `NaiveDateTime`, applying
+    /// OpenJDK 17 / Spark pre-1800 LMT clamping and post-2099 recurring DST folding.
+    pub fn local_offset_secs(&self, local: &NaiveDateTime) -> LocalResult<i32> {
+        match self.resolve() {
+            ResolvedTz::Fixed(secs) => LocalResult::Single(secs),
+            ResolvedTz::SystemV(std_secs) => {
+                let dst_secs = std_secs.saturating_add(3_600);
+                let local_secs = local.and_utc().timestamp();
+                let u_dst = local_secs.saturating_sub(i64::from(dst_secs));
+                let u_std = local_secs.saturating_sub(i64::from(std_secs));
+                let valid_dst = self.offset_secs_at_utc_ticks(u_dst, TimeUnit::Second) == dst_secs;
+                let valid_std = self.offset_secs_at_utc_ticks(u_std, TimeUnit::Second) == std_secs;
+                match (valid_dst, valid_std) {
+                    (true, true) => LocalResult::Ambiguous(dst_secs, std_secs),
+                    (true, false) => LocalResult::Single(dst_secs),
+                    (false, true) => LocalResult::Single(std_secs),
+                    (false, false) => LocalResult::None,
+                }
+            }
+            ResolvedTz::Iana(tz) => {
+                let year = i64::from(local.year());
+                if year < 1800 {
+                    LocalResult::Single(iana_spans(tz).lmt_offset_secs(tz))
+                } else if year >= 2100 {
+                    let spans = iana_spans(tz);
+                    if !spans.has_recurring_dst_after_2099(tz) {
+                        return LocalResult::Single(spans.final_state(tz).0);
+                    }
+                    let utc = local.and_utc();
+                    let Some((folded_secs, _, _)) =
+                        fold_post_2099_secs(tz, i128::from(utc.timestamp()))
+                    else {
+                        return LocalResult::None;
+                    };
+                    let Some(folded_dt) =
+                        DateTime::from_timestamp(folded_secs, utc.timestamp_subsec_nanos())
+                    else {
+                        return LocalResult::None;
+                    };
+                    tz.offset_from_local_datetime(&folded_dt.naive_utc())
+                        .map(|off| off.fix().local_minus_utc())
+                } else {
+                    tz.offset_from_local_datetime(local)
+                        .map(|off| off.fix().local_minus_utc())
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn offset_secs_at_utc_ticks_with_span(
         &self,
@@ -1054,19 +1103,6 @@ impl SparkTimeZone {
     }
 
     #[inline]
-    pub fn utc_to_local_civil_and_offset(
-        &self,
-        utc_ticks: i64,
-        unit: TimeUnit,
-    ) -> CommonResult<(WideCivilDateTime, i32)> {
-        Self::local_civil_from_offset(
-            utc_ticks,
-            unit,
-            self.offset_secs_at_utc_ticks(utc_ticks, unit),
-        )
-    }
-
-    #[inline]
     pub fn utc_to_local_civil_and_offset_with_span(
         &self,
         utc_ticks: i64,
@@ -1081,7 +1117,7 @@ impl SparkTimeZone {
     }
 
     #[inline]
-    pub fn utc_to_local_micros(&self, utc_micros: i64) -> Option<i64> {
+    pub(super) fn utc_to_local_micros(&self, utc_micros: i64) -> Option<i64> {
         self.utc_to_local_ticks(utc_micros, TimeUnit::Microsecond)
     }
 
@@ -1492,6 +1528,50 @@ impl SparkTimeZone {
             utc_ticks,
             unit,
             self.offset_secs_at_utc_ticks_with_span(utc_ticks, unit, cached_span),
+        )
+    }
+
+    #[inline]
+    fn local_time_ticks_from_offset(
+        utc_ticks: i64,
+        source_unit: TimeUnit,
+        target_unit: TimeUnit,
+        offset_secs: i32,
+    ) -> i64 {
+        let day_ticks = ticks_per_day(source_unit);
+        let rem_in_source = match utc_ticks.checked_add(offset_ticks_i64(offset_secs, source_unit))
+        {
+            Some(local_i64) => local_i64.rem_euclid(day_ticks),
+            None => {
+                ((i128::from(utc_ticks) + offset_ticks_i128(offset_secs, source_unit))
+                    .rem_euclid(i128::from(day_ticks))) as i64
+            }
+        };
+        let scale = unit_scale_factor(source_unit, target_unit);
+        if unit_rank(target_unit) >= unit_rank(source_unit) {
+            rem_in_source * scale
+        } else {
+            rem_in_source / scale
+        }
+    }
+
+    /// Computes local time-of-day ticks in `[0, ticks_per_day(target_unit))` directly from
+    /// `(utc_ticks, source_unit)` in `self` without materializing an intermediate `i64`
+    /// wall-clock timestamp (which would overflow `i64` near `1677` / `2262` for `Nanosecond`
+    /// or near `i64::MIN` / `i64::MAX` for other units).
+    #[inline]
+    pub fn utc_ticks_to_time_ticks_with_span(
+        &self,
+        utc_ticks: i64,
+        source_unit: TimeUnit,
+        target_unit: TimeUnit,
+        cached_span: &mut Option<UtcSpan>,
+    ) -> i64 {
+        Self::local_time_ticks_from_offset(
+            utc_ticks,
+            source_unit,
+            target_unit,
+            self.offset_secs_at_utc_ticks_with_span(utc_ticks, source_unit, cached_span),
         )
     }
 

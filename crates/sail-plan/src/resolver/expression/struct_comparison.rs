@@ -7,6 +7,7 @@ use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{DFSchema, Result, plan_err};
 use datafusion_expr::{Expr, ExprSchemable, ScalarUDF};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
+use sail_common_datafusion::metadata::field_time_precision;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 
 use crate::resolver::data_type::is_orderable_field;
@@ -27,10 +28,9 @@ pub(super) fn align_comparison_inputs(
     else {
         return Ok(inputs.into_iter().map(|(expr, _)| (expr, false)).collect());
     };
-    let require_names = !fields.iter().all(|field| {
-        field.data_type().is_null()
-            || same_comparison_type(field.data_type(), reference.data_type())
-    });
+    let require_names = !fields
+        .iter()
+        .all(|field| field.data_type().is_null() || same_comparison_type(field, reference));
     inputs
         .into_iter()
         .zip(&fields)
@@ -71,16 +71,20 @@ fn has_struct_fields(ty: &DataType) -> bool {
 
 /// Offset widths and fixed-size storage are invisible in Spark SQL. A change of
 /// storage alone must not trigger the field name checks used for type widening.
-fn same_comparison_type(left: &DataType, right: &DataType) -> bool {
+fn same_comparison_type(left: &arrow::datatypes::Field, right: &arrow::datatypes::Field) -> bool {
+    if field_time_precision(left) != field_time_precision(right) {
+        return false;
+    }
+    let (left, right) = (left.data_type(), right.data_type());
     if let (Some(l), Some(r)) = (array_element(left), array_element(right)) {
-        return same_comparison_type(l.data_type(), r.data_type());
+        return same_comparison_type(l.as_ref(), r.as_ref());
     }
     match (left, right) {
         (DataType::Struct(l), DataType::Struct(r)) => {
             l.len() == r.len()
                 && l.iter()
                     .zip(r)
-                    .all(|(l, r)| same_comparison_type(l.data_type(), r.data_type()))
+                    .all(|(l, r)| same_comparison_type(l.as_ref(), r.as_ref()))
         }
         _ => {
             left == right

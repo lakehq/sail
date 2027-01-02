@@ -13,7 +13,7 @@ use datafusion_expr::expr::{FieldMetadata, Sort};
 use datafusion_expr::expr_rewriter::unnormalize_col;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, Operator,
-    Projection, ScalarUDF, col, lit, when,
+    Projection, ScalarUDF, SubqueryAlias, col, lit, when,
 };
 use sail_catalog::command::{CatalogCommand, staged_lake_source_create_table_info};
 use sail_catalog::error::{CatalogError, CatalogObject};
@@ -30,7 +30,8 @@ use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common::utils::string::spark_case_insensitive_name_eq;
 use sail_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableSort, LakehouseExecutionContext, LakehouseOperation,
-    TableAccessCleanupGuard, TableColumnStatus, TableKind, TableStatus, same_storage_location,
+    TableAccessCleanup, TableAccessCleanupGuard, TableColumnStatus, TableKind, TableStatus,
+    canonical_storage_scheme, same_storage_location,
 };
 use sail_common_datafusion::column_features::{
     ColumnFeatures, ColumnFeaturesBuilder, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
@@ -45,6 +46,9 @@ use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, fields_have_same_logical_type, type_metadata,
+};
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
@@ -57,13 +61,14 @@ use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
+use sail_function::scalar::r#struct::struct_rename::cast_struct_positionally;
+use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
 
 use super::delta::parse_delta_generation_expr;
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::cast::cast_struct_positionally;
 use crate::resolver::query::visit_expression_with_lambda_scope;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
@@ -565,7 +570,7 @@ impl PlanResolver<'_> {
         let mut existing_table_columns: Option<Vec<TableColumnStatus>> = None;
         let mut listing_static_values = vec![];
         let mut static_overwrite = false;
-        let mut deferred_replace_table_json: Option<String> = None;
+        let mut deferred_create_table_json: Option<String> = None;
         match target {
             WriteTarget::DataSource => {
                 if !table_properties.is_empty() {
@@ -1168,6 +1173,51 @@ impl PlanResolver<'_> {
                             None => manager.resolve_fully_qualified_object_name(table.parts())?,
                         };
                     target_catalog_table = Some(catalog_table.clone());
+                    let registry = self.ctx.extension::<DataSourceRegistry>()?;
+                    let data_source = registry.get_data_source_if_registered(&write_format)?;
+                    // Append to an unregistered location still needs the existing-file
+                    // checks in the regular partition commit path.
+                    let registered_file_create = !matches!(mode, WriteMode::Append { .. })
+                        && data_source
+                            .as_ref()
+                            .is_some_and(|source| source.supports_registered_partitions())
+                        && manager.tracks_file_partitions(&catalog_table)?;
+                    // A name conflict takes precedence over any managed-location checks.
+                    if registered_file_create {
+                        if let Some(existing) = &resolved_info {
+                            if !is_replace {
+                                return Err(CatalogError::AlreadyExists(
+                                    CatalogObject::Table,
+                                    existing.status.name.clone(),
+                                )
+                                .into());
+                            }
+                            if !registry
+                                .get_data_source_if_registered(&existing.info.format)?
+                                .is_some_and(|source| source.supports_registered_partitions())
+                            {
+                                return Err(PlanError::unsupported(format!(
+                                    "replacing existing '{}' table with '{}' format",
+                                    existing.info.format, write_format
+                                )));
+                            }
+                        } else {
+                            match manager.get_view(&catalog_table).await {
+                                Ok(_) if matches!(mode, WriteMode::IgnoreIfExists) => {
+                                    return Ok(LogicalPlanBuilder::empty(false).build()?);
+                                }
+                                Ok(view) => {
+                                    return Err(CatalogError::AlreadyExists(
+                                        CatalogObject::View,
+                                        view.name,
+                                    )
+                                    .into());
+                                }
+                                Err(CatalogError::NotFound(CatalogObject::View, _)) => {}
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                    }
                     let is_delta = write_format.eq_ignore_ascii_case("delta");
                     let has_delta_ratified_commits = is_delta
                         && manager.has_lakehouse_capability(
@@ -1322,10 +1372,6 @@ impl PlanResolver<'_> {
                         is_external: table_is_external || write_options_had_location,
                         is_write_precondition: true,
                     };
-                    let data_source = self
-                        .ctx
-                        .extension::<DataSourceRegistry>()?
-                        .get_data_source_if_registered(&write_format)?;
                     if let Some(data_source) = data_source.as_ref() {
                         data_source.validate_write_options(
                             &self.ctx.state(),
@@ -1627,7 +1673,15 @@ impl PlanResolver<'_> {
                                     .await
                                 {
                                     Ok(Some(staged)) => Some(staged),
-                                    Ok(None) if !is_replace => None,
+                                    Ok(None)
+                                        if !is_replace
+                                            || (is_iceberg_rest
+                                                && info.is_none()
+                                                && create_mode
+                                                    == CreateTableMode::CreateOrReplace) =>
+                                    {
+                                        None
+                                    }
                                     Ok(None) => {
                                         return Err(CatalogError::UnsupportedCapability(
                                             "atomic Iceberg table replacement".to_string(),
@@ -1722,45 +1776,34 @@ impl PlanResolver<'_> {
                                     staged,
                                 )?);
                             } else if !existing_append && table_replacement.is_none() {
-                                let registry = self.ctx.extension::<DataSourceRegistry>()?;
-                                let defer_file_table_replace = create_mode.is_replace()
-                                    && manager.tracks_file_partitions(&catalog_table)?
-                                    && registry
-                                        .get_data_source_if_registered(&write_format)?
-                                        .is_some_and(|source| {
-                                            source.supports_registered_partitions()
-                                        });
-                                if defer_file_table_replace {
-                                    if let Some(existing) = info.as_ref() {
-                                        let existing_supports_registered_partitions = registry
-                                            .get_data_source_if_registered(&existing.format)?
-                                            .is_some_and(|source| {
-                                                source.supports_registered_partitions()
-                                            });
-                                        if !existing_supports_registered_partitions {
-                                            return Err(PlanError::unsupported(format!(
-                                                "replacing existing '{}' table with '{}' format",
-                                                existing.format, write_format
-                                            )));
-                                        }
+                                let defer_file_table = registered_file_create
+                                    // A new S3 table may need to exist before the catalog
+                                    // can issue the credentials used to write its files.
+                                    && (create_mode.is_replace()
+                                        || !manager.catalog_vended_credentials_enabled(
+                                            &create_plan.table.execution.catalog_provider_id.0,
+                                        )?
+                                        || create_options.location.as_ref().is_some_and(|path| {
+                                            resolve_catalog_writer_url(path.clone())
+                                                .is_ok_and(|url| canonical_storage_scheme(url.scheme()) != "s3")
+                                        }));
+                                if defer_file_table {
+                                    is_existing_catalog_table = resolved_info.is_some();
+                                    // IF NOT EXISTS applies to the catalog name, not the directory.
+                                    // A concurrent creator must not inherit this write's partitions.
+                                    if matches!(mode, WriteMode::IgnoreIfExists) {
+                                        mode = WriteMode::ErrorIfExists;
+                                        create_options.mode = CreateTableMode::Create;
                                     }
-                                    if info.is_none()
-                                        && manager.get_view(&catalog_table).await.is_ok()
-                                    {
-                                        let name = catalog_table
-                                            .last()
-                                            .cloned()
-                                            .unwrap_or_else(|| catalog_table.join("."));
-                                        return Err(CatalogError::AlreadyExists(
-                                            CatalogObject::View,
-                                            name,
-                                        )
-                                        .into());
+                                    if let Some(reservation) = location_reservation.take() {
+                                        access_cleanups.push(TableAccessCleanup::new(move || {
+                                            drop(reservation)
+                                        }));
                                     }
-                                    deferred_replace_table_json = Some(
+                                    deferred_create_table_json = Some(
                                         serde_json::to_string(&create_options).map_err(|e| {
                                             PlanError::internal(format!(
-                                                "failed to serialize table replacement options: {e}"
+                                                "failed to serialize table creation options: {e}"
                                             ))
                                         })?,
                                     );
@@ -1784,6 +1827,14 @@ impl PlanResolver<'_> {
                                     skip_preconditions_on_empty_exec = info.is_some()
                                         && write_format.eq_ignore_ascii_case("delta")
                                         && is_replace;
+                                    if is_iceberg
+                                        && info.is_none()
+                                        && create_options.mode == CreateTableMode::CreateOrReplace
+                                    {
+                                        create_options.mode = CreateTableMode::Create;
+                                        table_definition_replace = None;
+                                        mode = WriteMode::ErrorIfExists;
+                                    }
                                     if info.is_none()
                                         && let Some(execution) = sink_info.lakehouse_table.as_mut()
                                     {
@@ -1987,7 +2038,7 @@ impl PlanResolver<'_> {
         if let Some(catalog_table) = target_catalog_table
             && data_source.supports_registered_partitions()
             && (!sink_info.partition_by.is_empty()
-                || deferred_replace_table_json.is_some()
+                || deferred_create_table_json.is_some()
                 || is_existing_catalog_table)
             && self
                 .ctx
@@ -2014,7 +2065,7 @@ impl PlanResolver<'_> {
                 is_existing_table: is_existing_catalog_table,
                 partition_columns,
                 static_partition: static_partition_filter,
-                replace_table_json: deferred_replace_table_json,
+                replace_table_json: deferred_create_table_json,
                 path_glob_filter: None,
             });
         }
@@ -2875,12 +2926,31 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(match (expr.get_type(schema)?, data_type) {
+        let (_, source_field) = expr.to_field(schema)?;
+        if fields_have_same_logical_type(source_field.as_ref(), field) {
+            return Ok(expr);
+        }
+        let expr = match (source_field.data_type(), data_type) {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                session_wall_clock(expr, data_type, &self.config.session_timezone_label())
+                session_wall_clock(expr, data_type, &self.config.session_timezone)
             }
-            _ => expr.cast_to(data_type, schema)?,
-        })
+            (DataType::Timestamp(_, Some(_)), DataType::Time32(_) | DataType::Time64(_)) => {
+                sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_time(
+                    expr,
+                    data_type.clone(),
+                    &self.config.session_timezone,
+                    false,
+                )
+            }
+            _ => expr,
+        };
+        let (_, current_field) = expr.to_field(schema)?;
+        Ok(coerce_expr_to_target_field(
+            expr,
+            current_field.as_ref(),
+            field,
+            schema,
+        )?)
     }
 
     fn delta_write_widening(
@@ -3314,7 +3384,9 @@ impl PlanResolver<'_> {
             let Ok((index, column)) = matches.one() else {
                 return false;
             };
-            if !supplied.insert(index) || field.data_type() != column.field().data_type() {
+            if !supplied.insert(index)
+                || !fields_have_same_logical_type(field.as_ref(), &column.field())
+            {
                 return false;
             }
         }
@@ -3827,6 +3899,14 @@ impl PlanResolver<'_> {
         Ok(out)
     }
 
+    pub(super) fn typed_null_literal(field: &Field) -> PlanResult<Expr> {
+        let meta = type_metadata(&FieldMetadata::new_from_field(field));
+        Ok(Expr::Literal(
+            ScalarValue::try_from(field.data_type())?,
+            (!meta.is_empty()).then_some(meta),
+        ))
+    }
+
     pub(super) async fn resolve_default_input_expressions(
         &self,
         info: &TableInfo,
@@ -3835,14 +3915,17 @@ impl PlanResolver<'_> {
         let empty_schema = Arc::new(DFSchema::empty());
         let mut out = Vec::with_capacity(info.columns.len());
         for column in &info.columns {
+            let target_field = column.field();
             let expr = if let Some(value) = info.default_values.get(&column.name) {
-                lit(value.clone())
+                let meta = type_metadata(&FieldMetadata::new_from_field(&target_field));
+                Expr::Literal(value.clone(), (!meta.is_empty()).then_some(meta))
             } else if let Some(default) = column.default.as_deref() {
                 self.resolve_column_default_expression(default, &empty_schema, state)
                     .await?
             } else {
-                lit(ScalarValue::try_from(column.field().data_type())?)
+                Self::typed_null_literal(&target_field)?
             };
+            let expr = self.cast_to_column(expr, &target_field, &empty_schema)?;
             out.push(expr);
         }
         Ok(out)
@@ -3888,20 +3971,19 @@ impl PlanResolver<'_> {
             return Ok(input);
         }
 
-        let input_cols = input.schema().columns();
-        let mut target_by_input = vec![None; input_cols.len()];
+        let input_schema = input.schema();
+        let mut target_by_input = vec![None; input_schema.fields().len()];
         for (target_idx, provided) in provided_by_input.iter().enumerate() {
             let Some(Expr::Column(column)) = provided else {
                 continue;
             };
-            let Some(input_idx) = input_cols.iter().position(|input_col| input_col == column)
-            else {
+            let Ok(input_idx) = input_schema.index_of_column(column) else {
                 continue;
             };
             target_by_input[input_idx] = Some(target_idx);
         }
 
-        let input = Self::rewrite_values_default_column_values(
+        let input = self.rewrite_values_default_column_values(
             input,
             &target_by_input,
             default_input_exprs,
@@ -3915,6 +3997,7 @@ impl PlanResolver<'_> {
     }
 
     fn rewrite_values_default_column_values(
+        &self,
         input: LogicalPlan,
         target_by_input: &[Option<usize>],
         default_input_exprs: &[Expr],
@@ -3928,19 +4011,17 @@ impl PlanResolver<'_> {
                         row.into_iter()
                             .enumerate()
                             .map(|(idx, expr)| {
-                                if Self::is_standalone_default_column_value_expr(&expr) {
-                                    let Some(target_idx) =
-                                        target_by_input.get(idx).and_then(|x| *x)
+                                if Self::expr_contains_default_column_value(&expr)? {
+                                    let Some(default_expr) = target_by_input
+                                        .get(idx)
+                                        .and_then(|x| *x)
+                                        .and_then(|target_idx| default_input_exprs.get(target_idx))
                                     else {
                                         return Err(PlanError::invalid(
                                             "DEFAULT could not be matched to a target column",
                                         ));
                                     };
-                                    Ok(default_input_exprs[target_idx].clone())
-                                } else if Self::expr_contains_default_column_value(&expr)? {
-                                    Err(PlanError::invalid(
-                                        "DEFAULT must be a standalone INSERT value",
-                                    ))
+                                    Ok(default_expr.clone())
                                 } else {
                                     Ok(expr)
                                 }
@@ -3948,11 +4029,11 @@ impl PlanResolver<'_> {
                             .collect::<PlanResult<Vec<_>>>()
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
-                Ok(LogicalPlanBuilder::values(rows)?.build()?)
+                self.build_coerced_values_plan(rows)
             }
             LogicalPlan::Projection(projection) => {
-                let mut child_targets = vec![None; projection.input.schema().fields().len()];
-                let child_cols = projection.input.schema().columns();
+                let child_schema = projection.input.schema();
+                let mut child_targets = vec![None; child_schema.fields().len()];
                 for (output_idx, target_idx) in target_by_input.iter().enumerate() {
                     let Some(target_idx) = target_idx else {
                         continue;
@@ -3971,15 +4052,13 @@ impl PlanResolver<'_> {
                     let Some(child_column) = child_column else {
                         continue;
                     };
-                    let Some(child_idx) =
-                        child_cols.iter().position(|column| column == child_column)
-                    else {
+                    let Ok(child_idx) = child_schema.index_of_column(child_column) else {
                         continue;
                     };
                     child_targets[child_idx] = Some(*target_idx);
                 }
-                let input = Self::rewrite_values_default_column_values(
-                    projection.input.as_ref().clone(),
+                let input = self.rewrite_values_default_column_values(
+                    Arc::unwrap_or_clone(projection.input),
                     &child_targets,
                     default_input_exprs,
                 )?;
@@ -3988,29 +4067,74 @@ impl PlanResolver<'_> {
                     Arc::new(input),
                 )?))
             }
+            LogicalPlan::SubqueryAlias(alias) => {
+                let input = self.rewrite_values_default_column_values(
+                    Arc::unwrap_or_clone(alias.input),
+                    target_by_input,
+                    default_input_exprs,
+                )?;
+                Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                    Arc::new(input),
+                    alias.alias,
+                )?))
+            }
             other => Ok(other),
         }
     }
 
     pub(super) fn plan_has_default_column_value(plan: &LogicalPlan) -> PlanResult<bool> {
-        Ok(exists_in_plan_or_cte_definitions(plan, &mut |node| {
+        Ok(Self::plan_has_default_column_value_inner(plan)?)
+    }
+
+    fn plan_has_default_column_value_inner(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
+        exists_in_plan_or_cte_definitions(plan, &mut |node| {
             let mut found = false;
             node.apply_expressions(|expr| {
-                if Self::expr_contains_default_column_value(expr)? {
-                    found = true;
+                expr.apply(|sub| {
+                    let has_default = match sub {
+                        Expr::ScalarSubquery(sq) => {
+                            Self::plan_has_default_column_value_inner(&sq.subquery)?
+                        }
+                        Expr::Exists(exists) => {
+                            Self::plan_has_default_column_value_inner(&exists.subquery.subquery)?
+                        }
+                        Expr::InSubquery(in_sq) => {
+                            Self::plan_has_default_column_value_inner(&in_sq.subquery.subquery)?
+                        }
+                        Expr::SetComparison(set_cmp) => {
+                            Self::plan_has_default_column_value_inner(&set_cmp.subquery.subquery)?
+                        }
+                        _ => Self::is_default_column_value_expr(sub),
+                    };
+                    if has_default {
+                        found = true;
+                        Ok(TreeNodeRecursion::Stop)
+                    } else {
+                        Ok(TreeNodeRecursion::Continue)
+                    }
+                })?;
+                if found {
                     Ok(TreeNodeRecursion::Stop)
                 } else {
                     Ok(TreeNodeRecursion::Continue)
                 }
             })?;
             Ok(found)
-        })?)
+        })
     }
 
     fn make_nullable_if_needed(expr: Expr, field: &Field, schema: &DFSchema) -> PlanResult<Expr> {
         if field.is_nullable() && !expr.nullable(schema)? {
-            let null = lit(ScalarValue::try_from(field.data_type())?);
-            Ok(when(lit(true), expr).otherwise(null)?)
+            let has_top_type_meta = TYPE_METADATA_KEYS
+                .iter()
+                .any(|&key| field.metadata().contains_key(key));
+            let null = Self::typed_null_literal(field)?;
+            let widened = when(lit(true), expr).otherwise(null)?;
+            Ok(if has_top_type_meta {
+                cast_with_type_metadata(widened, field)
+            } else {
+                widened
+            })
         } else {
             Ok(expr)
         }
@@ -4029,17 +4153,6 @@ impl PlanResolver<'_> {
             }
         })?;
         Ok(found)
-    }
-
-    pub(super) fn is_standalone_default_column_value_expr(expr: &Expr) -> bool {
-        if Self::is_default_column_value_expr(expr) {
-            return true;
-        }
-        match expr {
-            Expr::Cast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
-            Expr::TryCast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
-            _ => false,
-        }
     }
 
     pub(super) fn is_default_column_value_expr(expr: &Expr) -> bool {

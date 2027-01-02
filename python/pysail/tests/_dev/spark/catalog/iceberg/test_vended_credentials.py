@@ -3345,6 +3345,44 @@ def test_clamping_remote_signing_eviction_and_raw_paths(
             spark.sql(f"DROP TABLE IF EXISTS {tbl}").collect()
 
 
+def test_glue_staged_create_with_short_custom_header(sail_mode: SailMode, vending_catalog: _VendingProxy) -> None:
+    catalogs = (
+        f'[{{name="sail", type="iceberg-rest", uri="{vending_catalog.url}", '
+        'vended_credentials=true, headers={X-Api-Key="Q9x"}}]'
+    )
+    with (
+        _vended_server(vending_catalog.url, mode=sail_mode, catalogs_toml=catalogs) as remote,
+        spark_session_factory(remote) as sessions,
+    ):
+        session = sessions.create()
+        session.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}").collect()
+        name = _unique_name("glue_missing")
+        table = f"{NAMESPACE}.{name}"
+        query = f"CREATE OR REPLACE TABLE {table} USING iceberg AS SELECT 7 AS id"
+        try:
+            start = vending_catalog.mark()
+            vending_catalog.set_policy(
+                name, _TableVendPolicy(fail_load_table=(404, "EntityNotFoundException", "Catalog Q9x not found."))
+            )
+            with pytest.raises(Exception, match="404") as exc:
+                session.sql(query).collect()
+            assert "Q9x" not in str(exc.value)
+            assert not _create_table_requests(vending_catalog, start)
+
+            vending_catalog.set_policy(
+                name, _TableVendPolicy(fail_load_table=(404, "EntityNotFoundException", f"Table {name} not found."))
+            )
+            session.sql(query).collect()
+            assert (f"{NAMESPACE}/tables", name, True, 200, DELEGATION_VALUE) in _create_table_requests(
+                vending_catalog, start
+            )
+            vending_catalog.clear_policy(name)
+            assert sessions.create().sql(f"SELECT id FROM {table}").collect() == [(7,)]
+        finally:
+            vending_catalog.clear_policy(name)
+            session.sql(f"DROP TABLE IF EXISTS {table}").collect()
+
+
 def test_stage_create_409_classification_and_ignore_if_exists_race(
     spark: SparkSession,
     vending_catalog: _VendingProxy,
@@ -5167,3 +5205,43 @@ def test_vended_credentials_multitype_hive_partition_pruning_and_cache_invalidat
             with suppress(Exception):
                 sess.sql(f"DROP TABLE IF EXISTS {mt_sql_tbl}")
                 sess.sql(f"DROP TABLE IF EXISTS {anchor_tbl}")
+
+
+def test_non_vending_table_endpoint_withdrawal(
+    spark: SparkSession,
+    iceberg_rest_endpoint: str,
+    seaweedfs_host_endpoint: str,
+    sail_mode: SailMode,
+) -> None:
+    name = _unique_name("withdraw_endpoint")
+    table = f"{NAMESPACE}.{name}"
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}")
+    spark.sql(f"CREATE TABLE {table} USING iceberg AS SELECT 7 AS id")
+    try:
+        # Block fallback connections to public S3 when the service drops its endpoint.
+        env = _ambient_s3_envs("")
+        env.pop("AWS_ENDPOINT")
+        env.update(HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="localhost,127.0.0.1")
+        with (
+            _vending_proxy(iceberg_rest_endpoint, seaweedfs_host_endpoint, always_vend=True) as proxy,
+            _vended_server(
+                proxy.url,
+                mode=sail_mode,
+                invalid_env=False,
+                vended_credentials=False,
+                access_delegation=None,
+                extra_envs=env,
+            ) as remote_url,
+            spark_session_factory(remote_url) as sessions,
+        ):
+            policy = _TableVendPolicy(endpoint_in_table_config_only=True)
+            proxy.set_policy(name, policy)
+            session = sessions.create()
+            assert session.table(table).collect() == [(7,)]
+            proxy.set_policy(name, _TableVendPolicy(mode="none"))
+            with pytest.raises(Exception, match=r"(?i)request|connect|S3"):
+                session.table(table).collect()
+            proxy.set_policy(name, policy)
+            assert session.table(table).collect() == [(7,)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

@@ -16,3 +16,6 @@ workspace = true
 sail-plan-core = { path = "../sail-plan-core" }
 sail-plan-analyzer = { path = "../sail-plan-analyzer" }
 sail-plan-optimizer = { path = "../sail-plan-optimizer" }
+
+[build-dependencies]
+sail-build-scripts = { path = "../sail-build-scripts" }

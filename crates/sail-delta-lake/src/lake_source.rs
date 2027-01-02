@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use chrono::Utc;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::Session;
-use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
+use datafusion::common::{
+    DFSchema, DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err,
+};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
@@ -35,15 +37,18 @@ use sail_common_datafusion::column_features::{
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaAppendPredicate, DeltaCheckConstraintExpr,
-    DeltaConstraintViolation, LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode,
-    SourceInfo, TableDefinitionReplace, create_sort_order, find_path_in_options, find_write_option,
+    DeltaConstraintViolation, LakeSnapshotPins, OptionLayer, PhysicalSinkInfo, PhysicalSinkMode,
+    SinkInfo, SinkMode, SourceInfo, TableDefinitionReplace, create_sort_order,
+    find_path_in_options, find_write_option,
 };
 use sail_common_datafusion::error::{NonRetryableError, WriteValidationError};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakesource::{
-    DeltaCreateOptions, LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
-    LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
-    TableMetadataRequest,
+    DeltaCreateOptions, LakeCheckConstraint, LakeSource, LakeSourceAlterTableOperation,
+    LakeSourceCreateTableColumn, LakeSourceCreateTableInfo, LakeSourceCreateTableResult,
+    LakeSourceMetadata, LakeWriteCapabilities, LakeWriteDistribution, LakeWriteEffects,
+    LakeWritePublication, LakeWriteRequirements, LakeWriteRequirementsRequest, RowLevelOperation,
+    TableMetadataRequest, WriteOutputKind,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
 use sail_common_datafusion::schema::{nullable_query_field, nullable_query_schema};
@@ -58,6 +63,7 @@ use sail_data_source::options::ResolveOptions;
 use sail_data_source::resolve_table_url;
 use sail_logical_plan::check_constraints::delta_check_constraint_predicate;
 use sail_physical_plan::barrier::BarrierExec;
+use serde_json::Value;
 use url::Url;
 
 use crate::catalog_managed::{
@@ -68,6 +74,7 @@ use crate::datasource::actions::adds_to_remove_actions;
 use crate::delta_log::{HeaderLoadMode, StorageConfig, has_contiguous_commit_entries_after};
 use crate::options::r#gen::{DeltaReadOptions, DeltaWriteOptions};
 use crate::options::session_replace_where_constraint_check;
+use crate::physical::table_scan_planner::plan_delta_table_scan;
 use crate::physical_plan::DeltaStagedCreate;
 use crate::physical_plan::planner::op_replace_matching::{ReplaceCriteria, build_replace_plan};
 use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
@@ -101,6 +108,111 @@ use crate::table::{
 };
 use crate::transaction::{CommitBuilder, CommitProperties};
 use crate::{DeltaTableError, create_delta_source};
+
+const DELTA_INVARIANTS_METADATA_KEY: &str = "delta.invariants";
+const SPARK_METADATA_JSON_KEY: &str = "spark.metadata";
+
+fn quote_delta_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn extract_raw_delta_invariant_metadata(
+    field: &Field,
+    display_path: &str,
+) -> Result<Option<String>> {
+    if let Some(raw) = field.metadata().get(DELTA_INVARIANTS_METADATA_KEY) {
+        return Ok(Some(raw.clone()));
+    }
+    let Some(spark_json) = field.metadata().get(SPARK_METADATA_JSON_KEY) else {
+        return Ok(None);
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(spark_json) else {
+        return Ok(None);
+    };
+    let Some(value) = map.get(DELTA_INVARIANTS_METADATA_KEY) else {
+        return Ok(None);
+    };
+    match value {
+        Value::String(raw) => Ok(Some(raw.clone())),
+        other => plan_err!(
+            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {other}"
+        ),
+    }
+}
+
+fn delta_invariant_expression(field: &Field, display_path: &str) -> Result<Option<String>> {
+    let Some(raw) = extract_raw_delta_invariant_metadata(field, display_path)? else {
+        return Ok(None);
+    };
+    let unrecognized = || {
+        plan_datafusion_err!(
+            "[DELTA_UNRECOGNIZED_INVARIANT] Unrecognized invariant on column `{display_path}`: {raw}"
+        )
+    };
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| unrecognized())?;
+    let Value::Object(outer) = parsed else {
+        return Err(unrecognized());
+    };
+    if outer.len() != 1 {
+        return Err(unrecognized());
+    }
+    let Some(Value::Object(inner)) = outer.get("expression") else {
+        return Err(unrecognized());
+    };
+    if inner.len() != 1 {
+        return Err(unrecognized());
+    }
+    let Some(Value::String(sql)) = inner.get("expression") else {
+        return Err(unrecognized());
+    };
+    if sql.trim().is_empty() {
+        return Err(unrecognized());
+    }
+    Ok(Some(sql.clone()))
+}
+
+fn collect_delta_field_constraints(
+    field: &Field,
+    ancestors: &[&str],
+    out: &mut Vec<LakeCheckConstraint>,
+) -> Result<()> {
+    let mut path = Vec::with_capacity(ancestors.len() + 1);
+    path.extend_from_slice(ancestors);
+    path.push(field.name().as_str());
+    let display_path = path.join(".");
+    let quoted_sql_path = path
+        .iter()
+        .map(|segment| quote_delta_identifier(segment))
+        .collect::<Vec<_>>()
+        .join(".");
+
+    if !field.is_nullable() {
+        out.push(LakeCheckConstraint {
+            name: format!("{display_path} not null"),
+            expression: format!("{quoted_sql_path} IS NOT NULL"),
+            violation: DeltaConstraintViolation::NotNull {
+                column: display_path.clone(),
+            },
+        });
+    }
+    if let Some(inv_sql) = delta_invariant_expression(field, &display_path)? {
+        out.push(LakeCheckConstraint {
+            name: format!("{display_path} invariant"),
+            expression: inv_sql,
+            violation: DeltaConstraintViolation::Invariant {
+                column: display_path.clone(),
+            },
+        });
+    }
+    if !is_variant_storage_field(field)
+        && let ArrowDataType::Struct(children) = field.data_type()
+    {
+        for child in children {
+            collect_delta_field_constraints(child.as_ref(), &path, out)?;
+        }
+    }
+    Ok(())
+}
 
 /// Delta Lake implementation of [`LakeSource`].
 #[derive(Debug)]
@@ -314,6 +426,134 @@ impl DataSource for DeltaLakeSource {
             )),
         }))
     }
+
+    async fn create_physical_scan(
+        &self,
+        ctx: &dyn Session,
+        source: Arc<dyn TableSource>,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        plan_delta_table_scan(ctx, &source, projection, filters, limit)
+            .await?
+            .ok_or_else(|| plan_datafusion_err!("expected DeltaTableSource"))
+    }
+
+    async fn create_physical_writer(
+        &self,
+        ctx: &dyn Session,
+        info: PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let path = match find_path_in_options(&info.options) {
+            Some(path) => path,
+            None => match &info.mode {
+                SinkMode::CreateStagedTable { info: create, .. } => create.path.clone(),
+                _ => return plan_err!("missing path in Delta table options"),
+            },
+        };
+        let PhysicalSinkInfo {
+            input,
+            identity_columns_to_track,
+            delta_append_predicate,
+            sql_insert,
+            metadata_only,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            cluster_by,
+            options,
+            lakehouse_table,
+            snapshot_pins,
+            overwrite_static_partition: _,
+            catalog_commit: _,
+        } = info;
+        if matches!(mode, SinkMode::ReplaceTable { .. }) {
+            return plan_err!("staged table replacement is not supported for Delta format");
+        }
+        if bucket_by.is_some() {
+            return not_impl_err!("bucketing for Delta format");
+        }
+        if partition_by.iter().any(|field| field.transform.is_some()) {
+            return not_impl_err!("partition transforms for Delta format");
+        }
+        match &mode {
+            SinkMode::ReplaceTableDefinition(replace) => {
+                if replace
+                    .partition_by
+                    .iter()
+                    .any(|field| field.transform.is_some())
+                {
+                    return not_impl_err!("partition transforms for Delta format");
+                }
+                if replace.replace_metadata {
+                    let (clean_options, _, _) =
+                        split_delta_write_option_layers(options.clone(), None)?;
+                    let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
+                    reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+                    if delta_options.overwrite_schema.is_none() {
+                        validate_replace_overwrite_schema_properties(&replace.properties)?;
+                    }
+                }
+            }
+            SinkMode::CreateStagedTable { info: create, .. } => {
+                if create
+                    .partition_by
+                    .iter()
+                    .any(|field| field.transform.is_some())
+                {
+                    return not_impl_err!("partition transforms for Delta format");
+                }
+                if create.replace {
+                    let required_properties = create
+                        .delta_create
+                        .as_ref()
+                        .map(|delta| &delta.required_properties);
+                    let (clean_options, _, _) =
+                        split_delta_write_option_layers(options.clone(), required_properties)?;
+                    let delta_options = DeltaWriteOptions::resolve(ctx, clean_options)?;
+                    reject_overwrite_schema_false_on_replace(delta_options.overwrite_schema)?;
+                    if delta_options.overwrite_schema.is_none() {
+                        validate_replace_overwrite_schema_properties(&create.properties)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let replace_where_check = if let SinkMode::OverwriteIf { condition } = &mode
+            && session_replace_where_constraint_check(ctx.config())?
+            && let constraints = replace_where_constraints(condition)
+            && !constraints.is_empty()
+        {
+            Some(delta_check_constraint_predicate(&constraints, None)?)
+        } else {
+            None
+        };
+        let node_options = DeltaWriteNodeOptions {
+            replace_where_check,
+            append_predicate: delta_append_predicate,
+            retry_validation_error: None,
+            identity_columns_to_track,
+            output: if sql_insert {
+                CommandOutput::Empty
+            } else {
+                CommandOutput::Count
+            },
+            metadata_only,
+            path,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            cluster_by,
+            options,
+            lakehouse_table,
+            snapshot_pins,
+        };
+        let input_df_schema = Arc::new(DFSchema::try_from(input.schema())?);
+        plan_delta_write(ctx, &input_df_schema, input, &node_options).await
+    }
 }
 
 fn validate_layout_append_predicate(
@@ -368,6 +608,152 @@ fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstr
 
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
+    fn write_capabilities(&self) -> LakeWriteCapabilities {
+        LakeWriteCapabilities {
+            append: true,
+            overwrite: true,
+            conditional_overwrite: true,
+            replace_on: true,
+            replace_using: true,
+            delete: true,
+            update: true,
+            merge: true,
+            schema_evolution: true,
+            atomic_publication: true,
+            partition_writes: true,
+            check_constraints: true,
+            generated_columns: true,
+            identity_columns: true,
+            in_place_table_replace: true,
+            staged_table_replace: false,
+            liquid_clustering: true,
+            convert_to_format: true,
+            shallow_clone: true,
+            empty_string_partition_to_null: true,
+            allows_nullable_column_omission: false,
+            allows_positional_omittable_columns: true,
+            requires_absolute_location_url: false,
+            rejects_small_int_schema_evolution: false,
+        }
+    }
+
+    async fn write_requirements(
+        &self,
+        _ctx: &dyn Session,
+        request: LakeWriteRequirementsRequest,
+    ) -> Result<LakeWriteRequirements> {
+        let mut check_constraints: Vec<LakeCheckConstraint> = Vec::new();
+        for field in request.schema.fields() {
+            collect_delta_field_constraints(field.as_ref(), &[], &mut check_constraints)?;
+        }
+        let mut prop_constraints: Vec<LakeCheckConstraint> = Vec::new();
+        for (k, v) in request
+            .table_properties
+            .iter()
+            .chain(request.write_options.iter())
+        {
+            let trimmed = k.trim();
+            let stripped = if trimmed.len() > 7
+                && trimmed
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("option."))
+            {
+                &trimmed[7..]
+            } else {
+                trimmed
+            };
+            if stripped.len() > "delta.constraints.".len()
+                && stripped[.."delta.constraints.".len()].eq_ignore_ascii_case("delta.constraints.")
+            {
+                let name = stripped["delta.constraints.".len()..].to_string();
+                if let Some(existing) = prop_constraints
+                    .iter_mut()
+                    .find(|c| c.name.eq_ignore_ascii_case(&name))
+                {
+                    existing.name = name;
+                    existing.expression = v.clone();
+                    existing.violation = DeltaConstraintViolation::Check;
+                } else {
+                    prop_constraints.push(LakeCheckConstraint {
+                        name,
+                        expression: v.clone(),
+                        violation: DeltaConstraintViolation::Check,
+                    });
+                }
+            }
+        }
+        check_constraints.extend(prop_constraints);
+        check_constraints.sort_by_key(|c| {
+            let tier = match c.violation {
+                DeltaConstraintViolation::NotNull { .. } => 0u8,
+                DeltaConstraintViolation::Invariant { .. } => 1u8,
+                DeltaConstraintViolation::Check => 2u8,
+                DeltaConstraintViolation::ReplaceWhere => 3u8,
+            };
+            (tier, c.name.to_lowercase())
+        });
+
+        let mut generated_columns = Vec::new();
+        let mut default_columns = Vec::new();
+        for field in request.schema.fields() {
+            let features = ColumnFeatures::from_field(field);
+            if let Some(expr) = features.generation_expression() {
+                generated_columns.push((field.name().clone(), expr));
+            }
+            if features.current_default_value()?.is_none()
+                && let Some(expr) = features.current_default()
+            {
+                default_columns.push((field.name().clone(), expr));
+            }
+        }
+        Ok(LakeWriteRequirements {
+            check_constraints,
+            generated_columns,
+            default_columns,
+            required_ordering: Vec::new(),
+            required_distribution: LakeWriteDistribution::Unspecified,
+            publication: if request.is_replace {
+                LakeWritePublication::InPlaceReplace
+            } else {
+                LakeWritePublication::Atomic
+            },
+            extra_effects: LakeWriteEffects::default(),
+        })
+    }
+
+    fn type_widening_enabled(&self, properties: &[(String, String)]) -> bool {
+        properties.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("delta.enableTypeWidening") && v.eq_ignore_ascii_case("true")
+        })
+    }
+
+    fn supports_convert_from(&self, source_format: &str) -> bool {
+        source_format.eq_ignore_ascii_case("parquet")
+    }
+
+    fn inherits_table_like_properties(&self) -> bool {
+        true
+    }
+
+    fn inherits_table_like_property(&self, key: &str) -> bool {
+        !is_delta_coordinated_property(key)
+    }
+
+    fn write_output_schema(&self, kind: WriteOutputKind) -> SchemaRef {
+        match kind {
+            WriteOutputKind::Delete | WriteOutputKind::Update => {
+                Arc::new(Schema::new(vec![Field::new(
+                    "num_affected_rows",
+                    ArrowDataType::Int64,
+                    false,
+                )]))
+            }
+            WriteOutputKind::Merge => CommandOutput::MergeRows.schema(),
+            WriteOutputKind::CreateTableAsSelect => CommandOutput::Count.schema(),
+            WriteOutputKind::Insert => Arc::new(Schema::empty()),
+        }
+    }
+
     fn prepare_table_cache_invalidation(
         &self,
         ctx: &datafusion::execution::TaskContext,
@@ -902,9 +1288,9 @@ impl UserDefinedLogicalNodeCore for DeltaWriteNode {
 
 pub(crate) async fn plan_delta_write(
     ctx: &dyn Session,
-    logical_input: &LogicalPlan,
+    input_df_schema: &Arc<DFSchema>,
     physical_input: Arc<dyn ExecutionPlan>,
-    node: &DeltaWriteNode,
+    node_options: &DeltaWriteNodeOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let DeltaWriteNodeOptions {
         replace_where_check,
@@ -922,9 +1308,9 @@ pub(crate) async fn plan_delta_write(
         options,
         mut lakehouse_table,
         snapshot_pins,
-    } = node.options().clone();
+    } = node_options.clone();
 
-    if is_flow_event_schema(logical_input.schema().as_arrow()) {
+    if is_flow_event_schema(input_df_schema.as_arrow()) {
         return not_impl_err!("writing streaming data to Delta table");
     }
 
@@ -932,7 +1318,7 @@ pub(crate) async fn plan_delta_write(
     // A barrier prevents filter pushdown from evaluating the assertion on rows
     // that the source query has filtered out.
     let physical_input = if let Some(predicate) = replace_where_check {
-        let check = ctx.create_physical_expr(predicate, logical_input.schema())?;
+        let check = ctx.create_physical_expr(predicate, input_df_schema)?;
         let input = Arc::new(BarrierExec::new(vec![], physical_input));
         Arc::new(FilterExec::try_new(check, input)?) as Arc<dyn ExecutionPlan>
     } else {
@@ -1062,7 +1448,7 @@ pub(crate) async fn plan_delta_write(
     let enforces_non_cm_replace_schema = existing_catalog_schema.is_some()
         || (table_definition_replace.is_some()
             && resolved_delta_catalog_context(lakehouse_table.as_ref()).is_some());
-    let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
+    let physical_sort = create_sort_order(ctx, sort_order, input_df_schema)?;
     let requested_partition_columns = match &table_definition_replace {
         Some(replace) if !replace.partition_by.is_empty() => replace
             .partition_by
@@ -1534,7 +1920,7 @@ pub(crate) async fn plan_delta_write(
     }
 
     // Predicate-only source values must never enter the table schema.
-    let mut logical_schema = logical_input.schema().clone();
+    let mut logical_schema = Arc::clone(input_df_schema);
     let mut write_schema = physical_input.schema();
     if predicate_columns > 0 {
         let width = write_schema
@@ -4483,7 +4869,9 @@ fn delta_create_table_data_types_match(existing: &ArrowDataType, declared: &Arro
     }
 }
 
-// [CREDIT]: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/CreateDeltaTableCommand.scala#L709-L744
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/259dcff22f8579e1b582bc667eb64954e7dc1e90/spark/src/main/scala/org/apache/spark/sql/delta/commands/CreateDeltaTableCommand.scala#L709-L744
 fn validate_existing_delta_create_table_properties(
     snapshot: &DeltaSnapshot,
     mut declared: HashMap<String, String>,
@@ -4556,6 +4944,7 @@ fn validate_existing_delta_create_table_properties(
     }
     Ok(())
 }
+// SPDX-SnippetEnd
 
 fn validate_existing_delta_create_table_schema(
     existing: &Schema,

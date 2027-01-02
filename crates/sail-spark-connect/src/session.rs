@@ -2,20 +2,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::StringifiedPlan;
+use datafusion::prelude::SessionContext;
 use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::datetime::get_system_timezone;
 use sail_common_datafusion::extension::SessionExtension;
 use sail_common_datafusion::session::config::SessionConfigProvider;
-use sail_plan::config::PlanConfig;
+use sail_plan::config::{self as plan_config, DefaultTimestampType, MapKeyDedupPolicy, PlanConfig};
+use sail_plan_service::config::{self as service_config, ServicePlanConfig};
+use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
-use crate::error::{SparkError, SparkResult, SparkThrowable};
+use crate::error::{InvalidHandle, SparkError, SparkResult, SparkThrowable};
 use crate::executor::Executor;
 use crate::spark::config::SparkConfigKey;
 use crate::streaming::{
@@ -131,6 +136,50 @@ impl SparkSession {
         Ok(Arc::new(config))
     }
 
+    pub(crate) fn service_plan_config(
+        &self,
+        ctx: &SessionContext,
+    ) -> SparkResult<ServicePlanConfig> {
+        let plan_config = self.plan_config()?;
+        let mut service_config = ServicePlanConfig::from_session(ctx);
+        service_config.ansi_mode = plan_config.ansi_mode;
+        service_config.case_sensitive = plan_config.case_sensitive;
+        service_config.session_timezone = plan_config.session_timezone_id.to_string();
+        service_config.default_timestamp_type_ntz = matches!(
+            plan_config.default_timestamp_type,
+            DefaultTimestampType::TimestampNtz
+        );
+        service_config.group_by_aliases = plan_config.group_by_aliases;
+        service_config.group_by_ordinal = plan_config.group_by_ordinal;
+        service_config.default_table_file_format = plan_config.default_table_file_format.clone();
+        service_config.default_warehouse_directory =
+            plan_config.default_warehouse_directory.clone();
+        service_config.session_user_id = plan_config.session_user_id.clone();
+        service_config.dynamic_partition_overwrite = plan_config.dynamic_partition_overwrite;
+        service_config.store_assignment_policy = match plan_config.store_assignment_policy {
+            plan_config::StoreAssignmentPolicy::Ansi => service_config::StoreAssignmentPolicy::Ansi,
+            plan_config::StoreAssignmentPolicy::Strict => {
+                service_config::StoreAssignmentPolicy::Strict
+            }
+            plan_config::StoreAssignmentPolicy::Legacy => {
+                service_config::StoreAssignmentPolicy::Legacy
+            }
+        };
+        service_config.merge_nested_type_coercion = plan_config.merge_nested_type_coercion;
+        service_config.map_key_dedup_policy_last_win =
+            matches!(plan_config.map_key_dedup_policy, MapKeyDedupPolicy::LastWin);
+        service_config.legacy_size_of_null = plan_config.legacy_size_of_null;
+        service_config.json_generator_ignore_null_fields =
+            plan_config.json_generator_ignore_null_fields;
+        service_config.legacy_allow_parameterless_count =
+            plan_config.legacy_allow_parameterless_count;
+        service_config.pivot_max_values = plan_config.pivot_max_values;
+        service_config.lakehouse_options = plan_config.lakehouse_options.clone();
+        service_config.property_redaction = plan_config.property_redaction.clone();
+        service_config.pyspark_udf_config = Arc::clone(&plan_config.pyspark_udf_config);
+        Ok(service_config)
+    }
+
     pub(crate) fn get_config(&self, keys: Vec<String>) -> SparkResult<Vec<ConfigKeyValue>> {
         let state = self.state.lock()?;
         keys.into_iter()
@@ -195,11 +244,7 @@ impl SparkSession {
     }
 
     pub(crate) fn unset_config(&self, keys: Vec<String>) -> SparkResult<()> {
-        let mut state = self.state.lock()?;
-        for key in keys {
-            state.config.unset(&key)?
-        }
-        Ok(())
+        self.state.lock()?.config.unset(&keys)
     }
 
     pub(crate) fn get_all_config(&self, prefix: Option<&str>) -> SparkResult<Vec<ConfigKeyValue>> {
@@ -242,24 +287,125 @@ impl SparkSession {
         Ok(state.config.is_modifiable(key))
     }
 
-    pub(crate) fn add_executor(&self, executor: Arc<Executor>) -> SparkResult<()> {
+    pub(crate) fn add_executor(
+        self: &Arc<Self>,
+        executor: Arc<Executor>,
+        runtime: &RuntimeHandle,
+    ) -> SparkResult<ExecutorAttachment> {
         let mut state = self.state.lock()?;
         let id = executor.metadata.operation_id.clone();
-        state.executors.insert(id, executor);
-        Ok(())
+        let attachment = ExecutorAttachment::new(self, &executor, runtime);
+        state.executors.insert(
+            id,
+            SessionExecutor {
+                executor,
+                attachments: 1,
+                detached: None,
+            },
+        );
+        Ok(attachment)
     }
 
     pub(crate) fn get_executor(&self, id: &str) -> SparkResult<Option<Arc<Executor>>> {
         let state = self.state.lock()?;
-        Ok(state.executors.get(id).cloned())
+        Ok(state
+            .executors
+            .get(id)
+            .map(|entry| Arc::clone(&entry.executor)))
+    }
+
+    pub(crate) fn reattach_executor(
+        self: &Arc<Self>,
+        id: &str,
+        runtime: &RuntimeHandle,
+    ) -> SparkResult<(Arc<Executor>, ExecutorAttachment)> {
+        let mut state = self.state.lock()?;
+        let entry = state.executors.get_mut(id).ok_or_else(|| {
+            SparkError::InvalidHandle(id.to_string(), InvalidHandle::OperationNotFound)
+        })?;
+        if !entry.executor.metadata.reattachable {
+            return Err(SparkError::invalid(format!(
+                "operation not reattachable: {id}"
+            )));
+        }
+        entry.attachments += 1;
+        entry.detached = None;
+        Ok((
+            Arc::clone(&entry.executor),
+            ExecutorAttachment::new(self, &entry.executor, runtime),
+        ))
+    }
+
+    fn detach_executor(
+        self: &Arc<Self>,
+        executor: &Arc<Executor>,
+        primary: &Handle,
+    ) -> SparkResult<()> {
+        let state = &mut *self.state.lock()?;
+        let id = executor.metadata.operation_id.as_str();
+        let Some(entry) = state
+            .executors
+            .get_mut(id)
+            .filter(|entry| Arc::ptr_eq(&entry.executor, executor))
+        else {
+            return Ok(());
+        };
+        entry.attachments -= 1;
+        if entry.attachments > 0 {
+            return Ok(());
+        }
+        if !executor.metadata.reattachable {
+            state.executors.remove(id);
+            return Ok(());
+        }
+        let _enter = primary.enter();
+        let expires_at = Instant::now() + state.detached_executor_timeout;
+        let cleanup = state.cleanup.upgrade().unwrap_or_else(|| {
+            let task = primary.spawn(Self::cleanup_executors(Arc::downgrade(self), expires_at));
+            let cleanup = Arc::new(ExecutorCleanup(task.abort_handle()));
+            state.cleanup = Arc::downgrade(&cleanup);
+            cleanup
+        });
+        entry.detached = Some(DetachedExecutor {
+            expires_at,
+            _cleanup: cleanup,
+        });
+        Ok(())
+    }
+
+    async fn cleanup_executors(session: Weak<Self>, mut deadline: Instant) {
+        loop {
+            tokio::time::sleep_until(deadline).await;
+            let Some(spark) = session.upgrade() else {
+                return;
+            };
+            let Ok(mut state) = spark.state.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            let expired = state
+                .executors
+                .extract_if(|_, entry| entry.detached.as_ref().is_some_and(|d| d.expires_at <= now))
+                // Release the cleanup handle before another detach can reuse it.
+                .map(|(_, entry)| entry.executor)
+                .collect::<Vec<_>>();
+            let next = state
+                .executors
+                .values()
+                .filter_map(|entry| entry.detached.as_ref().map(|d| d.expires_at))
+                .min();
+            drop(state);
+            // Dropping buffered responses and paused streams can be expensive.
+            drop(expired);
+            let Some(next) = next else { return };
+            // Batch closely spaced expirations into a single scan.
+            deadline = next.max(now + Duration::from_secs(1));
+        }
     }
 
     pub(crate) fn remove_executor(&self, id: &str) -> SparkResult<Option<Arc<Executor>>> {
         let mut state = self.state.lock()?;
-        Ok(state
-            .executors
-            .remove_entry(id)
-            .map(|(_, executor)| executor))
+        Ok(state.executors.remove(id).map(|entry| entry.executor))
     }
 
     pub(crate) fn remove_executor_if_same(&self, executor: &Arc<Executor>) -> SparkResult<bool> {
@@ -268,7 +414,7 @@ impl SparkSession {
         if state
             .executors
             .get(id)
-            .is_some_and(|current| Arc::ptr_eq(current, executor))
+            .is_some_and(|entry| Arc::ptr_eq(&entry.executor, executor))
         {
             state.executors.remove(id);
             Ok(true)
@@ -279,29 +425,20 @@ impl SparkSession {
 
     pub(crate) fn remove_all_executors(&self) -> SparkResult<Vec<Arc<Executor>>> {
         let mut state = self.state.lock()?;
-        let mut out = Vec::new();
-        for (_, executor) in state.executors.drain() {
-            out.push(executor);
-        }
-        Ok(out)
+        Ok(state
+            .executors
+            .drain()
+            .map(|(_, entry)| entry.executor)
+            .collect())
     }
 
     pub(crate) fn remove_executors_by_tag(&self, tag: &str) -> SparkResult<Vec<Arc<Executor>>> {
         let mut state = self.state.lock()?;
-        let tag = tag.to_string();
-        let mut ids = Vec::new();
-        let mut removed = Vec::new();
-        for (key, executor) in &state.executors {
-            if executor.metadata.tags.contains(&tag) {
-                ids.push(key.clone());
-            }
-        }
-        for key in ids.iter() {
-            if let Some(executor) = state.executors.remove(key) {
-                removed.push(executor);
-            }
-        }
-        Ok(removed)
+        Ok(state
+            .executors
+            .extract_if(|_, entry| entry.executor.metadata.tags.iter().any(|t| t == tag))
+            .map(|(_, entry)| entry.executor)
+            .collect())
     }
 
     pub(crate) fn start_streaming_query(
@@ -396,19 +533,72 @@ impl SparkSession {
     }
 }
 
+struct SessionExecutor {
+    executor: Arc<Executor>,
+    attachments: usize,
+    detached: Option<DetachedExecutor>,
+}
+
+struct DetachedExecutor {
+    expires_at: Instant,
+    _cleanup: Arc<ExecutorCleanup>,
+}
+
+// Only detached executors own the shared timer. Reattaching or removing the last
+// one cancels the wait, including when the whole session is dropped.
+struct ExecutorCleanup(AbortHandle);
+
+impl Drop for ExecutorCleanup {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Keeps the operation available until the last response stream closes, including
+/// when a reattachment overlaps the previous RPC.
+pub(crate) struct ExecutorAttachment {
+    session: Weak<SparkSession>,
+    executor: Weak<Executor>,
+    primary: Handle,
+}
+
+impl ExecutorAttachment {
+    fn new(session: &Arc<SparkSession>, executor: &Arc<Executor>, runtime: &RuntimeHandle) -> Self {
+        Self {
+            session: Arc::downgrade(session),
+            executor: Arc::downgrade(executor),
+            primary: runtime.primary().clone(),
+        }
+    }
+}
+
+impl Drop for ExecutorAttachment {
+    fn drop(&mut self) {
+        if let (Some(session), Some(executor)) = (self.session.upgrade(), self.executor.upgrade()) {
+            let _ = session.detach_executor(&executor, &self.primary);
+        }
+    }
+}
+
 struct SparkSessionState {
     config: SparkRuntimeConfig,
+    detached_executor_timeout: Duration,
     native_config_keys: BTreeSet<String>,
-    executors: HashMap<String, Arc<Executor>>,
+    executors: HashMap<String, SessionExecutor>,
+    cleanup: Weak<ExecutorCleanup>,
     streaming_queries: StreamingQueryManager,
 }
 
 impl SparkSessionState {
     fn try_new() -> SparkResult<Self> {
+        let config = SparkRuntimeConfig::try_new()?;
         Ok(Self {
-            config: SparkRuntimeConfig::try_new()?,
+            detached_executor_timeout: config
+                .get_timeout(SparkConfigKey::SPARK_CONNECT_EXECUTE_MANAGER_DETACHED_TIMEOUT)?,
+            config,
             native_config_keys: BTreeSet::new(),
             executors: HashMap::new(),
+            cleanup: Weak::new(),
             streaming_queries: StreamingQueryManager::new(),
         })
     }

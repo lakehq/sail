@@ -19,8 +19,9 @@ use datafusion::common::{Column, Result, not_impl_err, plan_err};
 use datafusion_expr::{Expr, Extension, LogicalPlan, LogicalPlanBuilder, col};
 use sail_common_datafusion::lakeprocedure::{
     LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureDataType,
-    LakeProcedureField, LakeProcedureParameter, LakeProcedurePlan, LakeProcedurePlanningTarget,
-    LakeProcedureProvider, LakeProcedureResolution, LakeProcedureTarget, LakeProcedureValue,
+    LakeProcedureEffects, LakeProcedureField, LakeProcedureParameter, LakeProcedurePlan,
+    LakeProcedurePlanningTarget, LakeProcedureProvider, LakeProcedureResolution,
+    LakeProcedureTarget, LakeProcedureValue,
 };
 
 use crate::DeltaLakeSource;
@@ -185,6 +186,23 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
             Arc::new(datafusion::arrow::datatypes::Schema::empty())
         }
     };
+    let access = if matches!(
+        kind,
+        DeltaCommandType::Optimize
+            | DeltaCommandType::Reorg
+            | DeltaCommandType::DropFeature
+            | DeltaCommandType::Vacuum
+            | DeltaCommandType::Restore
+            | DeltaCommandType::Generate
+    ) {
+        LakeProcedureAccess::MetadataCommit
+    } else {
+        LakeProcedureAccess::MetadataRead
+    };
+    let target = LakeProcedureTarget::TableOrPath {
+        parameter: "table".to_string(),
+    };
+    let effects = LakeProcedureEffects::from_access_and_target(access, &target);
     LakeProcedure {
         name: kind.name().to_string(),
         parameters,
@@ -199,22 +217,9 @@ fn descriptor(kind: DeltaCommandType) -> LakeProcedure {
                 )
             })
             .collect(),
-        access: if matches!(
-            kind,
-            DeltaCommandType::Optimize
-                | DeltaCommandType::Reorg
-                | DeltaCommandType::DropFeature
-                | DeltaCommandType::Vacuum
-                | DeltaCommandType::Restore
-                | DeltaCommandType::Generate
-        ) {
-            LakeProcedureAccess::MetadataCommit
-        } else {
-            LakeProcedureAccess::MetadataRead
-        },
-        target: LakeProcedureTarget::TableOrPath {
-            parameter: "table".to_string(),
-        },
+        access,
+        target,
+        effects,
     }
 }
 

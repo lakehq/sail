@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit, UnionFields};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
@@ -16,16 +17,29 @@ use datafusion_expr::{
 };
 use datafusion_functions::core::get_field;
 use sail_common::spec;
+use sail_common_datafusion::data_type::{
+    has_unique_field_names, struct_names_same_unique_set, unwrap_dictionary_and_ree,
+};
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
+    field_time_precision, fields_have_same_logical_type, overlay_type_metadata,
+    sync_top_level_type_metadata,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
 use sail_function::scalar::array::array_transform::ArrayTransform;
-use sail_function::scalar::conversion::to_string::ToUtf8;
+use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
+use sail_function::scalar::map::transform_keys::TransformKeys;
+use sail_function::scalar::map::transform_values::TransformValues;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_union_schema};
+use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_logical_optimizer::type_coercion::{TypeCoercion, coerce_expr_to_target_field};
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
+use crate::function::datetime_utils::{
+    cast_to_common_timestamp_type_with_field, session_timestamp_targets,
+};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
@@ -36,8 +50,10 @@ impl PlanResolver<'_> {
         &self,
         left: Expr,
         left_type: &datafusion_common::arrow::datatypes::DataType,
+        left_nullable: bool,
         right: Expr,
         right_type: &datafusion_common::arrow::datatypes::DataType,
+        right_nullable: bool,
         allow_missing: bool,
     ) -> PlanResult<(Expr, Expr)> {
         use datafusion_common::arrow::datatypes::DataType;
@@ -57,6 +73,20 @@ impl PlanResolver<'_> {
         let field_expr = |expr: &Expr, name: &str| {
             datafusion_functions::core::get_field().call(vec![expr.clone(), lit(name.to_string())])
         };
+        let null_for_field = |field: &Field| -> PlanResult<Expr> {
+            let null_lit = lit(ScalarValue::try_from(field.data_type())?);
+            if TYPE_METADATA_KEYS
+                .iter()
+                .any(|&key| field.metadata().contains_key(key))
+            {
+                Ok(cast_with_type_metadata(
+                    null_lit,
+                    &field.clone().with_nullable(true),
+                ))
+            } else {
+                Ok(null_lit)
+            }
+        };
         for field in left_fields {
             names.push(field.name().clone());
             let l = field_expr(&left, field.name());
@@ -67,15 +97,17 @@ impl PlanResolver<'_> {
                 let (l, r) = self.align_union_structs(
                     l,
                     field.data_type(),
+                    field.is_nullable(),
                     field_expr(&right, r.name()),
                     r.data_type(),
+                    r.is_nullable(),
                     true,
                 )?;
                 left_values.push(l);
                 right_values.push(r);
             } else {
                 left_values.push(l);
-                right_values.push(lit(ScalarValue::try_from(field.data_type())?));
+                right_values.push(null_for_field(field.as_ref())?);
             }
         }
         for field in right_fields {
@@ -84,15 +116,22 @@ impl PlanResolver<'_> {
                 .any(|l| self.merge_name_key(l.name()) == self.merge_name_key(field.name()))
             {
                 names.push(field.name().clone());
-                left_values.push(lit(ScalarValue::try_from(field.data_type())?));
+                left_values.push(null_for_field(field.as_ref())?);
                 right_values.push(field_expr(&right, field.name()));
             }
         }
         let function = ScalarUDF::from(StructFromFields::new(names));
-        Ok((
-            when(left.is_null(), lit(ScalarValue::Null)).otherwise(function.call(left_values))?,
-            when(right.is_null(), lit(ScalarValue::Null)).otherwise(function.call(right_values))?,
-        ))
+        let left_struct = if left_nullable {
+            when(left.is_null(), lit(ScalarValue::Null)).otherwise(function.call(left_values))?
+        } else {
+            function.call(left_values)
+        };
+        let right_struct = if right_nullable {
+            when(right.is_null(), lit(ScalarValue::Null)).otherwise(function.call(right_values))?
+        } else {
+            function.call(right_values)
+        };
+        Ok((left_struct, right_struct))
     }
 
     pub(super) async fn resolve_query_set_operation(
@@ -132,11 +171,15 @@ impl PlanResolver<'_> {
                                         Column::from(left.schema().qualified_field(left_idx));
                                     let right_col =
                                         Column::from(right.schema().qualified_field(right_idx));
+                                    let left_field = left.schema().field(left_idx);
+                                    let right_field = right.schema().field(right_idx);
                                     let (left_expr, right_expr) = self.align_union_structs(
                                         Expr::Column(left_col.clone()),
-                                        left.schema().field(left_idx).data_type(),
+                                        left_field.data_type(),
+                                        left_field.is_nullable(),
                                         Expr::Column(right_col.clone()),
-                                        right.schema().field(right_idx).data_type(),
+                                        right_field.data_type(),
+                                        right_field.is_nullable(),
                                         allow_missing_columns,
                                     )?;
                                     Ok((
@@ -193,29 +236,33 @@ impl PlanResolver<'_> {
                         (left, project(right, right_reordered_columns)?)
                     }
                 } else {
+                    let left_len = left.schema().fields().len();
+                    let right_len = right.schema().fields().len();
+                    if left_len != right_len {
+                        return Err(PlanError::analysis(format!(
+                            "Union schemas have different number of fields: query 1 has {left_len} fields whereas query 2 has {right_len} fields"
+                        )));
+                    }
                     (left, right)
                 };
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
+                let (left, right, union_fields) =
+                    self.coerce_set_operation_inputs(left, right, true)?;
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
                     state.clear_field_plan_ids(field.name())?;
                 }
-                let inputs = vec![Arc::new(left), Arc::new(right)];
-                let union_plan = match coerce_union_schema(&inputs) {
-                    Ok(schema) => LogicalPlan::Union(Union {
-                        inputs,
-                        schema: Arc::new(schema),
-                    }),
-                    Err(_) => {
-                        let [left, right]: [Arc<LogicalPlan>; 2] = inputs
-                            .try_into()
-                            .map_err(|_| PlanError::internal("expected two union inputs"))?;
-                        LogicalPlanBuilder::new(Arc::unwrap_or_clone(left))
-                            .union(Arc::unwrap_or_clone(right))?
-                            .build()?
-                    }
-                };
+                let mut metadata = left.schema().metadata().clone();
+                metadata.extend(right.schema().metadata().clone());
+                let union_qualified_fields = union_fields
+                    .into_iter()
+                    .map(|field| (None, Arc::new(field)))
+                    .collect();
+                let union_schema = DFSchema::new_with_metadata(union_qualified_fields, metadata)?;
+                let union_plan = LogicalPlan::Union(Union {
+                    inputs: vec![Arc::new(left), Arc::new(right)],
+                    schema: Arc::new(union_schema),
+                });
                 if is_all {
                     Ok(union_plan)
                 } else {
@@ -241,55 +288,7 @@ impl PlanResolver<'_> {
                         "`EXCEPT ALL` must have the same number of columns. Left has {left_len} columns, right has {right_len} columns."
                     )));
                 }
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
-
-                let timezone = self.config.session_timezone_label();
-                let types = left
-                    .schema()
-                    .fields()
-                    .iter()
-                    .zip(right.schema().fields())
-                    .map(|(left, right)| {
-                        set_operation_coercion(
-                            left.data_type(),
-                            right.data_type(),
-                            self.config.ansi_mode,
-                            &timezone,
-                        )
-                        .ok_or_else(|| {
-                            PlanError::analysis(format!(
-                                "incompatible set operation types: {} and {}",
-                                left.data_type(),
-                                right.data_type()
-                            ))
-                        })
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
-                let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
-                    let exprs = plan
-                        .schema()
-                        .columns()
-                        .into_iter()
-                        .zip(&types)
-                        .map(|(column, data_type)| {
-                            let value = Expr::Column(column.clone());
-                            let source_type = value.get_type(plan.schema())?;
-                            let value = self
-                                .rewrite_set_operation_temporal_cast(
-                                    &value,
-                                    &source_type,
-                                    data_type,
-                                    0,
-                                )?
-                                .unwrap_or(value)
-                                .cast_to(data_type, plan.schema())?;
-                            Ok(value.alias_qualified(column.relation, column.name))
-                        })
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
-                };
-                let left = coerce(left)?;
-                let right = coerce(right)?;
+                let (left, right, _) = self.coerce_set_operation_inputs(left, right, false)?;
 
                 let mut join_keys = left
                     .schema()
@@ -387,26 +386,164 @@ impl PlanResolver<'_> {
         }
     }
 
+    fn coerce_set_operation_inputs(
+        &self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        is_union: bool,
+    ) -> PlanResult<(LogicalPlan, LogicalPlan, Vec<Field>)> {
+        let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
+        let timezone = self.config.session_timezone_label();
+        let fields = left
+            .schema()
+            .fields()
+            .iter()
+            .zip(right.schema().fields())
+            .map(|(left_field, right_field)| {
+                let raw_data_type = set_operation_coercion(
+                    left_field.data_type(),
+                    right_field.data_type(),
+                    self.config.ansi_mode,
+                    &timezone,
+                )
+                .or_else(|| {
+                    if is_union {
+                        merge_structurally_equal_union_type(left_field, right_field)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    PlanError::analysis(format!(
+                        "incompatible set operation types: {} and {}",
+                        left_field.data_type(),
+                        right_field.data_type()
+                    ))
+                })?;
+                let nullable = left_field.is_nullable() || right_field.is_nullable();
+                let mut metadata = left_field.metadata().clone();
+                if is_union {
+                    metadata.extend(right_field.metadata().clone());
+                }
+                let preserved = Field::new(left_field.name(), raw_data_type.clone(), nullable)
+                    .with_metadata(metadata);
+                let data_type = coerce_nested_type(
+                    raw_data_type,
+                    &[left_field.data_type(), right_field.data_type()],
+                )?;
+                let target = Field::new(left_field.name(), data_type, nullable);
+                let coerced =
+                    coerced_type_field(&target, &[left_field.as_ref(), right_field.as_ref()])?;
+                Ok(overlay_type_metadata(&preserved, &coerced))
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+
+        let coerce_branch = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
+            let mut changed = false;
+            let exprs = plan
+                .schema()
+                .columns()
+                .into_iter()
+                .zip(plan.schema().fields())
+                .zip(&fields)
+                .map(|((column, col_field), target_field)| {
+                    let value = Expr::Column(column.clone());
+                    let rewritten = self.rewrite_set_operation_temporal_cast(
+                        &value,
+                        col_field.data_type(),
+                        col_field.is_nullable(),
+                        target_field.data_type(),
+                        0,
+                    )?;
+                    let was_rewritten = rewritten.is_some();
+                    let value = rewritten.unwrap_or(value);
+                    let (_, source_field) = value.to_field(plan.schema())?;
+                    let expected_meta =
+                        sync_top_level_type_metadata(col_field.metadata(), target_field.metadata());
+                    let needs_coercion =
+                        !fields_have_same_logical_type(source_field.as_ref(), target_field)
+                            || source_field.metadata() != &expected_meta;
+                    changed |= was_rewritten || needs_coercion;
+                    let value = if needs_coercion {
+                        let source_meta = sync_top_level_type_metadata(
+                            col_field.metadata(),
+                            source_field.metadata(),
+                        );
+                        let source_with_meta =
+                            if was_rewritten && source_field.metadata() != &source_meta {
+                                Cow::Owned(source_field.as_ref().clone().with_metadata(source_meta))
+                            } else {
+                                Cow::Borrowed(source_field.as_ref())
+                            };
+                        coerce_expr_to_target_field(
+                            value,
+                            source_with_meta.as_ref(),
+                            target_field,
+                            plan.schema(),
+                        )?
+                    } else {
+                        value
+                    };
+                    Ok(value.alias_qualified(column.relation, column.name))
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            if changed {
+                Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
+            } else {
+                Ok(plan)
+            }
+        };
+        let left = coerce_branch(left)?;
+        let right = coerce_branch(right)?;
+        let resolved_fields = fields
+            .into_iter()
+            .zip(left.schema().fields().iter().zip(right.schema().fields()))
+            .map(|(field, (left_field, right_field))| {
+                field.with_nullable(left_field.is_nullable() || right_field.is_nullable())
+            })
+            .collect();
+        Ok((left, right, resolved_fields))
+    }
+
     /// Rewrite only the temporal conversions that differ from Arrow's cast.
     /// Numeric widening and unchanged subtrees stay in the final generic cast.
     fn rewrite_set_operation_temporal_cast(
         &self,
         value: &Expr,
         source_type: &DataType,
+        source_nullable: bool,
         target_type: &DataType,
         list_depth: usize,
     ) -> PlanResult<Option<Expr>> {
         if source_type == target_type {
             return Ok(None);
         }
-        let rewritten = match (source_type, target_type) {
+        let source_leaf = unwrap_dictionary_and_ree(source_type);
+        if source_leaf == target_type {
+            return Ok(None);
+        }
+        let unpacked = || {
+            if source_type == source_leaf {
+                value.clone()
+            } else {
+                cast(value.clone(), source_leaf.clone())
+            }
+        };
+        let source_nullable = source_nullable
+            || sail_common_datafusion::data_type::unpacked_values_nullable(source_type);
+        let target_leaf = unwrap_dictionary_and_ree(target_type);
+        let rewritten = match (source_leaf, target_leaf) {
             (
                 DataType::List(source)
                 | DataType::LargeList(source)
-                | DataType::FixedSizeList(source, _),
+                | DataType::FixedSizeList(source, _)
+                | DataType::ListView(source)
+                | DataType::LargeListView(source),
                 DataType::List(target)
                 | DataType::LargeList(target)
-                | DataType::FixedSizeList(target, _),
+                | DataType::FixedSizeList(target, _)
+                | DataType::ListView(target)
+                | DataType::LargeListView(target),
             ) => {
                 let parameter = format!("__sail_set_operation_element_{list_depth}");
                 let variable = Expr::LambdaVariable(LambdaVariable::new(
@@ -416,6 +553,7 @@ impl PlanResolver<'_> {
                 let Some(body) = self.rewrite_set_operation_temporal_cast(
                     &variable,
                     source.data_type(),
+                    source.is_nullable(),
                     target.data_type(),
                     list_depth + 1,
                 )?
@@ -424,32 +562,132 @@ impl PlanResolver<'_> {
                 };
                 // transform accepts variable-size lists; the final cast restores
                 // the common list representation and element field metadata.
-                let value = if matches!(source_type, DataType::FixedSizeList(_, _)) {
-                    cast(value.clone(), DataType::List(Arc::clone(source)))
-                } else {
-                    value.clone()
+                let value = match source_leaf {
+                    DataType::FixedSizeList(_, _) | DataType::ListView(_) => {
+                        cast(unpacked(), DataType::List(Arc::clone(source)))
+                    }
+                    DataType::LargeListView(_) => {
+                        cast(unpacked(), DataType::LargeList(Arc::clone(source)))
+                    }
+                    _ => unpacked(),
                 };
                 Expr::HigherOrderFunction(HigherOrderFunction::new(
                     Arc::new(HigherOrderUDF::new_from_impl(ArrayTransform::new())),
                     vec![value, Expr::Lambda(Lambda::new(vec![parameter], body))],
                 ))
             }
-            (DataType::Struct(source), DataType::Struct(target)) => {
-                // Match the final Arrow cast by name without scanning the target
-                // schema for each source field.
-                let mut targets = HashMap::with_capacity(target.len());
-                for field in target {
-                    targets.entry(field.name()).or_insert(field);
+            (DataType::Map(source_entries, _), DataType::Map(target_entries, _)) => {
+                let (DataType::Struct(src_kv), DataType::Struct(dst_kv)) =
+                    (source_entries.data_type(), target_entries.data_type())
+                else {
+                    return Ok(None);
+                };
+                let ([src_k, src_v], [dst_k, dst_v]) = (src_kv.as_ref(), dst_kv.as_ref()) else {
+                    return Ok(None);
+                };
+                let key_param = format!("__sail_set_operation_map_key_{list_depth}");
+                let val_param = format!("__sail_set_operation_map_val_{list_depth}");
+                let key_var = Expr::LambdaVariable(LambdaVariable::new(
+                    key_param.clone(),
+                    Some(Arc::clone(src_k)),
+                ));
+                let val_var = Expr::LambdaVariable(LambdaVariable::new(
+                    val_param.clone(),
+                    Some(Arc::clone(src_v)),
+                ));
+                let val_body = self.rewrite_set_operation_temporal_cast(
+                    &val_var,
+                    src_v.data_type(),
+                    src_v.is_nullable(),
+                    dst_v.data_type(),
+                    list_depth + 1,
+                )?;
+                let key_body = self.rewrite_set_operation_temporal_cast(
+                    &key_var,
+                    src_k.data_type(),
+                    src_k.is_nullable(),
+                    dst_k.data_type(),
+                    list_depth + 1,
+                )?;
+                if val_body.is_none() && key_body.is_none() {
+                    return Ok(None);
                 }
+                let mut map_expr = unpacked();
+                if let Some(val_body) = val_body {
+                    map_expr = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                        Arc::new(HigherOrderUDF::new_from_impl(TransformValues::new())),
+                        vec![
+                            map_expr,
+                            Expr::Lambda(Lambda::new(
+                                vec![key_param.clone(), val_param.clone()],
+                                val_body,
+                            )),
+                        ],
+                    ));
+                }
+                if let Some(key_body) = key_body {
+                    map_expr = Expr::HigherOrderFunction(HigherOrderFunction::new(
+                        Arc::new(HigherOrderUDF::new_from_impl(
+                            TransformKeys::new_preserving_duplicates(),
+                        )),
+                        vec![
+                            map_expr,
+                            Expr::Lambda(Lambda::new(vec![key_param, val_param], key_body)),
+                        ],
+                    ));
+                }
+                map_expr
+            }
+            (DataType::Struct(source), DataType::Struct(target))
+                if source.len() == target.len() =>
+            {
+                let unpacked_val = unpacked();
+                let by_name = struct_names_same_unique_set(source, target);
+                let (extract_base, extract_names) = if by_name || has_unique_field_names(source) {
+                    let names = source
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect::<Vec<_>>();
+                    (unpacked_val.clone(), names)
+                } else {
+                    let unique_names = (0..source.len())
+                        .map(|idx| format!("__sail_set_op_field_{list_depth}_{idx}"))
+                        .collect::<Vec<_>>();
+                    let unique_fields = source
+                        .iter()
+                        .zip(&unique_names)
+                        .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name)))
+                        .collect::<Vec<_>>();
+                    let renamed = ScalarUDF::from(StructRename::new(DataType::Struct(
+                        Fields::from(unique_fields),
+                    )))
+                    .call(vec![unpacked_val.clone()]);
+                    (renamed, unique_names)
+                };
+                let targets_by_name: HashMap<&str, _> = if by_name {
+                    target
+                        .iter()
+                        .map(|field| (field.name().as_str(), field))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
                 let mut changed = false;
                 let mut children = Vec::with_capacity(source.len());
-                for field in source {
-                    let child = get_field().call(vec![value.clone(), lit(field.name().clone())]);
-                    let rewritten = match targets.get(field.name()) {
-                        Some(target) => self.rewrite_set_operation_temporal_cast(
+                for (idx, (field, extract_name)) in source.iter().zip(&extract_names).enumerate() {
+                    let child =
+                        get_field().call(vec![extract_base.clone(), lit(extract_name.clone())]);
+                    let matched_target = if by_name {
+                        targets_by_name.get(field.name().as_str()).copied()
+                    } else {
+                        target.get(idx)
+                    };
+                    let rewritten = match matched_target {
+                        Some(target_field) => self.rewrite_set_operation_temporal_cast(
                             &child,
                             field.data_type(),
-                            target.data_type(),
+                            field.is_nullable(),
+                            target_field.data_type(),
                             list_depth,
                         )?,
                         None => None,
@@ -464,19 +702,16 @@ impl PlanResolver<'_> {
                 // would copy the whole struct once per converted field.
                 let names = source.iter().map(|field| field.name().clone()).collect();
                 let rebuilt = ScalarUDF::from(StructFromFields::new(names)).call(children);
-                when(value.clone().is_null(), lit(ScalarValue::Null)).otherwise(rebuilt)?
+                if source_nullable {
+                    when(unpacked_val.is_null(), lit(ScalarValue::Null)).otherwise(rebuilt)?
+                } else {
+                    rebuilt
+                }
             }
             (
                 DataType::Date32 | DataType::Date64,
                 DataType::Timestamp(TimeUnit::Microsecond, Some(_)),
-            ) => cast_timestamp_ntz_to_ltz(
-                cast(
-                    value.clone(),
-                    DataType::Timestamp(TimeUnit::Microsecond, None),
-                ),
-                &self.config.session_timezone,
-                false,
-            ),
+            ) => cast_timestamp_ntz_to_ltz(unpacked(), &self.config.session_timezone, false),
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Timestamp(TimeUnit::Microsecond, timezone),
@@ -487,14 +722,23 @@ impl PlanResolver<'_> {
                 self.config.ansi_mode,
                 false,
             )?)
-            .call(vec![value.clone()]),
+            .call(vec![unpacked()]),
             (
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            ) => ScalarUDF::from(
-                ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
-            )
-            .call(vec![value.clone()]),
+            ) => {
+                let timezone = Some(Arc::clone(&self.config.session_timezone));
+                let udf = match target_leaf {
+                    DataType::LargeUtf8 => {
+                        ScalarUDF::from(ToLargeUtf8::new().with_timezone(timezone))
+                    }
+                    DataType::Utf8View => {
+                        ScalarUDF::from(ToUtf8View::new().with_timezone(timezone))
+                    }
+                    _ => ScalarUDF::from(ToUtf8::new().with_timezone(timezone)),
+                };
+                udf.call(vec![unpacked()])
+            }
             _ => return Ok(None),
         };
         Ok(Some(rewritten))
@@ -529,9 +773,9 @@ impl PlanResolver<'_> {
                     let column = Expr::Column(Column::from((qualifier, field.as_ref())));
                     match session_timestamp_targets(field.data_type(), other.data_type(), timezone)
                     {
-                        Some((target, _)) => cast_to_common_timestamp_type(
+                        Some((target, _)) => cast_to_common_timestamp_type_with_field(
                             column,
-                            field.data_type(),
+                            field.as_ref(),
                             &target,
                             timezone,
                         )
@@ -547,5 +791,100 @@ impl PlanResolver<'_> {
             project(left, left_expressions)?,
             project(right, right_expressions)?,
         ))
+    }
+}
+
+fn fields_have_identical_type_metadata(left: &Field, right: &Field) -> bool {
+    field_time_precision(left) == field_time_precision(right)
+        && TYPE_METADATA_KEYS
+            .iter()
+            .all(|&key| left.metadata().get(key) == right.metadata().get(key))
+}
+
+/// Spark's `Union` accepts structurally equal types (`DataType.equalsStructurally(l, r,
+/// ignoreNullability = true)`) even when nested struct field names differ, preserving the left
+/// branch's field names and merging nullability (`l.is_nullable() || r.is_nullable()`).
+fn merge_structurally_equal_union_field(left: &Field, right: &Field) -> Option<Field> {
+    if !fields_have_identical_type_metadata(left, right) {
+        return None;
+    }
+    let merged_dt = merge_structurally_equal_union_type(left, right)?;
+    Some(
+        left.clone()
+            .with_data_type(merged_dt)
+            .with_nullable(left.is_nullable() || right.is_nullable()),
+    )
+}
+
+fn merge_structurally_equal_union_type(left: &Field, right: &Field) -> Option<DataType> {
+    if !fields_have_identical_type_metadata(left, right) {
+        return None;
+    }
+    match (left.data_type(), right.data_type()) {
+        (DataType::Struct(lf), DataType::Struct(rf)) if lf.len() == rf.len() => {
+            let fields = lf
+                .iter()
+                .zip(rf.iter())
+                .map(|(l, r)| merge_structurally_equal_union_field(l, r).map(Arc::new))
+                .collect::<Option<Vec<_>>>()?;
+            Some(DataType::Struct(fields.into()))
+        }
+        (DataType::List(l), DataType::List(r)) => Some(DataType::List(Arc::new(
+            merge_structurally_equal_union_field(l, r)?,
+        ))),
+        (DataType::LargeList(l), DataType::LargeList(r)) => Some(DataType::LargeList(Arc::new(
+            merge_structurally_equal_union_field(l, r)?,
+        ))),
+        (DataType::FixedSizeList(l, l_len), DataType::FixedSizeList(r, r_len))
+            if l_len == r_len =>
+        {
+            Some(DataType::FixedSizeList(
+                Arc::new(merge_structurally_equal_union_field(l, r)?),
+                *l_len,
+            ))
+        }
+        (DataType::ListView(l), DataType::ListView(r)) => Some(DataType::ListView(Arc::new(
+            merge_structurally_equal_union_field(l, r)?,
+        ))),
+        (DataType::LargeListView(l), DataType::LargeListView(r)) => Some(DataType::LargeListView(
+            Arc::new(merge_structurally_equal_union_field(l, r)?),
+        )),
+        (DataType::Map(l, l_sorted), DataType::Map(r, r_sorted)) => Some(DataType::Map(
+            Arc::new(merge_structurally_equal_union_field(l, r)?),
+            *l_sorted && *r_sorted,
+        )),
+        (DataType::Dictionary(lk, lv), DataType::Dictionary(rk, rv)) if lk == rk => {
+            let lf = Field::new("", lv.as_ref().clone(), left.is_nullable());
+            let rf = Field::new("", rv.as_ref().clone(), right.is_nullable());
+            Some(DataType::Dictionary(
+                lk.clone(),
+                Box::new(merge_structurally_equal_union_type(&lf, &rf)?),
+            ))
+        }
+        (DataType::RunEndEncoded(lre, lv), DataType::RunEndEncoded(rre, rv)) if lre == rre => {
+            Some(DataType::RunEndEncoded(
+                Arc::clone(lre),
+                Arc::new(merge_structurally_equal_union_field(lv, rv)?),
+            ))
+        }
+        (DataType::Union(lf, lm), DataType::Union(rf, rm))
+            if lm == rm
+                && lf.len() == rf.len()
+                && lf
+                    .iter()
+                    .zip(rf.iter())
+                    .all(|((lid, _), (rid, _))| lid == rid) =>
+        {
+            let mut ids = Vec::with_capacity(lf.len());
+            let mut fields = Vec::with_capacity(lf.len());
+            for ((lid, l), (_, r)) in lf.iter().zip(rf.iter()) {
+                ids.push(lid);
+                fields.push(Arc::new(merge_structurally_equal_union_field(l, r)?));
+            }
+            let uf = UnionFields::try_new(ids, fields).ok()?;
+            Some(DataType::Union(uf, *lm))
+        }
+        (l, r) if l == r => Some(l.clone()),
+        _ => None,
     }
 }

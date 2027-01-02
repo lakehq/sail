@@ -4,16 +4,19 @@ use alloc::vec::Vec;
 
 use sail_plan_core::error::{PlanError, PlanResult};
 use sail_plan_core::graph::{
-    AttributeId, CastExpression, ColumnReference, DataType, DataTypeId, Deferred, Expression,
-    ExpressionId, ExpressionKind, Filter, FunctionCall, PlanGraph, Project, Relation, RelationId,
-    RelationKind, RelationSchema, SelectItem, SymbolId,
+    AttributeId, BinaryOperator, ColumnReference, DataType, DataTypeId, Deferred, Expression,
+    ExpressionId, ExpressionKind, Filter, Join, JoinCondition, JoinKeyPair, JoinKind, Origin,
+    PlanGraph, Project, Relation, RelationId, RelationKind, RelationSchema, SelectItem, SymbolId,
 };
 use sail_plan_core::rewrite::{
     ExpressionRewriter, RelationRewriter, collect_referenced_attributes, combine_and,
-    is_pure_total_expression, remap_call_arguments, require_mapped_expression,
-    require_mapped_relation, rewrite_expression, rewrite_relations,
+    combine_conjuncts, is_pure_total_expression, require_mapped_relation, rewrite_expression,
+    rewrite_relations, split_conjuncts,
 };
+use sail_plan_core::rule::TrackedRule;
 use sail_plan_macro::rule;
+
+use crate::logical::helpers::{rebuild_analyzed_expression, remap_relation_children};
 
 /// Combines adjacent filters and pushes pure, total filters below projections when all referenced
 /// attributes map directly to pass-through input columns.
@@ -26,20 +29,69 @@ use sail_plan_macro::rule;
 pub struct PushDownFilter;
 
 impl PushDownFilter {
-    fn run(&self, mut graph: PlanGraph) -> PlanResult<PlanGraph> {
+    fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
+        let (graph, _) = self.run_tracked(graph)?;
+        Ok(graph)
+    }
+
+    fn run_tracked(&self, mut graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
         let boolean_type = graph.add_data_type(DataType::Boolean)?;
         let default_name = graph.intern_symbol("and")?;
-        let mut rewriter = PushDownFilterRelationRewriter {
-            boolean_type,
-            default_name,
-        };
-        rewrite_relations(graph, &mut rewriter)
+        let mut round = 0usize;
+        let mut any_changed = false;
+        while round < 8 {
+            round += 1;
+            let mut rewriter = PushDownFilterRelationRewriter {
+                boolean_type,
+                default_name,
+                changed: false,
+            };
+            graph = rewrite_relations(graph, &mut rewriter)?;
+            if !rewriter.changed {
+                break;
+            }
+            any_changed = true;
+        }
+        Ok((graph, any_changed))
+    }
+}
+
+impl TrackedRule for PushDownFilter {
+    fn apply_tracked(&self, graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
+        self.run_tracked(graph)
     }
 }
 
 struct PushDownFilterRelationRewriter {
     boolean_type: DataTypeId,
     default_name: SymbolId,
+    changed: bool,
+}
+
+fn can_push_filter_into_join(join: &Join) -> bool {
+    let supported_kind = matches!(
+        join.kind,
+        JoinKind::Inner
+            | JoinKind::Cross
+            | JoinKind::LeftSemi
+            | JoinKind::LeftAnti
+            | JoinKind::LeftOuter
+    );
+    supported_kind && join.condition.is_ready()
+}
+
+fn rebuild_filter_relation(
+    graph: &mut PlanGraph,
+    input: RelationId,
+    predicate: ExpressionId,
+    schema: Deferred<RelationSchema>,
+    origin: Origin,
+) -> PlanResult<RelationId> {
+    graph.add_relation_detached(Relation {
+        kind: RelationKind::Filter(Filter { input, predicate }),
+        schema,
+        origin,
+    })
 }
 
 impl RelationRewriter for PushDownFilterRelationRewriter {
@@ -50,103 +102,90 @@ impl RelationRewriter for PushDownFilterRelationRewriter {
         relation: Relation,
         mapped: &[Option<RelationId>],
     ) -> PlanResult<RelationId> {
-        match relation.kind {
-            RelationKind::Filter(filter) => {
-                let mapped_input = require_mapped_relation(mapped, filter.input, relation.origin)?;
-                let Some(child) = graph.relation(mapped_input) else {
-                    return Err(PlanError::InvalidIndex {
-                        origin: relation.origin,
-                    });
-                };
-                let child = child.clone();
-                match child.kind {
-                    RelationKind::Filter(inner_filter) => {
-                        let combined = combine_and(
-                            graph,
-                            inner_filter.predicate,
-                            filter.predicate,
-                            self.boolean_type,
-                            self.default_name,
-                            relation.origin,
-                        )?;
-                        graph.add_relation_detached(Relation {
-                            kind: RelationKind::Filter(Filter {
-                                input: inner_filter.input,
-                                predicate: combined,
-                            }),
-                            schema: child.schema,
-                            origin: relation.origin,
-                        })
-                    }
-                    RelationKind::Project(project) => {
-                        let substitution = if is_pure_total_expression(graph, filter.predicate) {
-                            build_passthrough_substitution(
-                                graph,
-                                &project,
-                                child.schema.as_ready(),
-                                filter.predicate,
-                            )?
-                        } else {
-                            None
-                        };
-                        if let Some(substitution) = substitution {
-                            let predicate = substitute_attributes(
-                                graph,
-                                filter.predicate,
-                                substitution.as_slice(),
-                            )?;
-                            let grandchild_schema = graph
-                                .require_relation_schema(project.input, relation.origin)?
-                                .clone();
-                            let pushed_filter_id = graph.add_relation_detached(Relation {
-                                kind: RelationKind::Filter(Filter {
-                                    input: project.input,
-                                    predicate,
-                                }),
-                                schema: Deferred::Ready(grandchild_schema),
-                                origin: relation.origin,
-                            })?;
-                            graph.add_relation_detached(Relation {
-                                kind: RelationKind::Project(Project {
-                                    input: pushed_filter_id,
-                                    items: project.items,
-                                }),
-                                schema: child.schema,
-                                origin: child.origin,
-                            })
-                        } else {
-                            graph.add_relation_detached(Relation {
-                                kind: RelationKind::Filter(Filter {
-                                    input: mapped_input,
-                                    predicate: filter.predicate,
-                                }),
-                                schema: relation.schema,
-                                origin: relation.origin,
-                            })
-                        }
-                    }
-                    _ => graph.add_relation_detached(Relation {
-                        kind: RelationKind::Filter(Filter {
-                            input: mapped_input,
-                            predicate: filter.predicate,
-                        }),
-                        schema: relation.schema,
-                        origin: relation.origin,
-                    }),
-                }
+        let origin = relation.origin;
+        let schema = relation.schema;
+        let filter = match relation.kind.into_filter() {
+            Ok(filter) => filter,
+            Err(kind) => {
+                return remap_relation_children(
+                    graph,
+                    id,
+                    Relation {
+                        kind,
+                        schema,
+                        origin,
+                    },
+                    mapped,
+                );
+            }
+        };
+        let mapped_input = require_mapped_relation(mapped, filter.input, origin)?;
+        let Some(child) = graph.relation(mapped_input) else {
+            return Err(PlanError::InvalidIndex { origin });
+        };
+        let child = child.clone();
+        match child.kind {
+            RelationKind::Filter(inner_filter) => {
+                self.changed = true;
+                let combined = combine_and(
+                    graph,
+                    inner_filter.predicate,
+                    filter.predicate,
+                    self.boolean_type,
+                    self.default_name,
+                    origin,
+                )?;
+                rebuild_filter_relation(graph, inner_filter.input, combined, child.schema, origin)
             }
             RelationKind::Project(project) => {
-                let mapped_input = require_mapped_relation(mapped, project.input, relation.origin)?;
-                graph.add_relation_detached(Relation {
-                    kind: RelationKind::Project(Project {
-                        input: mapped_input,
-                        items: project.items,
-                    }),
-                    schema: relation.schema,
-                    origin: relation.origin,
-                })
+                let can_substitute = is_pure_total_expression(graph, filter.predicate)
+                    && !project_has_volatile_expression(graph, &project);
+                let substitution = if can_substitute {
+                    build_passthrough_substitution(
+                        graph,
+                        &project,
+                        child.schema.as_ready(),
+                        filter.predicate,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(substitution) = substitution {
+                    self.changed = true;
+                    let predicate =
+                        substitute_attributes(graph, filter.predicate, substitution.as_slice())?;
+                    let grandchild_schema = graph
+                        .require_relation_schema(project.input, origin)?
+                        .clone();
+                    let pushed_filter_id = rebuild_filter_relation(
+                        graph,
+                        project.input,
+                        predicate,
+                        Deferred::Ready(grandchild_schema),
+                        origin,
+                    )?;
+                    graph.add_relation_detached(Relation {
+                        kind: RelationKind::Project(Project {
+                            input: pushed_filter_id,
+                            items: project.items,
+                        }),
+                        schema: child.schema,
+                        origin: child.origin,
+                    })
+                } else {
+                    rebuild_filter_relation(graph, mapped_input, filter.predicate, schema, origin)
+                }
             }
-            _ => Ok(id),
+            RelationKind::Join(join) if can_push_filter_into_join(&join) => self
+                .push_filter_into_join(
+                    graph,
+                    join,
+                    child.schema,
+                    child.origin,
+                    filter.predicate,
+                    origin,
+                ),
+            _ => rebuild_filter_relation(graph, mapped_input, filter.predicate, schema, origin),
         }
     }
 }
@@ -164,54 +203,42 @@ impl ExpressionRewriter for PushDownFilterExpressionRewriter<'_> {
         mapped: &[Option<ExpressionId>],
     ) -> PlanResult<ExpressionId> {
         let origin = expression.origin;
-        let kind = match expression.kind {
-            ExpressionKind::Literal(typed_value) => ExpressionKind::Literal(typed_value),
-            ExpressionKind::Column(ColumnReference::Resolved(attribute_id)) => {
-                let replaced = find_substitution(self.substitution, attribute_id);
-                ExpressionKind::Column(ColumnReference::Resolved(replaced))
-            }
-            ExpressionKind::Column(other) => ExpressionKind::Column(other),
-            ExpressionKind::Unary {
-                operator,
-                expression: child,
-            } => ExpressionKind::Unary {
-                operator,
-                expression: require_mapped_expression(mapped, child, origin)?,
-            },
-            ExpressionKind::Binary {
-                operator,
-                left,
-                right,
-            } => ExpressionKind::Binary {
-                operator,
-                left: require_mapped_expression(mapped, left, origin)?,
-                right: require_mapped_expression(mapped, right, origin)?,
-            },
-            ExpressionKind::Cast(cast) => ExpressionKind::Cast(CastExpression {
-                expression: require_mapped_expression(mapped, cast.expression, origin)?,
-                target_type: cast.target_type,
-                naming: cast.naming,
-                is_try: cast.is_try,
-            }),
-            ExpressionKind::FunctionCall(call) => {
-                let arguments = remap_call_arguments(call.arguments.as_slice(), mapped, origin)?;
-                ExpressionKind::FunctionCall(FunctionCall {
-                    site: call.site,
-                    function: call.function,
-                    arguments,
-                })
-            }
-            ExpressionKind::Alias(_) | ExpressionKind::Between(_) => {
-                return Err(PlanError::ConstraintViolation { origin });
-            }
-        };
-        graph.add_expression(Expression {
-            kind,
-            field: expression.field,
-            properties: expression.properties,
-            origin,
-        })
+        if let Some(attribute_id) = expression.kind.as_resolved_column() {
+            let replaced = find_substitution(self.substitution, attribute_id);
+            return graph.add_expression(Expression {
+                kind: ExpressionKind::Column(ColumnReference::Resolved(replaced)),
+                field: expression.field,
+                properties: expression.properties,
+                origin,
+            });
+        }
+        rebuild_analyzed_expression(graph, expression, mapped)
     }
+}
+
+fn expr_is_volatile(graph: &PlanGraph, id: ExpressionId) -> bool {
+    match graph.expression(id) {
+        Some(expr) => match expr.properties {
+            Deferred::Ready(props) => props.volatile,
+            Deferred::Pending(_) => true,
+        },
+        None => true,
+    }
+}
+
+fn project_has_volatile_expression(graph: &PlanGraph, project: &Project) -> bool {
+    let mut i = 0usize;
+    while i < project.items.len() {
+        let is_vol = match &project.items[i] {
+            SelectItem::Expression { expression, .. } => expr_is_volatile(graph, *expression),
+            _ => true,
+        };
+        if is_vol {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn build_passthrough_substitution(
@@ -275,4 +302,308 @@ fn find_substitution(
         }
     }
     target
+}
+
+impl PushDownFilterRelationRewriter {
+    fn maybe_wrap_side_filter(
+        &mut self,
+        graph: &mut PlanGraph,
+        input: RelationId,
+        side_only: &[ExpressionId],
+        side_schema: RelationSchema,
+        filter_origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let Some(pred) = combine_conjuncts(
+            graph,
+            side_only,
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )?
+        else {
+            return Ok(input);
+        };
+        self.changed = true;
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Filter(Filter {
+                input,
+                predicate: pred,
+            }),
+            schema: Deferred::Ready(side_schema),
+            origin: filter_origin,
+        })
+    }
+
+    fn maybe_apply_equi_keys(
+        &mut self,
+        cond: &mut JoinCondition,
+        kind: &mut JoinKind,
+        extracted_equi_keys: Vec<JoinKeyPair>,
+    ) {
+        if !extracted_equi_keys.is_empty() {
+            self.changed = true;
+            for pair in extracted_equi_keys {
+                cond.equi_keys.push(pair);
+            }
+            if *kind == JoinKind::Cross {
+                *kind = JoinKind::Inner;
+            }
+        }
+    }
+
+    fn maybe_merge_join_residuals(
+        &mut self,
+        graph: &mut PlanGraph,
+        cond: &mut JoinCondition,
+        kind: &mut JoinKind,
+        join_residuals: &[ExpressionId],
+        filter_origin: Origin,
+    ) -> PlanResult<()> {
+        let Some(res_pred) = combine_conjuncts(
+            graph,
+            join_residuals,
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )?
+        else {
+            return Ok(());
+        };
+        self.changed = true;
+        cond.filter = match cond.filter {
+            Some(existing) => Some(combine_and(
+                graph,
+                existing,
+                res_pred,
+                self.boolean_type,
+                self.default_name,
+                filter_origin,
+            )?),
+            None => Some(res_pred),
+        };
+        if *kind == JoinKind::Cross {
+            *kind = JoinKind::Inner;
+        }
+        Ok(())
+    }
+
+    fn maybe_wrap_top_filter(
+        &self,
+        graph: &mut PlanGraph,
+        join_id: RelationId,
+        top_residuals: &[ExpressionId],
+        join_schema: Deferred<RelationSchema>,
+        filter_origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let Some(top_pred) = combine_conjuncts(
+            graph,
+            top_residuals,
+            self.boolean_type,
+            self.default_name,
+            filter_origin,
+        )?
+        else {
+            return Ok(join_id);
+        };
+        graph.add_relation_detached(Relation {
+            kind: RelationKind::Filter(Filter {
+                input: join_id,
+                predicate: top_pred,
+            }),
+            schema: join_schema,
+            origin: filter_origin,
+        })
+    }
+
+    fn push_filter_into_join(
+        &mut self,
+        graph: &mut PlanGraph,
+        join: Join,
+        join_schema: Deferred<RelationSchema>,
+        join_origin: Origin,
+        predicate: ExpressionId,
+        filter_origin: Origin,
+    ) -> PlanResult<RelationId> {
+        let Deferred::Ready(mut cond) = join.condition else {
+            return Err(PlanError::ConstraintViolation {
+                origin: join_origin,
+            });
+        };
+        let left_schema = graph
+            .require_relation_schema(join.left, join_origin)?
+            .clone();
+        let right_schema = graph
+            .require_relation_schema(join.right, join_origin)?
+            .clone();
+        let conjuncts = split_conjuncts(graph, predicate)?;
+        let is_inner_or_cross = is_inner_or_cross_join(join.kind);
+        let classified = classify_join_filter_conjuncts(
+            graph,
+            conjuncts.as_slice(),
+            &left_schema,
+            &right_schema,
+            is_inner_or_cross,
+        )?;
+        let filtered_left = self.maybe_wrap_side_filter(
+            graph,
+            join.left,
+            classified.left_only.as_slice(),
+            left_schema,
+            filter_origin,
+        )?;
+        let filtered_right = self.maybe_wrap_side_filter(
+            graph,
+            join.right,
+            classified.right_only.as_slice(),
+            right_schema,
+            filter_origin,
+        )?;
+        let mut kind = join.kind;
+        self.maybe_apply_equi_keys(&mut cond, &mut kind, classified.equi_keys);
+        self.maybe_merge_join_residuals(
+            graph,
+            &mut cond,
+            &mut kind,
+            classified.join_residuals.as_slice(),
+            filter_origin,
+        )?;
+        let join_id = graph.add_relation_detached(Relation {
+            kind: RelationKind::Join(Join {
+                left: filtered_left,
+                right: filtered_right,
+                kind,
+                condition: Deferred::Ready(cond),
+                join_data_type: join.join_data_type,
+                strategy: Deferred::pending(),
+            }),
+            schema: join_schema.clone(),
+            origin: join_origin,
+        })?;
+        self.maybe_wrap_top_filter(
+            graph,
+            join_id,
+            classified.top_residuals.as_slice(),
+            join_schema,
+            filter_origin,
+        )
+    }
+}
+
+struct ClassifiedJoinConjuncts {
+    left_only: Vec<ExpressionId>,
+    right_only: Vec<ExpressionId>,
+    equi_keys: Vec<JoinKeyPair>,
+    join_residuals: Vec<ExpressionId>,
+    top_residuals: Vec<ExpressionId>,
+}
+
+fn is_inner_or_cross_join(kind: JoinKind) -> bool {
+    matches!(kind, JoinKind::Inner | JoinKind::Cross)
+}
+
+fn all_attrs_in_schema(attrs: &[AttributeId], schema: &RelationSchema) -> bool {
+    for &id in attrs {
+        if schema.find_attribute(id).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn try_extract_join_equi_pair(
+    graph: &PlanGraph,
+    expr_id: ExpressionId,
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+) -> Option<JoinKeyPair> {
+    let expr = graph.expression(expr_id)?;
+    let (null_safe, left_expr, right_expr) = match expr.kind {
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Equal,
+            left,
+            right,
+        } => (false, left, right),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::IsNotDistinctFrom,
+            left,
+            right,
+        } => (true, left, right),
+        _ => return None,
+    };
+    let left_refs = collect_referenced_attributes(graph, left_expr).ok()?;
+    let right_refs = collect_referenced_attributes(graph, right_expr).ok()?;
+    if left_refs.is_empty() || right_refs.is_empty() {
+        return None;
+    }
+    if all_attrs_in_schema(left_refs.as_slice(), left_schema)
+        && all_attrs_in_schema(right_refs.as_slice(), right_schema)
+    {
+        return Some(JoinKeyPair {
+            left: left_expr,
+            right: right_expr,
+            null_safe,
+        });
+    }
+    if all_attrs_in_schema(left_refs.as_slice(), right_schema)
+        && all_attrs_in_schema(right_refs.as_slice(), left_schema)
+    {
+        return Some(JoinKeyPair {
+            left: right_expr,
+            right: left_expr,
+            null_safe,
+        });
+    }
+    None
+}
+
+fn classify_join_filter_conjuncts(
+    graph: &PlanGraph,
+    conjuncts: &[ExpressionId],
+    left_schema: &RelationSchema,
+    right_schema: &RelationSchema,
+    is_inner_or_cross: bool,
+) -> PlanResult<ClassifiedJoinConjuncts> {
+    let mut left_only = Vec::new();
+    let mut right_only = Vec::new();
+    let mut equi_keys = Vec::new();
+    let mut join_residuals = Vec::new();
+    let mut top_residuals = Vec::new();
+    for &conjunct in conjuncts {
+        if !is_pure_total_expression(graph, conjunct) {
+            if is_inner_or_cross {
+                join_residuals.push(conjunct);
+            } else {
+                top_residuals.push(conjunct);
+            }
+        } else {
+            let refs = collect_referenced_attributes(graph, conjunct)?;
+            if refs.is_empty() {
+                left_only.push(conjunct);
+            } else {
+                let all_left = all_attrs_in_schema(refs.as_slice(), left_schema);
+                let all_right = all_attrs_in_schema(refs.as_slice(), right_schema);
+                if all_left && !all_right {
+                    left_only.push(conjunct);
+                } else if is_inner_or_cross && all_right && !all_left {
+                    right_only.push(conjunct);
+                } else if is_inner_or_cross
+                    && let Some(pair) =
+                        try_extract_join_equi_pair(graph, conjunct, left_schema, right_schema)
+                {
+                    equi_keys.push(pair);
+                } else if is_inner_or_cross {
+                    join_residuals.push(conjunct);
+                } else {
+                    top_residuals.push(conjunct);
+                }
+            }
+        }
+    }
+    Ok(ClassifiedJoinConjuncts {
+        left_only,
+        right_only,
+        equi_keys,
+        join_residuals,
+        top_residuals,
+    })
 }

@@ -6,7 +6,10 @@ use sail_plan_core::graph::{
     RelationId, RelationKind, RelationSchema, SelectItem,
 };
 use sail_plan_core::rewrite::{RelationRewriter, require_mapped_relation, rewrite_relations};
+use sail_plan_core::rule::TrackedRule;
 use sail_plan_macro::rule;
+
+use crate::logical::helpers::remap_relation_children;
 
 /// Eliminates redundant identity projections while preserving output names, bindings, and metadata.
 #[rule(
@@ -19,12 +22,26 @@ pub struct OptimizeProjections;
 
 impl OptimizeProjections {
     fn run(&self, graph: PlanGraph) -> PlanResult<PlanGraph> {
-        let mut rewriter = OptimizeProjectionsRelationRewriter;
-        rewrite_relations(graph, &mut rewriter)
+        let (graph, _) = self.run_tracked(graph)?;
+        Ok(graph)
+    }
+
+    fn run_tracked(&self, graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
+        let mut rewriter = OptimizeProjectionsRelationRewriter { changed: false };
+        let graph = rewrite_relations(graph, &mut rewriter)?;
+        Ok((graph, rewriter.changed))
     }
 }
 
-struct OptimizeProjectionsRelationRewriter;
+impl TrackedRule for OptimizeProjections {
+    fn apply_tracked(&self, graph: PlanGraph) -> PlanResult<(PlanGraph, bool)> {
+        self.run_tracked(graph)
+    }
+}
+
+struct OptimizeProjectionsRelationRewriter {
+    changed: bool,
+}
 
 impl RelationRewriter for OptimizeProjectionsRelationRewriter {
     fn rewrite(
@@ -44,6 +61,7 @@ impl RelationRewriter for OptimizeProjectionsRelationRewriter {
                     &relation.schema,
                     child_schema.as_ref(),
                 ) {
+                    self.changed = true;
                     Ok(mapped_input)
                 } else {
                     graph.add_relation_detached(Relation {
@@ -67,7 +85,7 @@ impl RelationRewriter for OptimizeProjectionsRelationRewriter {
                     origin: relation.origin,
                 })
             }
-            _ => Ok(id),
+            _ => remap_relation_children(graph, id, relation, mapped),
         }
     }
 }

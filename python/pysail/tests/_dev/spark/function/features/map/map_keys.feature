@@ -5,7 +5,6 @@ Feature: map_keys output schema
   @function(nullability)
   Rule: Output schema
 
-    @sail-bug
     Scenario: a non-null literal input to map_keys yields the schema Spark declares
       When query
         """

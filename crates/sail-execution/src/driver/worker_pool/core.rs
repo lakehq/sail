@@ -8,7 +8,7 @@ use fastrace::Span;
 use fastrace::collector::SpanContext;
 use futures::TryStreamExt;
 use log::{debug, error, info, warn};
-use sail_common::actor::ActorContext;
+use sail_common::actor::{ActorContext, ActorTimer};
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_python_udf::error::PyErrExtractor;
@@ -45,8 +45,16 @@ impl WorkerPool {
     ) -> ExecutionResult<WorkerId> {
         let worker_id = self.worker_id_generator.generate()?;
         info!("starting worker {worker_id}");
+        let mut launch_timer = ActorTimer::default();
+        launch_timer.reset(
+            ctx,
+            DriverMessage::ProbePendingWorker { worker_id },
+            self.options.worker_launch_timeout,
+        );
         let descriptor = WorkerDescriptor {
-            state: WorkerState::Pending,
+            state: WorkerState::Pending {
+                _launch_timer: launch_timer,
+            },
             messages: vec![],
             peers: HashSet::new(),
             known_storage_routes_version: 0,
@@ -61,10 +69,6 @@ impl WorkerPool {
             status,
             created_at: Utc::now(),
         });
-        ctx.send_with_delay(
-            DriverMessage::ProbePendingWorker { worker_id },
-            self.options.worker_launch_timeout,
-        );
         // We create a placeholder span when starting the worker before creating the new trace.
         let span = Span::enter_with_local_parent("WorkerPool::start_worker")
             .with_property(|| (SpanAttribute::CLUSTER_WORKER_ID, worker_id.to_string()));
@@ -128,12 +132,15 @@ impl WorkerPool {
             )));
         };
         match worker.state {
-            WorkerState::Pending => {
+            WorkerState::Pending { .. } => {
                 worker.state = WorkerState::Running {
                     host: host.clone(),
                     port,
                     updated_at: Instant::now(),
                     heartbeat_at: Instant::now(),
+                    idle_timer: Default::default(),
+                    heartbeat_timer: Default::default(),
+                    lifetime: tokio::sync::watch::channel(()).0,
                     client: None,
                 };
                 Self::schedule_lost_worker_probe(ctx, worker_id, worker, &self.options);
@@ -173,7 +180,7 @@ impl WorkerPool {
             return;
         };
         match worker.state {
-            WorkerState::Pending => {
+            WorkerState::Pending { .. } => {
                 warn!("trying to stop pending worker {worker_id}");
                 worker.state = WorkerState::Completed;
                 worker.messages.extend(reason);
@@ -291,7 +298,7 @@ impl WorkerPool {
             warn!("worker {worker_id} not found");
             return false;
         };
-        if matches!(&worker.state, WorkerState::Pending) {
+        if matches!(&worker.state, WorkerState::Pending { .. }) {
             warn!("worker {worker_id} failed to start: {message}");
             worker.state = WorkerState::Failed;
             worker.messages.push(message);
@@ -490,10 +497,6 @@ impl WorkerPool {
             debug!("clean up job: worker {worker_id} was already inactive");
             return None;
         }
-        // Cleanup is not new work: preserve the activity timestamp so broadcasts do not
-        // postpone existing idle probes. Schedule another probe in case an earlier one
-        // ran while the worker still owned streams that this cleanup releases.
-        Self::schedule_idle_worker_probe(ctx, worker_id, worker, &self.options);
         Self::clean_up_job_for_worker(ctx, job_id, stage, worker_id, worker, &self.options)
     }
 
@@ -545,12 +548,19 @@ impl WorkerPool {
                 return None;
             }
         };
+        let WorkerState::Running { lifetime, .. } = &worker.state else {
+            return None;
+        };
+        let mut stopped = lifetime.subscribe();
         let (tx, rx) = oneshot::channel();
         ctx.spawn(async move {
-            if let Err(e) = client.clean_up_job(job_id, stage).await {
-                Self::log_worker_control_error("clean up job", worker_id, &e);
+            tokio::select! {
+                _ = stopped.changed() => {}
+                result = client.clean_up_job(job_id, stage) => match result {
+                    Ok(()) => { let _ = tx.send(()); }
+                    Err(e) => Self::log_worker_control_error("clean up job", worker_id, &e),
+                }
             }
-            let _ = tx.send(());
         });
         Some(rx)
     }
@@ -577,11 +587,17 @@ impl WorkerPool {
         worker: &mut WorkerDescriptor,
         options: &WorkerPoolOptions,
     ) {
-        let WorkerState::Running { updated_at, .. } = &worker.state else {
+        let WorkerState::Running {
+            updated_at,
+            idle_timer,
+            ..
+        } = &mut worker.state
+        else {
             warn!("worker {worker_id} is not running");
             return;
         };
-        ctx.send_with_delay(
+        idle_timer.reset(
+            ctx,
             DriverMessage::ProbeIdleWorker {
                 worker_id,
                 instant: *updated_at,
@@ -596,11 +612,17 @@ impl WorkerPool {
         worker: &mut WorkerDescriptor,
         options: &WorkerPoolOptions,
     ) {
-        let WorkerState::Running { heartbeat_at, .. } = &worker.state else {
+        let WorkerState::Running {
+            heartbeat_at,
+            heartbeat_timer,
+            ..
+        } = &mut worker.state
+        else {
             warn!("worker {worker_id} is not running");
             return;
         };
-        ctx.send_with_delay(
+        heartbeat_timer.reset(
+            ctx,
             DriverMessage::ProbeLostWorker {
                 worker_id,
                 instant: *heartbeat_at,
@@ -658,7 +680,9 @@ mod tests {
         pool.workers.insert(
             worker_id,
             WorkerDescriptor {
-                state: WorkerState::Pending,
+                state: WorkerState::Pending {
+                    _launch_timer: ActorTimer::default(),
+                },
                 messages: vec![],
                 peers: HashSet::new(),
                 known_storage_routes_version: 0,

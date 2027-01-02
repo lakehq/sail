@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use num_enum::{IntoPrimitive, TryFromPrimitive};
 use serde::{Deserialize, Serialize};
 
-use crate::error::CommonError;
 use crate::spec::data_type::DataType;
 use crate::spec::literal::Literal;
 use crate::spec::{QueryPlan, TimestampType};
@@ -182,6 +180,159 @@ impl Expr {
             expr => expr,
         }
     }
+
+    /// Returns whether this expression contains an explicit `DEFAULT` column value marker
+    /// within the current query scope (without crossing `QueryPlan` subquery boundaries).
+    pub fn contains_default_column_value(&self) -> bool {
+        match self {
+            Self::DefaultColumnValue => true,
+            Self::Placeholder(id) => id == DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID,
+            Self::Literal(_)
+            | Self::UnresolvedAttribute { .. }
+            | Self::UnresolvedRegex { .. }
+            | Self::UnresolvedNamedLambdaVariable(_)
+            | Self::ScalarSubquery { .. }
+            | Self::Exists { .. }
+            | Self::UnresolvedDate { .. }
+            | Self::UnresolvedTime { .. }
+            | Self::UnresolvedTimestamp { .. } => false,
+            Self::UnresolvedStar {
+                target: _,
+                plan_id: _,
+                wildcard_options,
+            } => wildcard_options
+                .replace_columns
+                .as_deref()
+                .is_some_and(|cols| {
+                    cols.iter()
+                        .any(|col| col.expression.contains_default_column_value())
+                }),
+            Self::UnresolvedFunction(UnresolvedFunction {
+                function_name: _,
+                arguments,
+                named_arguments,
+                is_distinct: _,
+                is_user_defined_function: _,
+                is_internal: _,
+                ignore_nulls: _,
+                filter,
+                order_by,
+            }) => {
+                arguments.iter().any(Self::contains_default_column_value)
+                    || named_arguments
+                        .iter()
+                        .any(|(_, expr)| expr.contains_default_column_value())
+                    || filter
+                        .as_deref()
+                        .is_some_and(Self::contains_default_column_value)
+                    || order_by.as_deref().is_some_and(|orders| {
+                        orders.iter().any(SortOrder::contains_default_column_value)
+                    })
+            }
+            Self::Alias {
+                expr,
+                name: _,
+                metadata: _,
+            }
+            | Self::Cast {
+                expr,
+                cast_to_type: _,
+                naming: _,
+                is_try: _,
+            }
+            | Self::LambdaFunction {
+                function: expr,
+                arguments: _,
+            }
+            | Self::NamedArgument {
+                key: _,
+                value: expr,
+            }
+            | Self::InSubquery {
+                expr,
+                subquery: _,
+                negated: _,
+            }
+            | Self::IsFalse(expr)
+            | Self::IsNotFalse(expr)
+            | Self::IsTrue(expr)
+            | Self::IsNotTrue(expr)
+            | Self::IsNull(expr)
+            | Self::IsNotNull(expr)
+            | Self::IsUnknown(expr)
+            | Self::IsNotUnknown(expr)
+            | Self::Table { expr }
+            | Self::IdentifierClause { expr } => expr.contains_default_column_value(),
+            Self::SortOrder(sort) => sort.contains_default_column_value(),
+            Self::Window {
+                window_function,
+                window,
+            } => {
+                window_function.contains_default_column_value()
+                    || window.contains_default_column_value()
+            }
+            Self::UnresolvedExtractValue { child, extraction } => {
+                child.contains_default_column_value() || extraction.contains_default_column_value()
+            }
+            Self::UpdateFields {
+                struct_expression,
+                field_name: _,
+                value_expression,
+            } => {
+                struct_expression.contains_default_column_value()
+                    || value_expression
+                        .as_deref()
+                        .is_some_and(Self::contains_default_column_value)
+            }
+            Self::CommonInlineUserDefinedFunction(udf) => udf
+                .arguments
+                .iter()
+                .any(Self::contains_default_column_value),
+            Self::CallFunction {
+                function_name: _,
+                arguments,
+            }
+            | Self::Rollup(arguments)
+            | Self::Cube(arguments)
+            | Self::Subquery {
+                plan_id: _,
+                subquery_type: _,
+                in_subquery_values: arguments,
+                negated: _,
+            } => arguments.iter().any(Self::contains_default_column_value),
+            Self::GroupingSets(sets) => sets
+                .iter()
+                .any(|set| set.iter().any(Self::contains_default_column_value)),
+            Self::InList {
+                expr,
+                list,
+                negated: _,
+            } => {
+                expr.contains_default_column_value()
+                    || list.iter().any(Self::contains_default_column_value)
+            }
+            Self::Between {
+                expr,
+                negated: _,
+                low,
+                high,
+            } => {
+                expr.contains_default_column_value()
+                    || low.contains_default_column_value()
+                    || high.contains_default_column_value()
+            }
+            Self::IsDistinctFrom { left, right } | Self::IsNotDistinctFrom { left, right } => {
+                left.contains_default_column_value() || right.contains_default_column_value()
+            }
+            Self::SimilarTo {
+                expr,
+                pattern,
+                negated: _,
+                escape_char: _,
+                case_insensitive: _,
+            } => expr.contains_default_column_value() || pattern.contains_default_column_value(),
+        }
+    }
 }
 
 /// An identifier with only one part.
@@ -277,6 +428,12 @@ pub struct SortOrder {
     pub null_ordering: NullOrdering,
 }
 
+impl SortOrder {
+    pub fn contains_default_column_value(&self) -> bool {
+        self.child.contains_default_column_value()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SortDirection {
@@ -321,12 +478,41 @@ pub enum Window {
     },
 }
 
+impl Window {
+    pub fn contains_default_column_value(&self) -> bool {
+        match self {
+            Self::Named(_) => false,
+            Self::Unnamed {
+                cluster_by,
+                partition_by,
+                order_by,
+                frame,
+            } => {
+                cluster_by.iter().any(Expr::contains_default_column_value)
+                    || partition_by.iter().any(Expr::contains_default_column_value)
+                    || order_by
+                        .iter()
+                        .any(SortOrder::contains_default_column_value)
+                    || frame
+                        .as_ref()
+                        .is_some_and(WindowFrame::contains_default_column_value)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowFrame {
     pub frame_type: WindowFrameType,
     pub lower: WindowFrameBoundary,
     pub upper: WindowFrameBoundary,
+}
+
+impl WindowFrame {
+    pub fn contains_default_column_value(&self) -> bool {
+        self.lower.contains_default_column_value() || self.upper.contains_default_column_value()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -347,6 +533,17 @@ pub enum WindowFrameBoundary {
     /// An alternative way to specify a window frame boundary, where
     /// a negative value is a preceding boundary and a positive value is a following boundary.
     Value(Box<Expr>),
+}
+
+impl WindowFrameBoundary {
+    pub fn contains_default_column_value(&self) -> bool {
+        match self {
+            Self::CurrentRow | Self::UnboundedPreceding | Self::UnboundedFollowing => false,
+            Self::Preceding(expr) | Self::Following(expr) | Self::Value(expr) => {
+                expr.contains_default_column_value()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -408,67 +605,7 @@ pub enum TableFunctionDefinition {
     },
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Serialize,
-    Deserialize,
-    TryFromPrimitive,
-    IntoPrimitive,
-)]
-#[serde(rename_all = "camelCase")]
-#[num_enum(error_type(name = CommonError, constructor = PySparkUdfType::invalid))]
-#[repr(i32)]
-pub enum PySparkUdfType {
-    None = 0,
-    Batched = 100,
-    ArrowBatched = 101,
-    ScalarPandas = 200,
-    GroupedMapPandas = 201,
-    GroupedAggPandas = 202,
-    WindowAggPandas = 203,
-    ScalarPandasIter = 204,
-    MapPandasIter = 205,
-    CogroupedMapPandas = 206,
-    MapArrowIter = 207,
-    GroupedMapPandasWithState = 208,
-    GroupedMapArrow = 209,
-    CogroupedMapArrow = 210,
-    TransformWithStatePandas = 211,
-    TransformWithStatePandasInitState = 212,
-    TransformWithStatePythonRow = 213,
-    TransformWithStatePythonRowInitState = 214,
-    GroupedMapArrowIter = 215,
-    GroupedMapPandasIter = 216,
-    GroupedAggPandasIter = 217,
-    // Spark 4.0 Arrow-native UDF types (Arrow-in, Arrow-out — no Pandas conversion)
-    ScalarArrow = 250,
-    ScalarArrowIter = 251,
-    GroupedAggArrow = 252,
-    WindowAggArrow = 253,
-    GroupedAggArrowIter = 254,
-    Table = 300,
-    ArrowTable = 301,
-    ArrowUdtf = 302,
-}
-
-impl PySparkUdfType {
-    fn invalid(v: i32) -> CommonError {
-        CommonError::invalid(format!("invalid PySpark UDF type: {v}"))
-    }
-
-    pub fn is_table_function(&self) -> bool {
-        matches!(
-            self,
-            PySparkUdfType::Table | PySparkUdfType::ArrowTable | PySparkUdfType::ArrowUdtf
-        )
-    }
-}
+pub use crate::udf::PySparkUdfType;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

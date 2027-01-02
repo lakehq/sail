@@ -54,8 +54,10 @@ impl PlanResolver<'_> {
                 Ok((Some(version), None))
             }
             spec::TableTemporal::Timestamp { value } => {
+                // SPDX-SnippetBegin
+                // SPDX-License-Identifier: Apache-2.0
+                // SPDX-SnippetComment: Credit: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaTimeTravelSpec.scala#L52-L74
                 // Use Spark's LTZ cast for DST gaps and overlaps even when the default is NTZ.
-                // [CREDIT]: https://github.com/delta-io/delta/blob/v4.4.0/spark/src/main/scala/org/apache/spark/sql/delta/DeltaTimeTravelSpec.scala#L52-L74
                 let timestamp = spec::Expr::Cast {
                     expr: Box::new(value),
                     cast_to_type: spec::DataType::Timestamp {
@@ -76,6 +78,7 @@ impl PlanResolver<'_> {
                 }
                 let timestamp = Self::normalize_time_travel_timestamp_scalar(scalar)?;
                 Ok((None, Some(timestamp)))
+                // SPDX-SnippetEnd
             }
         }
     }

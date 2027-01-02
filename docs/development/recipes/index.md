@@ -1,6 +1,6 @@
 ---
 title: Recipes
-rank: 7
+rank: 8
 ---
 
 # Recipes

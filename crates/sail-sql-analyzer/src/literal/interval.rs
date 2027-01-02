@@ -12,8 +12,7 @@ use sail_common::datetime::calendar::{
 use sail_common::spec;
 use sail_sql_parser::ast::data_type::{IntervalDayTimeUnit, IntervalYearMonthUnit};
 use sail_sql_parser::ast::expression::{
-    AtomExpr, Expr, IntervalExpr, IntervalLiteral, IntervalQualifier, IntervalUnit,
-    IntervalValueWithUnit, UnaryOperator,
+    Expr, IntervalExpr, IntervalLiteral, IntervalQualifier, IntervalUnit, IntervalValueWithUnit,
 };
 
 use crate::error::{SqlError, SqlResult};
@@ -28,38 +27,45 @@ fn create_regex(regex: Result<Regex, regex::Error>) -> Regex {
 
 lazy_static! {
     static ref INTERVAL_YEAR_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<year>\d+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)\s*$"));
     static ref INTERVAL_YEAR_TO_MONTH_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<year>\d+)-(?P<month>\d+)\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<year>[0-9]+)-(?P<month>[0-9]+)\s*$"
     ));
     static ref INTERVAL_MONTH_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<month>\d+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<month>[0-9]+)\s*$"));
     static ref INTERVAL_DAY_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+)\s*$"));
     static ref INTERVAL_DAY_TO_HOUR_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s+(?P<hour>\d+)\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2})\s*$"
     ));
     static ref INTERVAL_DAY_TO_MINUTE_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s+(?P<hour>\d+):(?P<minute>\d+)\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{1,2})\s*$"
     ));
     static ref INTERVAL_DAY_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<day>\d+)\s+(?P<hour>\d+):(?P<minute>\d+):(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<day>[0-9]+) (?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{1,2}):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
     ));
     static ref INTERVAL_HOUR_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<hour>\d+)\s*$"));
+        create_regex(Regex::new(r"(?-u)^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+)\s*$"));
     static ref INTERVAL_HOUR_TO_MINUTE_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<hour>\d+):(?P<minute>\d+)\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]{1,2})\s*$"
     ));
     static ref INTERVAL_HOUR_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<hour>\d+):(?P<minute>\d+):(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<hour>[0-9]+):(?P<minute>[0-9]{1,2}):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
     ));
-    static ref INTERVAL_MINUTE_REGEX: Regex =
-        create_regex(Regex::new(r"^\s*(?P<sign>[+-]?)(?P<minute>\d+)\s*$"));
+    static ref INTERVAL_MINUTE_REGEX: Regex = create_regex(Regex::new(
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+)\s*$"
+    ));
     static ref INTERVAL_MINUTE_TO_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<minute>\d+):(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<minute>[0-9]+):(?P<second>[0-9]{1,2})(?:[.](?P<fraction>[0-9]+))?\s*$"
     ));
     static ref INTERVAL_SECOND_REGEX: Regex = create_regex(Regex::new(
-        r"^\s*(?P<sign>[+-]?)(?P<second>\d+)[.]?(?P<fraction>\d+)?\s*$"
+        r"(?-u)^\s*(?P<sign>[+-]?)(?P<second>[0-9]+)(?:[.](?P<fraction>[0-9]+))?\s*$"
+    ));
+    static ref QUALIFIED_INTERVAL_LITERAL_REGEX: Regex = create_regex(Regex::new(
+        r"(?i-u)^\s*INTERVAL\s+(?P<sign>[+-]?)'(?P<inner>(?u:[^']*))'\s+(?P<start>[A-Za-z]+)(?:\s+TO\s+(?P<end>[A-Za-z]+))?\s*$"
+    ));
+    static ref DECIMAL_SECOND_REGEX: Regex = create_regex(Regex::new(
+        r"(?-u)^\s*(?P<sign>[+-]?)(?:(?P<second>[0-9]+)[.]?(?P<fraction>[0-9]+)?|[.](?P<point_fraction>[0-9]+))\s*$"
     ));
 }
 
@@ -203,11 +209,21 @@ pub fn from_ast_signed_interval(value: Signed<IntervalExpr>) -> SqlResult<Interv
                     let months = apply_neg_i32(parts.months)?;
                     let days = apply_neg_i32(parts.days)?;
                     let microseconds = apply_neg_i64(parts.microseconds)?;
-                    let nanoseconds = microseconds.checked_mul(1_000).ok_or_else(|| {
+                    let overflow = || {
                         SqlError::invalid(
                             "[INTERVAL_ARITHMETIC_OVERFLOW] Interval arithmetic overflow.",
                         )
-                    })?;
+                    };
+                    let (days, nanoseconds) = match microseconds.checked_mul(1_000) {
+                        Some(nanoseconds) => (days, nanoseconds),
+                        None => {
+                            let extra_days = i32::try_from(microseconds / MICROS_PER_DAY)
+                                .map_err(|_| overflow())?;
+                            let days = days.checked_add(extra_days).ok_or_else(overflow)?;
+                            let nanoseconds = (microseconds % MICROS_PER_DAY) * 1_000;
+                            (days, nanoseconds)
+                        }
+                    };
                     Ok(IntervalValue::MonthDayNanosecond {
                         months,
                         days,
@@ -241,7 +257,7 @@ impl FromStr for TrimmedI128 {
     type Err = std::num::ParseIntError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.trim().parse::<i128>().map(Self)
+        s.trim_ascii().parse::<i128>().map(Self)
     }
 }
 
@@ -268,9 +284,14 @@ impl FromStr for Signed<DecimalSecond> {
 
     fn from_str(s: &str) -> SqlResult<Self> {
         let error = || SqlError::invalid(format!("second: {s:?}"));
-        let captures = INTERVAL_SECOND_REGEX.captures(s).ok_or_else(error)?;
+        let captures = DECIMAL_SECOND_REGEX.captures(s).ok_or_else(error)?;
+        let fraction_group = if captures.name("point_fraction").is_some() {
+            "point_fraction"
+        } else {
+            "fraction"
+        };
         if captures
-            .name("fraction")
+            .name(fraction_group)
             .is_some_and(|m| m.as_str().len() > 9)
         {
             return Err(SqlError::invalid(format!(
@@ -281,7 +302,7 @@ impl FromStr for Signed<DecimalSecond> {
         let negated = captures.name("sign").map(|m| m.as_str()) == Some("-");
         let seconds: u64 = extract_match(&captures, "second", error)?.unwrap_or(0);
         let microseconds: u32 =
-            extract_fraction_match(&captures, "fraction", 6, error)?.unwrap_or(0);
+            extract_fraction_match(&captures, fraction_group, 6, error)?.unwrap_or(0);
         let value = DecimalSecond {
             seconds,
             microseconds,
@@ -436,6 +457,26 @@ fn parse_qualified_interval_captures(
     }
 }
 
+fn parse_qualified_unit(unit: &str) -> Option<spec::IntervalFieldType> {
+    use spec::IntervalFieldType::{Day, Hour, Minute, Month, Second, Year};
+
+    if unit.eq_ignore_ascii_case("YEAR") {
+        Some(Year)
+    } else if unit.eq_ignore_ascii_case("MONTH") {
+        Some(Month)
+    } else if unit.eq_ignore_ascii_case("DAY") {
+        Some(Day)
+    } else if unit.eq_ignore_ascii_case("HOUR") {
+        Some(Hour)
+    } else if unit.eq_ignore_ascii_case("MINUTE") {
+        Some(Minute)
+    } else if unit.eq_ignore_ascii_case("SECOND") {
+        Some(Second)
+    } else {
+        None
+    }
+}
+
 /// Parses an interval string using the target type's qualifiers for bare values.
 /// Explicit interval literals must have the same qualifiers as the target.
 pub fn parse_interval_with_qualifier(
@@ -446,58 +487,62 @@ pub fn parse_interval_with_qualifier(
     let end = qualifier.end_field();
     let regex = interval_regex(start, end)?;
     if let Some(captures) = regex.captures(value) {
-        validate_interval_fraction(value)?;
         return parse_qualified_interval_captures(value, &captures, qualifier, false);
     }
 
-    let literal = parse_interval_literal(value)?;
-    if literal.interval.is_none() {
+    let Some(lit_captures) = QUALIFIED_INTERVAL_LITERAL_REGEX.captures(value) else {
         return Err(SqlError::invalid(format!("interval: {value}")));
-    }
-    let literal_value = match &literal.value {
-        IntervalExpr::Standard { value, .. } => value,
-        IntervalExpr::MultiUnit { head, tail } if tail.is_empty() => &head.value,
-        _ => return Err(SqlError::invalid(format!("interval: {value}"))),
     };
-    let literal_value = match literal_value {
-        Expr::UnaryOperator(UnaryOperator::Plus(_) | UnaryOperator::Minus(_), value) => {
-            value.as_ref()
-        }
-        value => value,
+    let Some(lit_start) = lit_captures
+        .name("start")
+        .and_then(|m| parse_qualified_unit(m.as_str()))
+    else {
+        return Err(SqlError::invalid(format!("interval: {value}")));
     };
-    match literal_value {
-        Expr::Atom(AtomExpr::StringLiteral(head, tail)) if tail.is_empty() => {
-            validate_interval_fraction(&from_ast_string(head.clone())?)?;
+    let lit_end = match lit_captures.name("end") {
+        Some(end_match) => {
+            let Some(lit_end) = parse_qualified_unit(end_match.as_str()) else {
+                return Err(SqlError::invalid(format!("interval: {value}")));
+            };
+            let valid_pair = matches!(
+                (lit_start, lit_end),
+                (
+                    spec::IntervalFieldType::Year,
+                    spec::IntervalFieldType::Month
+                ) | (
+                    spec::IntervalFieldType::Day,
+                    spec::IntervalFieldType::Hour
+                        | spec::IntervalFieldType::Minute
+                        | spec::IntervalFieldType::Second
+                ) | (
+                    spec::IntervalFieldType::Hour,
+                    spec::IntervalFieldType::Minute | spec::IntervalFieldType::Second
+                ) | (
+                    spec::IntervalFieldType::Minute,
+                    spec::IntervalFieldType::Second
+                )
+            );
+            if !valid_pair {
+                return Err(SqlError::invalid(format!("interval: {value}")));
+            }
+            lit_end
         }
-        _ => return Err(SqlError::invalid(format!("interval: {value}"))),
+        None => lit_start,
     };
-    let interval = from_ast_signed_interval(Signed::Positive(literal.value))?;
-    match &interval {
-        IntervalValue::YearMonth {
-            start_field,
-            end_field,
-            ..
-        }
-        | IntervalValue::Microsecond {
-            start_field,
-            end_field,
-            ..
-        } if *start_field == start && end_field.unwrap_or(*start_field) == end => Ok(interval),
-        _ => Err(SqlError::invalid(format!(
+    if lit_start != start || lit_end != end {
+        return Err(SqlError::invalid(format!(
             "interval does not match target qualifier: {value}"
-        ))),
+        )));
     }
-}
-
-fn validate_interval_fraction(value: &str) -> SqlResult<()> {
-    // Casts require 1–9 fractional digits, whereas SQL interval literals also
-    // allow a trailing decimal point.
-    if let Some((_, fraction)) = value.trim_end().split_once('.')
-        && !(1..=9).contains(&fraction.len())
-    {
+    let inner = lit_captures.name("inner").map_or("", |m| m.as_str());
+    if inner != inner.trim() {
         return Err(SqlError::invalid(format!("interval: {value}")));
     }
-    Ok(())
+    let negated = lit_captures.name("sign").map(|m| m.as_str()) == Some("-");
+    let Some(inner_captures) = regex.captures(inner) else {
+        return Err(SqlError::invalid(format!("interval: {value}")));
+    };
+    parse_qualified_interval_captures(inner, &inner_captures, qualifier, negated)
 }
 
 fn from_ast_interval_qualifier(

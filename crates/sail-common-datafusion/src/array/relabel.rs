@@ -10,9 +10,10 @@ use datafusion::arrow::datatypes::{
     ArrowTimestampType, DataType, Field, FieldRef, Schema, TimeUnit, TimestampMicrosecondType,
     TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{DataFusionError, Result, ScalarValue};
 
 use crate::metadata::TYPE_METADATA_KEYS;
+use crate::utils::scalar::scalar_from_array;
 use crate::uuid::UUID_EXTENSION_NAME;
 
 pub(crate) fn utc_tz() -> &'static Arc<str> {
@@ -105,7 +106,7 @@ pub fn can_relabel_zero_copy(src: &DataType, dst: &DataType) -> bool {
 
 /// Variant of [`can_relabel_zero_copy`] permitting zero-copy removal of the `arrow.uuid`
 /// extension marker on the PySpark Arrow wire boundary.
-pub(crate) fn can_relabel_zero_copy_allowing_uuid_strip(src: &DataType, dst: &DataType) -> bool {
+pub fn can_relabel_zero_copy_allowing_uuid_strip(src: &DataType, dst: &DataType) -> bool {
     can_relabel_zero_copy_inner(src, dst, RelabelMetaPolicy::AllowUuidStrip)
 }
 
@@ -199,6 +200,17 @@ pub fn relabel_array(array: &ArrayRef, target_type: &DataType) -> Result<ArrayRe
         array.to_data(),
         target_type.clone(),
     )?))
+}
+
+/// Zero-copy recursive relabeling of a [`ScalarValue`] to `target_type` (preserving nested list
+/// child fields via [`scalar_from_array`]).
+pub fn relabel_scalar(scalar: &ScalarValue, target_type: &DataType) -> Result<ScalarValue> {
+    if &scalar.data_type() == target_type {
+        return Ok(scalar.clone());
+    }
+    let arr = scalar.to_array_of_size(1)?;
+    let relabeled = relabel_array(&arr, target_type)?;
+    scalar_from_array(&relabeled, 0)
 }
 
 fn data_type_needs_timestamp_relabel(data_type: &DataType, tz: &str) -> bool {

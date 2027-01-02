@@ -3,17 +3,22 @@
 use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::prelude::SessionContext;
 use sail_common::config::PlannerMode;
-use sail_common::spec;
 use sail_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use sail_plan_backend::registry::FunctionKernels;
+use sail_plan_core::graph::{ExplainMode, PlanGraph};
 use sail_plan_function::registry::FunctionPrimitiveRegistry;
 use sail_plan_service::config::ServicePlanConfig;
+use sail_plan_service::diagnostics::OriginMap;
 use sail_plan_service::error::PlanServiceResult;
-use sail_plan_service::execute::{analyze_schema, build_physical_plan};
-use sail_plan_service::explain::explain_plan;
+use sail_plan_service::execute::{
+    BuiltExecutionPlan, analyze_graph_schema_with_origins, build_graph_with_operation,
+    execute_built_plan,
+};
+use sail_plan_service::explain::explain_graph_with_operation;
+use sail_plan_service::operation::PlanningOperation;
 
 static FUNCTION_PRIMITIVES: OnceLock<Arc<FunctionPrimitiveRegistry>> = OnceLock::new();
 
@@ -25,6 +30,9 @@ pub fn global_function_primitives() -> Arc<FunctionPrimitiveRegistry> {
 }
 
 /// Unified planner handle installed on a session when `AppConfig.planner` is `Unified`.
+///
+/// Exposes only portable `PlanGraph` and `ExplainMode` operations. Callers translating
+/// from Sail spec use `sail_plan_service::migration` at the upstream adapter boundary.
 #[derive(Clone)]
 pub struct UnifiedPlanner {
     kernels: Arc<FunctionPrimitiveRegistry>,
@@ -41,32 +49,62 @@ impl UnifiedPlanner {
         Arc::clone(&self.kernels) as Arc<dyn FunctionKernels>
     }
 
-    pub async fn build_physical_plan(
-        &self,
-        context: &SessionContext,
-        plan: &spec::Plan,
-    ) -> PlanServiceResult<Arc<dyn ExecutionPlan>> {
-        let configuration = ServicePlanConfig::from_session(context);
-        build_physical_plan(context, &configuration, self.kernels(), plan).await
+    pub fn kernels_for_config(&self, _config: &ServicePlanConfig) -> Arc<dyn FunctionKernels> {
+        self.kernels()
     }
 
-    pub async fn analyze_schema(
+    /// Creates a `PlanningOperation` bound to the immutable function registry of this
+    /// planner.
+    pub fn new_operation(
         &self,
         context: &SessionContext,
-        plan: &spec::Plan,
+        configuration: &ServicePlanConfig,
+    ) -> PlanningOperation {
+        PlanningOperation::new(
+            context,
+            configuration,
+            self.kernels_for_config(configuration),
+        )
+    }
+
+    /// Compiles and builds an executable `BuiltExecutionPlan` from a `PlanGraph`.
+    pub async fn build_graph_with_placement(
+        &self,
+        op: PlanningOperation,
+        origins: OriginMap,
+        graph: PlanGraph,
+    ) -> PlanServiceResult<BuiltExecutionPlan> {
+        build_graph_with_operation(op, origins, graph).await
+    }
+
+    /// Executes a `BuiltExecutionPlan` respecting its authoritative `TaskPlacement`.
+    pub async fn execute_built_plan(
+        &self,
+        context: &SessionContext,
+        built: BuiltExecutionPlan,
+    ) -> PlanServiceResult<SendableRecordBatchStream> {
+        execute_built_plan(context, built).await
+    }
+
+    /// Analyzes a `PlanGraph` and returns its Arrow output schema without executing.
+    pub async fn analyze_graph_schema(
+        &self,
+        op: &mut PlanningOperation,
+        origins: &mut OriginMap,
+        graph: PlanGraph,
     ) -> PlanServiceResult<SchemaRef> {
-        let configuration = ServicePlanConfig::from_session(context);
-        analyze_schema(context, &configuration, plan).await
+        analyze_graph_schema_with_origins(op, origins, graph).await
     }
 
-    pub async fn explain(
+    /// Explains a `PlanGraph` under `mode` without executing side effects.
+    pub async fn explain_graph(
         &self,
-        context: &SessionContext,
-        plan: &spec::Plan,
-        mode: spec::ExplainMode,
+        op: PlanningOperation,
+        origins: OriginMap,
+        graph: PlanGraph,
+        mode: ExplainMode,
     ) -> PlanServiceResult<String> {
-        let configuration = ServicePlanConfig::from_session(context);
-        explain_plan(context, &configuration, self.kernels(), plan, mode).await
+        explain_graph_with_operation(op, origins, graph, mode).await
     }
 }
 

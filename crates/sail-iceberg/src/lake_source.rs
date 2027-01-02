@@ -7,7 +7,9 @@ use datafusion::arrow::datatypes::{
     DataType, Field as ArrowField, Fields, Schema as ArrowSchema, SchemaRef,
 };
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
+use datafusion::common::{
+    DFSchema, DataFusionError, Result, not_impl_err, plan_datafusion_err, plan_err,
+};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_expr::expr::Sort;
@@ -23,10 +25,11 @@ use sail_common_datafusion::catalog::{
     CatalogPartitionField, CommitAuthority, LakehouseExecutionContext, MetadataPointerAuthority,
     ScanAuthority, canonical_storage_key,
 };
+use sail_common_datafusion::column_features::ColumnFeatures;
 use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
-    BucketBy, DataSource, LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode,
-    SourceInfo, create_sort_order, find_path_in_options,
+    BucketBy, DataSource, LakeSnapshotPins, OptionLayer, PhysicalSinkInfo, PhysicalSinkMode,
+    SinkInfo, SinkMode, SourceInfo, create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakeprocedure::LakeProcedureProvider;
@@ -36,9 +39,12 @@ use sail_common_datafusion::lakerelation::{
 };
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
-    LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
-    TableMetadataRequest,
+    LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata,
+    LakeWriteCapabilities, LakeWriteDistribution, LakeWriteEffects, LakeWritePublication,
+    LakeWriteRequirements, LakeWriteRequirementsRequest, RowLevelOperation, TableMetadataRequest,
+    WriteOutputKind,
 };
+use sail_common_datafusion::session::iceberg::IcebergStatisticsSessionConfig;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 use sail_data_source::options::ResolveOptions;
@@ -60,6 +66,8 @@ use crate::operations::metadata_commit::{
     PreviousMetadataFile, previous_metadata_log_entry, validate_rest_table_uuid,
 };
 use crate::options::r#gen::{IcebergReadOptions, IcebergWriteOptions};
+use crate::options::snapshot_properties_from_options;
+use crate::physical::table_scan_planner::plan_iceberg_table_scan;
 use crate::physical_plan::IcebergWriterExecOptions;
 use crate::physical_plan::action_schema::iceberg_action_schema;
 use crate::physical_plan::plan_builder::{IcebergPlanBuilder, IcebergTableConfig};
@@ -203,6 +211,77 @@ impl DataSource for IcebergLakeSource {
                 },
             )?),
         }))
+    }
+
+    async fn create_physical_scan(
+        &self,
+        ctx: &dyn Session,
+        source: Arc<dyn TableSource>,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        plan_iceberg_table_scan(ctx, &source, projection, filters, limit)
+            .await?
+            .ok_or_else(|| plan_datafusion_err!("expected IcebergTableSource"))
+    }
+
+    async fn create_physical_writer(
+        &self,
+        ctx: &dyn Session,
+        info: PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        snapshot_properties_from_options(&info.options)?;
+        let Some(path) = find_path_in_options(&info.options) else {
+            return plan_err!("missing path in Iceberg table options");
+        };
+        let PhysicalSinkInfo {
+            identity_columns_to_track: _,
+            delta_append_predicate: _,
+            input,
+            sql_insert,
+            metadata_only: _,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            cluster_by,
+            options,
+            lakehouse_table,
+            snapshot_pins,
+            overwrite_static_partition: _,
+            catalog_commit: _,
+        } = info;
+        if cluster_by.is_some() {
+            return not_impl_err!("CLUSTER BY for Iceberg format");
+        }
+        if bucket_by.is_some() {
+            return not_impl_err!("bucketing for Iceberg format");
+        }
+        let node_options = IcebergWriteNodeOptions {
+            output: if sql_insert {
+                CommandOutput::Empty
+            } else {
+                CommandOutput::Count
+            },
+            path,
+            mode,
+            partition_by,
+            bucket_by,
+            sort_order,
+            options,
+            lakehouse_table,
+            snapshot_pins,
+            planned_metadata_location: None,
+            defer_commit: false,
+            rewrite_spec_id: None,
+            target_file_size: None,
+            preserve_input_partitions: false,
+            rewrite_lineage: false,
+            rewrite_sort: None,
+        };
+        let input_df_schema = Arc::new(DFSchema::try_from(input.schema())?);
+        plan_iceberg_write(ctx, &input_df_schema, input, &node_options).await
     }
 }
 
@@ -368,6 +447,122 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn write_capabilities(&self) -> LakeWriteCapabilities {
+        LakeWriteCapabilities {
+            append: true,
+            overwrite: true,
+            conditional_overwrite: true,
+            replace_on: false,
+            replace_using: false,
+            delete: true,
+            update: true,
+            merge: true,
+            schema_evolution: true,
+            atomic_publication: true,
+            partition_writes: false,
+            check_constraints: false,
+            generated_columns: false,
+            identity_columns: false,
+            in_place_table_replace: false,
+            staged_table_replace: true,
+            liquid_clustering: false,
+            convert_to_format: false,
+            shallow_clone: false,
+            empty_string_partition_to_null: false,
+            allows_nullable_column_omission: true,
+            allows_positional_omittable_columns: false,
+            requires_absolute_location_url: true,
+            rejects_small_int_schema_evolution: true,
+        }
+    }
+
+    async fn write_requirements(
+        &self,
+        _ctx: &dyn Session,
+        request: LakeWriteRequirementsRequest,
+    ) -> Result<LakeWriteRequirements> {
+        let mut default_columns = Vec::new();
+        for field in request.schema.fields() {
+            let features = ColumnFeatures::from_field(field);
+            if features.current_default_value()?.is_none()
+                && let Some(expr) = features.current_default()
+            {
+                default_columns.push((field.name().clone(), expr));
+            }
+        }
+        Ok(LakeWriteRequirements {
+            check_constraints: Vec::new(),
+            generated_columns: Vec::new(),
+            default_columns,
+            required_ordering: Vec::new(),
+            required_distribution: LakeWriteDistribution::Unspecified,
+            publication: if request.is_replace {
+                LakeWritePublication::Staged
+            } else {
+                LakeWritePublication::Atomic
+            },
+            extra_effects: LakeWriteEffects::default(),
+        })
+    }
+
+    fn write_output_schema(&self, kind: WriteOutputKind) -> SchemaRef {
+        match kind {
+            WriteOutputKind::CreateTableAsSelect => CommandOutput::Count.schema(),
+            WriteOutputKind::Delete
+            | WriteOutputKind::Update
+            | WriteOutputKind::Merge
+            | WriteOutputKind::Insert => Arc::new(ArrowSchema::empty()),
+        }
+    }
+
+    fn is_ephemeral_write_option(&self, key: &str) -> bool {
+        key.to_ascii_lowercase().starts_with("snapshot-property.")
+            || key.eq_ignore_ascii_case("delete-granularity")
+            || key.eq_ignore_ascii_case("delete_granularity")
+            || key.eq_ignore_ascii_case("deleteGranularity")
+            || key.eq_ignore_ascii_case("target-delete-file-size-bytes")
+            || key.eq_ignore_ascii_case("target_delete_file_size_bytes")
+            || key.eq_ignore_ascii_case("targetDeleteFileSizeBytes")
+    }
+
+    fn version_option_key(&self) -> &'static str {
+        "snapshotId"
+    }
+
+    fn supports_user_read_schema(&self) -> bool {
+        false
+    }
+
+    fn resolves_single_path_as_table(&self) -> bool {
+        true
+    }
+
+    fn pre_evolves_merge_target_schema(&self, options: &[OptionLayer]) -> bool {
+        let mut value: Option<&str> = None;
+        for layer in options {
+            if let OptionLayer::TablePropertyList { items } | OptionLayer::OptionList { items } =
+                layer
+            {
+                for (k, v) in items {
+                    if k.eq_ignore_ascii_case("write.spark.auto-schema-evolution.enabled") {
+                        value = Some(v.as_str());
+                    }
+                }
+            }
+        }
+        value
+            .and_then(|v| {
+                if v.eq_ignore_ascii_case("true") {
+                    Some(true)
+                } else if v.eq_ignore_ascii_case("false") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(true)
+    }
+
     fn prepare_table_cache_invalidation(
         &self,
         ctx: &datafusion::execution::TaskContext,
@@ -1135,9 +1330,9 @@ fn validate_scoped_overwrite_table(mode: &PhysicalSinkMode, table_exists: bool) 
 
 pub(crate) async fn plan_iceberg_write(
     ctx: &dyn Session,
-    logical_input: &LogicalPlan,
+    input_df_schema: &Arc<DFSchema>,
     physical_input: Arc<dyn ExecutionPlan>,
-    node: &IcebergWriteNode,
+    node_options: &IcebergWriteNodeOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::empty::EmptyExec;
 
@@ -1158,7 +1353,7 @@ pub(crate) async fn plan_iceberg_write(
         preserve_input_partitions,
         rewrite_lineage,
         rewrite_sort,
-    } = node.options().clone();
+    } = node_options.clone();
 
     let replacement = match &mode {
         SinkMode::ReplaceTable { replacement, .. } => Some((**replacement).clone()),
@@ -1213,7 +1408,7 @@ pub(crate) async fn plan_iceberg_write(
         mode = PhysicalSinkMode::OverwritePartitions;
     }
 
-    let sort_order = create_sort_order(ctx, sort_order, logical_input.schema())?;
+    let sort_order = create_sort_order(ctx, sort_order, input_df_schema)?;
     let physical_sort = sort_order.map(|req| {
         req.into_iter()
             .map(|r| datafusion::physical_expr::PhysicalSortExpr {
@@ -1352,9 +1547,7 @@ pub(crate) async fn plan_iceberg_write(
             return plan_err!("Iceberg table already exists at path: {table_url}");
         }
         PhysicalSinkMode::IgnoreIfExists if table_exists => {
-            return Ok(Arc::new(EmptyExec::new(Arc::new(
-                node.schema().as_arrow().clone(),
-            ))));
+            return Ok(Arc::new(EmptyExec::new(output.schema())));
         }
         _ => {}
     }
@@ -1542,7 +1735,7 @@ pub(crate) async fn plan_iceberg_write(
         .transpose()?;
     let physical_input = relabel_timestamps_as_utc(physical_input, table_schema.as_ref())?;
     let physical_input = convert_uuid_write_input(physical_input, table_schema.as_ref())?;
-    let logical_input_schema = Arc::new(logical_input.schema().as_arrow().clone());
+    let logical_input_schema = Arc::new(input_df_schema.as_arrow().clone());
     let writer_input_schema =
         input_schema_with_logical_metadata(physical_input.schema(), Some(&logical_input_schema));
     let writer_input_schema = if rewrite_lineage {
@@ -1679,6 +1872,31 @@ pub(crate) async fn plan_iceberg_write(
     }
     if !defer_commit && matches!(mode, PhysicalSinkMode::Append) {
         write_context.operation = Some(crate::operation_metrics::IcebergOperation::Insert);
+    }
+    if !defer_commit
+        && (replacement.is_some()
+            || matches!(
+                mode,
+                PhysicalSinkMode::Append
+                    | PhysicalSinkMode::Overwrite
+                    | PhysicalSinkMode::ErrorIfExists
+                    | PhysicalSinkMode::IgnoreIfExists
+            ))
+    {
+        let stats_config = ctx
+            .config()
+            .get_extension::<IcebergStatisticsSessionConfig>()
+            .map(|ext| ext.config().clone())
+            .unwrap_or_default();
+        let is_full_replace =
+            replacement.is_some() || !table_exists || matches!(mode, PhysicalSinkMode::Overwrite);
+        write_context.collect_on_write = crate::procedure::stats::table::plan_write_statistics(
+            &stats_config,
+            &write_context.writer_schema,
+            table.as_deref().map(Table::metadata),
+            &resolved_write_target.commit_target,
+            is_full_replace,
+        );
     }
     let table_config = IcebergTableConfig {
         table_url,
@@ -3258,7 +3476,13 @@ mod tests {
         let (node, physical_input, logical_input) =
             rest_write_test_inputs(LakehouseOperation::Write, None)?;
 
-        let result = plan_iceberg_write(&ctx.state(), &logical_input, physical_input, &node).await;
+        let result = plan_iceberg_write(
+            &ctx.state(),
+            logical_input.schema(),
+            physical_input,
+            node.options(),
+        )
+        .await;
         assert!(matches!(
             &result,
             Err(err) if format!("{err}").contains("catalog-authoritative Iceberg table has no metadata location")
@@ -3286,7 +3510,13 @@ mod tests {
             Some(Arc::new(LakeSnapshotPins::default())),
         )?;
 
-        let plan = plan_iceberg_write(&ctx.state(), &logical_input, physical_input, &node).await?;
+        let plan = plan_iceberg_write(
+            &ctx.state(),
+            logical_input.schema(),
+            physical_input,
+            node.options(),
+        )
+        .await?;
         let mut found_writer = false;
         plan.apply(|node| {
             if let Some(writer) = (node.as_ref() as &dyn std::any::Any)
@@ -3304,6 +3534,37 @@ mod tests {
         })?;
         assert!(found_writer);
         assert!(store.gets.lock().is_ok_and(|gets| gets.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn iceberg_write_output_schema_and_changelog_procedure_effects() -> Result<()> {
+        use sail_common_datafusion::lakeprocedure::{
+            LakeProcedureEffects, LakeProcedureProvider, LakeProcedureResolution,
+        };
+        use sail_common_datafusion::lakesource::{LakeSource, WriteOutputKind};
+
+        let source = IcebergLakeSource;
+        assert_eq!(
+            source.write_output_schema(WriteOutputKind::CreateTableAsSelect),
+            CommandOutput::Count.schema()
+        );
+        assert!(
+            source
+                .write_output_schema(WriteOutputKind::Insert)
+                .fields()
+                .is_empty()
+        );
+        match source.get_procedure("create_changelog_view") {
+            LakeProcedureResolution::Supported(procedure) => {
+                assert_eq!(procedure.effects, LakeProcedureEffects::session_only());
+            }
+            other => {
+                return plan_err!(
+                    "unexpected procedure resolution for create_changelog_view: {other:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

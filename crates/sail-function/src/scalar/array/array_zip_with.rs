@@ -4,6 +4,7 @@
 ///
 /// The lambda receives one element from each array. Missing elements in the
 /// shorter array are represented by typed nulls.
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -25,6 +26,7 @@ use crate::scalar::utils::lambda::{evaluate_lambda_rows, scatter_active_rows};
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ArrayZipWith {
     signature: HigherOrderSignature,
+    return_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Default for ArrayZipWith {
@@ -37,7 +39,17 @@ impl ArrayZipWith {
     pub fn new() -> Self {
         Self {
             signature: HigherOrderSignature::variadic_any(Volatility::Immutable),
+            return_metadata: None,
         }
+    }
+
+    pub fn with_return_metadata(mut self, metadata: Option<BTreeMap<String, String>>) -> Self {
+        self.return_metadata = metadata.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn return_metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.return_metadata.as_ref()
     }
 }
 
@@ -123,10 +135,16 @@ impl HigherOrderUDFImpl for ArrayZipWith {
         // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
         // whereas physical planning keeps `body.return_field()`. Do not copy
         // `lambda.metadata()` here so logical and physical schemas stay identical.
-        let element_field = Arc::new(Field::new_list_field(
-            lambda.data_type().clone(),
-            lambda.is_nullable(),
-        ));
+        let mut elem_field =
+            Field::new_list_field(lambda.data_type().clone(), lambda.is_nullable());
+        if let Some(meta) = &self.return_metadata {
+            elem_field = elem_field.with_metadata(
+                meta.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<HashMap<_, _>>(),
+            );
+        }
+        let element_field = Arc::new(elem_field);
         let return_type = if large_offsets {
             DataType::LargeList(element_field)
         } else {

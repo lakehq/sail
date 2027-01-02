@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use crate::graph::id::{ExpressionId, RelationId};
 
 /// Routing strategy for an exchange producer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ExchangeDistribution {
     Single,
     RoundRobin {
@@ -18,14 +19,16 @@ pub enum ExchangeDistribution {
 }
 
 /// Output buffering mode for an exchange producer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ExchangeOutputMode {
     Pipelined,
     Blocking,
 }
 
 /// Consumer reading mode for an exchange reader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum ExchangeInputMode {
     Forward,
     Merge,
@@ -35,14 +38,16 @@ pub enum ExchangeInputMode {
 }
 
 /// Placement policy for an execution stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub enum TaskPlacement {
     Driver,
     Worker,
 }
 
 /// Explicit exchange write operator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExchangeWrite {
     pub input: RelationId,
     pub distribution: ExchangeDistribution,
@@ -51,7 +56,8 @@ pub struct ExchangeWrite {
 }
 
 /// Explicit exchange read operator referring to one `ExchangeWrite` producer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(lean), derive(Debug, PartialEq, Eq))]
 pub struct ExchangeRead {
     pub producer: RelationId,
     pub mode: ExchangeInputMode,

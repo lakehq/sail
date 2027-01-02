@@ -25,6 +25,7 @@ mod scalar_subquery_domain;
 mod scalar_subquery_keys;
 mod session_timestamp;
 mod simplify_expressions;
+mod string_to_time;
 mod subquery_aliases;
 pub mod type_coercion;
 

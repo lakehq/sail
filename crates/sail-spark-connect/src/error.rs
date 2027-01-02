@@ -9,11 +9,14 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use prost::{DecodeError, UnknownEnumValue};
 use sail_cache::error::CacheError;
+use sail_catalog::error::CatalogError;
 use sail_common::actor::ActorSendError;
 use sail_common::error::CommonError;
 use sail_common_datafusion::error::{CommonErrorCause, PythonErrorCause, ReadPathError};
 use sail_execution::error::ExecutionError;
 use sail_plan::error::PlanError;
+use sail_plan_backend::error::PlanBackendError;
+use sail_plan_service::error::PlanServiceError;
 use sail_python_udf::error::PyErrExtractor;
 use sail_session::error::SessionError;
 use sail_sql_analyzer::error::SqlError;
@@ -61,6 +64,8 @@ pub enum SparkError {
 pub enum InvalidHandle {
     #[error("Handle must be an UUID string of the format '00112233-4455-6677-8899-aabbccddeeff'")]
     Format,
+    #[error("Operation not found.")]
+    OperationNotFound,
     #[error("The existing Spark server driver instance has restarted. Please reconnect.")]
     SessionChanged,
     #[error("Session was closed.")]
@@ -112,6 +117,39 @@ impl From<SqlError> for SparkError {
             SqlError::SqlParserError(e) => SparkError::InvalidArgument(e.to_string()),
             SqlError::NotImplemented(message) => SparkError::NotImplemented(message),
             SqlError::AnalysisError(message) => SparkError::AnalysisError(message),
+        }
+    }
+}
+
+impl From<PlanServiceError> for SparkError {
+    fn from(error: PlanServiceError) -> Self {
+        match error {
+            PlanServiceError::DataFusion(error) => SparkError::DataFusionError(error),
+            PlanServiceError::Common(error) => SparkError::from(error),
+            PlanServiceError::Unsupported(message) => SparkError::NotSupported(message),
+            PlanServiceError::InvalidInput(message) => SparkError::InvalidArgument(message),
+            PlanServiceError::Planning { message, .. } => SparkError::AnalysisError(message),
+            PlanServiceError::Catalog(error) => match error {
+                CatalogError::DataFusionError(error) => SparkError::DataFusionError(error),
+                CatalogError::InvalidArgument(message)
+                | CatalogError::InvalidNamespace(message) => SparkError::InvalidArgument(message),
+                CatalogError::NotFound(_, _)
+                | CatalogError::AlreadyExists(_, _)
+                | CatalogError::Conflict(_) => SparkError::AnalysisError(error.to_string()),
+                CatalogError::NotSupported(message)
+                | CatalogError::UnsupportedCapability(message) => SparkError::NotSupported(message),
+                other => SparkError::DataFusionError(DataFusionError::External(Box::new(other))),
+            },
+            PlanServiceError::Backend(error) => match error {
+                PlanBackendError::DataFusion(error) => SparkError::DataFusionError(error),
+                PlanBackendError::Arrow(error) => SparkError::ArrowError(error),
+                PlanBackendError::Unsupported(message) => SparkError::NotSupported(message),
+                PlanBackendError::Analysis(message) => SparkError::AnalysisError(message),
+                PlanBackendError::InvalidArgument(message) => SparkError::InvalidArgument(message),
+                PlanBackendError::MissingArgument(message) => SparkError::MissingArgument(message),
+                PlanBackendError::Internal(message) => SparkError::InternalError(message),
+                other => SparkError::AnalysisError(other.to_string()),
+            },
         }
     }
 }
@@ -343,12 +381,16 @@ impl SparkErrorClass {
         SparkErrorClass {
             name: match sub_class {
                 InvalidHandle::Format => "INVALID_HANDLE.FORMAT",
+                InvalidHandle::OperationNotFound => "INVALID_HANDLE.OPERATION_NOT_FOUND",
                 InvalidHandle::SessionChanged => "INVALID_HANDLE.SESSION_CHANGED",
                 InvalidHandle::SessionClosed => "INVALID_HANDLE.SESSION_CLOSED",
                 InvalidHandle::SessionNotFound => "INVALID_HANDLE.SESSION_NOT_FOUND",
             },
             message_parameters: HashMap::from([("handle", handle.to_string())]),
-            sql_state: "HY000",
+            sql_state: match sub_class {
+                InvalidHandle::SessionNotFound => "08003",
+                _ => "HY000",
+            },
         }
     }
 

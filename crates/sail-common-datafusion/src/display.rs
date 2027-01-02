@@ -855,9 +855,10 @@ impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListViewArray<
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
-        let start = self.value_offset(idx).as_usize();
-        let len = self.value_size(idx).as_usize();
-        write_list(f, start..start.saturating_add(len), s.as_ref())
+        let start = self.value_offsets().get(idx).map_or(0, |o| o.as_usize());
+        let size = self.value_sizes().get(idx).map_or(0, |sz| sz.as_usize());
+        let end = start.saturating_add(size);
+        write_list(f, start..end, s.as_ref())
     }
 }
 

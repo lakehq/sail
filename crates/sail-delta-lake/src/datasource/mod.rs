@@ -74,11 +74,11 @@ impl DeltaSnapshot {
             return Some(statistics.to_inexact());
         }
 
-        let num_rows = if checksum.num_files == 0 {
-            Precision::Inexact(0)
-        } else {
-            Precision::Absent
-        };
+        let num_rows = estimate_rows_from_checksum(
+            checksum,
+            self.schema(),
+            self.metadata().partition_columns(),
+        );
         let total_byte_size = usize::try_from(checksum.table_size_bytes)
             .map(Precision::Inexact)
             .unwrap_or(Precision::Absent);
@@ -90,18 +90,158 @@ impl DeltaSnapshot {
         })
     }
 
+    pub(crate) fn datafusion_table_statistics_from_checkpoint_summary(
+        &self,
+        session: &dyn datafusion::catalog::Session,
+        summary: &crate::snapshot::cache::CheckpointPartitionSummary,
+        partition_predicate: Option<&datafusion::logical_expr::Expr>,
+    ) -> Option<Statistics> {
+        use datafusion::arrow::array::{Array, BooleanArray, RecordBatch, new_empty_array};
+        use datafusion::arrow::record_batch::RecordBatchOptions;
+        use datafusion::common::ToDFSchema;
+        use datafusion::common::scalar::ScalarValue;
+
+        let schema = self.schema();
+        let partition_cols = self.metadata().partition_columns();
+        let num_parts = summary.partitions.len();
+        if num_parts == 0 {
+            return Some(Statistics {
+                num_rows: Precision::Inexact(0),
+                total_byte_size: Precision::Inexact(0),
+                column_statistics: vec![ColumnStatistics::new_unknown(); schema.fields().len()],
+            });
+        }
+
+        // Evaluate partition predicate against the compact 1-row-per-partition summary.
+        let keep_mask: Vec<bool> = if let Some(predicate) = partition_predicate
+            && !partition_cols.is_empty()
+        {
+            let referenced = predicate.column_refs();
+            let mut fields = Vec::new();
+            let mut columns = Vec::new();
+            for (part_idx, name) in partition_cols.iter().enumerate() {
+                if !referenced.iter().any(|c| c.name == *name) {
+                    continue;
+                }
+                let field = schema.field_with_name(name).ok()?;
+                let values: Vec<ScalarValue> = summary
+                    .partitions
+                    .iter()
+                    .map(|p| p.partition_values[part_idx].clone())
+                    .collect();
+                let col = if values.is_empty() {
+                    new_empty_array(field.data_type())
+                } else {
+                    pruning::canonicalize_float_nan_array(ScalarValue::iter_to_array(values).ok()?)
+                };
+                fields.push(field.clone().with_nullable(true));
+                columns.push(col);
+            }
+            if fields.is_empty() {
+                vec![true; num_parts]
+            } else {
+                let batch = RecordBatch::try_new_with_options(
+                    Arc::new(Schema::new(fields)),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(num_parts)),
+                )
+                .ok()?;
+                let df_schema = batch.schema().to_dfschema().ok()?;
+                let pred = crate::physical_plan::planner::metadata_predicate::canonicalize_float_comparisons(
+                    predicate.clone(),
+                    &df_schema,
+                )
+                .ok()?;
+                let phys = session.create_physical_expr(pred, &df_schema).ok()?;
+                let phys = pruning::canonicalize_physical_predicate_floats(phys).ok()?;
+                let evaluated = phys.evaluate(&batch).ok()?.into_array(num_parts).ok()?;
+                let mask = evaluated.as_any().downcast_ref::<BooleanArray>()?;
+                (0..num_parts)
+                    .map(|i| mask.is_valid(i) && mask.value(i))
+                    .collect()
+            }
+        } else {
+            vec![true; num_parts]
+        };
+
+        let mut total_rows = 0usize;
+        let mut total_bytes = 0usize;
+        for (idx, part) in summary.partitions.iter().enumerate() {
+            if keep_mask[idx] {
+                total_rows = total_rows.saturating_add(part.num_rows);
+                total_bytes = total_bytes.saturating_add(part.total_bytes);
+            }
+        }
+
+        let mut column_statistics = vec![ColumnStatistics::new_unknown(); schema.fields().len()];
+        for (part_idx, name) in partition_cols.iter().enumerate() {
+            let Ok(col_idx) = schema.index_of(name) else {
+                continue;
+            };
+            let mut distinct: HashSet<ScalarValue> = HashSet::new();
+            let mut null_rows = 0usize;
+            let mut min_val: Option<ScalarValue> = None;
+            let mut max_val: Option<ScalarValue> = None;
+            for (row_idx, part) in summary.partitions.iter().enumerate() {
+                if !keep_mask[row_idx] || part.num_rows == 0 {
+                    continue;
+                }
+                let sv = &part.partition_values[part_idx];
+                if sv.is_null() {
+                    null_rows = null_rows.saturating_add(part.num_rows);
+                } else {
+                    distinct.insert(sv.clone());
+                    min_val = match min_val {
+                        None => Some(sv.clone()),
+                        Some(cur) => {
+                            if sv < &cur {
+                                Some(sv.clone())
+                            } else {
+                                Some(cur)
+                            }
+                        }
+                    };
+                    max_val = match max_val {
+                        None => Some(sv.clone()),
+                        Some(cur) => {
+                            if sv > &cur {
+                                Some(sv.clone())
+                            } else {
+                                Some(cur)
+                            }
+                        }
+                    };
+                }
+            }
+            column_statistics[col_idx] = ColumnStatistics {
+                null_count: Precision::Inexact(null_rows),
+                min_value: min_val.map(Precision::Inexact).unwrap_or(Precision::Absent),
+                max_value: max_val.map(Precision::Inexact).unwrap_or(Precision::Absent),
+                sum_value: Precision::Absent,
+                distinct_count: Precision::Inexact(distinct.len()),
+                byte_size: Precision::Absent,
+            };
+        }
+
+        Some(Statistics {
+            num_rows: Precision::Inexact(total_rows),
+            total_byte_size: Precision::Inexact(total_bytes),
+            column_statistics,
+        })
+    }
+
     pub(crate) fn datafusion_table_statistics_for_adds(&self, adds: &[Add]) -> Option<Statistics> {
         if !self.load_config().require_files {
             return None;
         }
-        let mut statistics = if adds == self.adds() {
-            self.pruning_stats().ok()?.statistics()
+        let mut statistics = if let Some(indices) = self.add_indices_for_slice(adds) {
+            self.statistics_for_indices(&indices)?
         } else {
             let files = self.build_files_batch_from_adds(adds).ok()?;
             SnapshotPruningStats::try_new(&files, self)
                 .ok()?
-                .statistics()
-        }?;
+                .statistics()?
+        };
         // ProjectionExec propagates extrema and null counts through casts without proving that
         // the cast is total or order preserving. Delta's typed logical resolver consumes the exact
         // evidence; physical statistics remain estimates so the generic aggregate rule cannot
@@ -113,6 +253,132 @@ impl DeltaSnapshot {
             .collect();
         Some(statistics)
     }
+
+    pub(crate) fn datafusion_table_statistics_for_indices(
+        &self,
+        indices: &[usize],
+    ) -> Option<Statistics> {
+        if !self.load_config().require_files {
+            return None;
+        }
+        let mut statistics = self.statistics_for_indices(indices)?;
+        statistics.column_statistics = statistics
+            .column_statistics
+            .into_iter()
+            .map(ColumnStatistics::to_inexact)
+            .collect();
+        Some(statistics)
+    }
+
+    fn statistics_for_indices(&self, indices: &[usize]) -> Option<Statistics> {
+        if indices.len() == self.adds().len()
+            && indices.iter().enumerate().all(|(pos, &idx)| pos == idx)
+        {
+            return self.pruning_stats().ok()?.statistics();
+        }
+        let files = self.files_batch_for_indices(indices).ok()?;
+        SnapshotPruningStats::try_new(&files, self)
+            .ok()?
+            .statistics()
+    }
+}
+
+pub(crate) fn estimate_datatype_row_bytes(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Null => 0,
+        DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Decimal32(_, _) => 4,
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::Decimal64(_, _) => 8,
+        DataType::Decimal128(_, _) => 16,
+        DataType::Decimal256(_, _) => 32,
+        DataType::FixedSizeBinary(width) => usize::try_from(*width).unwrap_or(8).max(1),
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => 20,
+        DataType::Dictionary(_, value_type) => estimate_datatype_row_bytes(value_type),
+        DataType::RunEndEncoded(_, values) => estimate_datatype_row_bytes(values.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|f| estimate_datatype_row_bytes(f.data_type()))
+            .fold(0usize, usize::saturating_add)
+            .max(8),
+        DataType::List(elem)
+        | DataType::LargeList(elem)
+        | DataType::ListView(elem)
+        | DataType::LargeListView(elem) => estimate_datatype_row_bytes(elem.data_type())
+            .saturating_mul(2)
+            .max(16),
+        DataType::FixedSizeList(elem, len) => {
+            let count = usize::try_from(*len).unwrap_or(1).max(1);
+            estimate_datatype_row_bytes(elem.data_type())
+                .saturating_mul(count)
+                .max(8)
+        }
+        DataType::Map(entries, _) => estimate_datatype_row_bytes(entries.data_type())
+            .saturating_mul(2)
+            .max(16),
+        DataType::Union(_, _) => 16,
+    }
+}
+
+pub(crate) fn estimate_schema_row_bytes(schema: &Schema, partition_columns: &[String]) -> usize {
+    let mut non_partition_width = 0usize;
+    let mut non_partition_count = 0usize;
+    let mut total_width = 0usize;
+    for field in schema.fields() {
+        let w = estimate_datatype_row_bytes(field.data_type());
+        total_width = total_width.saturating_add(w);
+        if !partition_columns.iter().any(|p| p == field.name()) {
+            non_partition_width = non_partition_width.saturating_add(w);
+            non_partition_count += 1;
+        }
+    }
+    let width = if non_partition_count > 0 {
+        non_partition_width
+    } else {
+        total_width
+    };
+    width.max(1)
+}
+
+pub(crate) fn estimate_rows_from_checksum(
+    checksum: &VersionChecksum,
+    schema: &Schema,
+    partition_columns: &[String],
+) -> Precision<usize> {
+    if checksum.num_files == 0 || checksum.table_size_bytes == 0 {
+        return Precision::Inexact(0);
+    }
+    let Ok(bytes) = usize::try_from(checksum.table_size_bytes) else {
+        return Precision::Absent;
+    };
+    let row_bytes = estimate_schema_row_bytes(schema, partition_columns);
+    let estimated_physical = bytes.div_ceil(row_bytes).max(1);
+    let estimated_live = match checksum
+        .num_deleted_records_opt
+        .and_then(|d| usize::try_from(d).ok())
+    {
+        Some(deleted) if deleted > 0 => estimated_physical.saturating_sub(deleted).max(1),
+        _ => estimated_physical,
+    };
+    Precision::Inexact(estimated_live)
 }
 
 #[derive(Debug, Clone)]

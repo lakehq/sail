@@ -2287,8 +2287,9 @@ mod tests {
     fn lake_procedure_root_placement_is_preserved() {
         use datafusion::common::tree_node::TreeNode;
         use sail_common_datafusion::lakeprocedure::{
-            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation,
-            LakeProcedureInvocationId, LakeProcedureRootPlacement, LakeProcedureTarget,
+            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureEffects,
+            LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureRootPlacement,
+            LakeProcedureTarget,
         };
         use sail_physical_plan::lake_procedure::LakeProcedureExec;
 
@@ -2308,6 +2309,7 @@ mod tests {
                 output: vec![],
                 access: LakeProcedureAccess::MetadataCommit,
                 target: LakeProcedureTarget::Catalog,
+                effects: LakeProcedureEffects::catalog_and_data(),
             };
             let implementation = Arc::new(EmptyExec::new(procedure.schema()));
             let call = LakeProcedureCall {
@@ -2346,8 +2348,9 @@ mod tests {
         use datafusion::physical_plan::empty::EmptyExec;
         use datafusion::physical_plan::union::UnionExec;
         use sail_common_datafusion::lakeprocedure::{
-            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureInvocation,
-            LakeProcedureInvocationId, LakeProcedureRootPlacement, LakeProcedureTarget,
+            LakeProcedure, LakeProcedureAccess, LakeProcedureCall, LakeProcedureEffects,
+            LakeProcedureInvocation, LakeProcedureInvocationId, LakeProcedureRootPlacement,
+            LakeProcedureTarget,
         };
         use sail_iceberg::physical_plan::{
             IcebergProcedureExec, IcebergTableStatsExec, TableStatsColumnSpec, TableStatsPlan,
@@ -2381,6 +2384,7 @@ mod tests {
             output: vec![],
             access: LakeProcedureAccess::MetadataCommit,
             target: LakeProcedureTarget::Catalog,
+            effects: LakeProcedureEffects::catalog_and_data(),
         };
         let call = LakeProcedureCall {
             invocation_id: LakeProcedureInvocationId("stats-dist".to_string()),

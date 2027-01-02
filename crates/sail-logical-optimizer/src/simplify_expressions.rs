@@ -2,18 +2,27 @@
 
 use std::sync::Arc;
 
-use datafusion::optimizer::simplify_expressions::SimplifyExpressions as DataFusionSimplifyExpressions;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion::optimizer::simplify_expressions::{
+    ExprSimplifier, SimplifyContext, SimplifyExpressions as DataFusionSimplifyExpressions,
+};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, Result, ScalarValue, TableReference, internal_err,
+};
+use datafusion_expr::expr::LambdaVariable;
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
-    AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, WindowFunctionDefinition,
-    lit,
+    AggregateUDF, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, ScalarUDF,
+    WindowFunctionDefinition, WriteOp, lit,
 };
+use sail_common_datafusion::array::relabel::relabel_scalar;
 use sail_function::aggregate::count_min_sketch::CountMinSketch;
 use sail_function::aggregate::hll_sketch::HllSketchAgg;
+use sail_function::scalar::r#struct::struct_rename::StructRename;
 
 use crate::nested_cast::rewrite_plan_casts;
 
@@ -37,7 +46,9 @@ impl OptimizerRule for SimplifyExpressions {
     ) -> Result<Transformed<LogicalPlan>> {
         // Folding first exposes constants written as casts or constant expressions.
         rewrite_plan_casts(plan)?
-            .transform_data(|plan| self.0.rewrite(plan, config))?
+            .transform_data(|plan| {
+                simplify_plan_preserving_nested_nullability(&self.0, plan, config)
+            })?
             .transform_data(|plan| {
                 let mut candidate = false;
                 plan.apply_expressions(|expr| {
@@ -89,6 +100,423 @@ impl OptimizerRule for SimplifyExpressions {
             })?
             .transform_data(bind_sketch_aggregate_configs)
     }
+}
+
+fn has_nullable_nested_field(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => {
+            field.is_nullable() || has_nullable_nested_field(field.data_type())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| field.is_nullable() || has_nullable_nested_field(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| field.is_nullable() || has_nullable_nested_field(field.data_type())),
+        DataType::Dictionary(_, value_type) => has_nullable_nested_field(value_type),
+        _ => false,
+    }
+}
+
+fn is_nested_field_tightening_or_eq(source: &Field, target: &Field) -> bool {
+    source.name() == target.name()
+        && source.metadata() == target.metadata()
+        && (!source.is_nullable() || target.is_nullable())
+        && is_nested_nullability_tightening_or_eq(source.data_type(), target.data_type())
+}
+
+fn is_nested_nullability_tightening_or_eq(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Struct(sa), DataType::Struct(ta)) => {
+            sa.len() == ta.len()
+                && sa
+                    .iter()
+                    .zip(ta.iter())
+                    .all(|(sf, tf)| is_nested_field_tightening_or_eq(sf, tf))
+        }
+        (DataType::List(sf), DataType::List(tf))
+        | (DataType::LargeList(sf), DataType::LargeList(tf))
+        | (DataType::ListView(sf), DataType::ListView(tf))
+        | (DataType::LargeListView(sf), DataType::LargeListView(tf)) => {
+            is_nested_field_tightening_or_eq(sf, tf)
+        }
+        (DataType::FixedSizeList(sf, sn), DataType::FixedSizeList(tf, tn)) => {
+            sn == tn && is_nested_field_tightening_or_eq(sf, tf)
+        }
+        (DataType::Map(sf, ss), DataType::Map(tf, ts)) => {
+            ss == ts && is_nested_field_tightening_or_eq(sf, tf)
+        }
+        (DataType::Union(sa, sm), DataType::Union(ta, tm)) => {
+            sm == tm
+                && sa.len() == ta.len()
+                && sa.iter().zip(ta.iter()).all(|((sid, sf), (tid, tf))| {
+                    sid == tid && is_nested_field_tightening_or_eq(sf, tf)
+                })
+        }
+        (DataType::Dictionary(sk, sv), DataType::Dictionary(tk, tv)) => {
+            sk == tk && is_nested_nullability_tightening_or_eq(sv, tv)
+        }
+        (DataType::RunEndEncoded(sr, sv), DataType::RunEndEncoded(tr, tv)) => {
+            sr == tr && is_nested_field_tightening_or_eq(sv, tv)
+        }
+        _ => source == target,
+    }
+}
+
+fn differs_only_by_nested_nullability(source: &DataType, target: &DataType) -> bool {
+    source != target && is_nested_nullability_tightening_or_eq(source, target)
+}
+
+fn retype_literal_in_place(expr: &Expr, target_field: &FieldRef) -> Option<Expr> {
+    let target_dt = target_field.data_type();
+    match expr {
+        Expr::Literal(scalar, _) => {
+            let retyped = relabel_scalar(scalar, target_dt).ok()?;
+            (&retyped.data_type() == target_dt).then(|| {
+                let meta = (!target_field.metadata().is_empty())
+                    .then(|| FieldMetadata::from(target_field.metadata()));
+                Expr::Literal(retyped, meta)
+            })
+        }
+        Expr::Alias(alias) => {
+            let inner = retype_literal_in_place(&alias.expr, target_field)?;
+            let mut updated = alias.clone();
+            updated.expr = Box::new(inner);
+            Some(Expr::Alias(updated))
+        }
+        _ => None,
+    }
+}
+
+fn restore_nested_type(expr: Expr, current_dt: &DataType, target_field: &FieldRef) -> Expr {
+    if !differs_only_by_nested_nullability(current_dt, target_field.data_type()) {
+        return expr;
+    }
+    if let Some(retyped) = retype_literal_in_place(&expr, target_field) {
+        return retyped;
+    }
+    let mut rename = StructRename::new(target_field.data_type().clone());
+    if !target_field.metadata().is_empty() {
+        rename = rename.with_target_metadata(target_field.metadata());
+    }
+    ScalarUDF::from(rename).call(vec![expr])
+}
+
+fn plan_schema_for_simplify(plan: &LogicalPlan) -> Result<DFSchemaRef> {
+    if let LogicalPlan::Dml(dml) = plan
+        && let WriteOp::MergeInto(_) = &dml.op
+    {
+        return Ok(Arc::new(dml.merge_schema()?));
+    }
+    if !plan.inputs().is_empty() {
+        return Ok(Arc::new(merge_schema(&plan.inputs())));
+    }
+    if let LogicalPlan::TableScan(scan) = plan {
+        return Ok(Arc::new(DFSchema::try_from_qualified_schema(
+            scan.table_name.clone(),
+            &scan.source.schema(),
+        )?));
+    }
+    Ok(Arc::new(DFSchema::empty()))
+}
+
+fn may_have_nested_field(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::RunEndEncoded(_, _) => true,
+        DataType::Dictionary(_, value_type) => may_have_nested_field(value_type),
+        other => other.is_nested(),
+    }
+}
+
+fn plan_may_produce_nested_type(plan: &LogicalPlan, schema: &DFSchema) -> Result<bool> {
+    if schema
+        .fields()
+        .iter()
+        .any(|f| may_have_nested_field(f.data_type()))
+    {
+        return Ok(true);
+    }
+    let mut found = false;
+    plan.apply_expressions(|expr| {
+        found = expr.exists(|node| {
+            Ok(match node {
+                Expr::Literal(sv, _) => may_have_nested_field(&sv.data_type()),
+                Expr::Cast(c) => may_have_nested_field(c.field.data_type()),
+                Expr::TryCast(c) => may_have_nested_field(c.field.data_type()),
+                Expr::OuterReferenceColumn(f, _) | Expr::ScalarVariable(f, _) => {
+                    may_have_nested_field(f.data_type())
+                }
+                Expr::Placeholder(p) => p
+                    .field
+                    .as_ref()
+                    .is_some_and(|f| may_have_nested_field(f.data_type())),
+                Expr::ScalarSubquery(subq) => subq
+                    .subquery
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|f| may_have_nested_field(f.data_type())),
+                Expr::HigherOrderFunction(_) => true,
+                Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) => {
+                    node.get_type(schema)
+                        .map_or(true, |dt| may_have_nested_field(&dt))
+                }
+                _ => false,
+            })
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+fn unalias_expr_ref(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = alias.expr.as_ref();
+    }
+    expr
+}
+
+const UNBOUND_LAMBDA_VAR_SENTINEL: &str = "__sail_unbound_lambda_var";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnboundLambdaScan {
+    None,
+    Maskable,
+    Unmaskable,
+}
+
+fn is_lambda_mask_sentinel(col: &Column) -> bool {
+    matches!(
+        col.relation.as_ref(),
+        Some(TableReference::Bare { table }) if table.as_ref() == UNBOUND_LAMBDA_VAR_SENTINEL
+    )
+}
+
+fn scan_unbound_lambda_vars(expr: &Expr) -> UnboundLambdaScan {
+    fn visit<'a>(expr: &'a Expr, bound: &mut Vec<&'a str>) -> UnboundLambdaScan {
+        match expr {
+            Expr::OuterReferenceColumn(_, col) if is_lambda_mask_sentinel(col) => {
+                UnboundLambdaScan::Unmaskable
+            }
+            Expr::LambdaVariable(lv) => {
+                if bound.contains(&lv.name.as_str()) {
+                    UnboundLambdaScan::None
+                } else if lv.field.is_some() {
+                    UnboundLambdaScan::Maskable
+                } else {
+                    UnboundLambdaScan::Unmaskable
+                }
+            }
+            Expr::Lambda(lambda) => {
+                let prev_len = bound.len();
+                bound.extend(lambda.params.iter().map(String::as_str));
+                let status = visit(&lambda.body, bound);
+                bound.truncate(prev_len);
+                status
+            }
+            _ => {
+                let mut status = UnboundLambdaScan::None;
+                let _ = expr.apply_children(|child| match visit(child, bound) {
+                    UnboundLambdaScan::None => Ok(TreeNodeRecursion::Continue),
+                    UnboundLambdaScan::Maskable => {
+                        status = UnboundLambdaScan::Maskable;
+                        Ok(TreeNodeRecursion::Continue)
+                    }
+                    UnboundLambdaScan::Unmaskable => {
+                        status = UnboundLambdaScan::Unmaskable;
+                        Ok(TreeNodeRecursion::Stop)
+                    }
+                });
+                status
+            }
+        }
+    }
+    visit(expr, &mut Vec::new())
+}
+
+fn mask_unbound_lambda_vars(expr: Expr) -> Result<(Expr, Vec<LambdaVariable>)> {
+    fn visit(expr: Expr, bound: &mut Vec<String>, saved: &mut Vec<LambdaVariable>) -> Result<Expr> {
+        match expr {
+            Expr::OuterReferenceColumn(_, ref col) if is_lambda_mask_sentinel(col) => {
+                internal_err!("unexpected unbound lambda variable sentinel in expression")
+            }
+            Expr::LambdaVariable(lv) => {
+                if bound.iter().any(|name| name == &lv.name) {
+                    return Ok(Expr::LambdaVariable(lv));
+                }
+                let Some(field) = lv.field.clone() else {
+                    return internal_err!(
+                        "unbound lambda variable `{}` missing resolved field",
+                        lv.name
+                    );
+                };
+                let idx = match saved.iter().position(|existing| existing == &lv) {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = saved.len();
+                        saved.push(lv);
+                        idx
+                    }
+                };
+                Ok(Expr::OuterReferenceColumn(
+                    field,
+                    Column::new(Some(UNBOUND_LAMBDA_VAR_SENTINEL), idx.to_string()),
+                ))
+            }
+            Expr::Lambda(mut lambda) => {
+                let prev_len = bound.len();
+                bound.extend(lambda.params.iter().cloned());
+                let body = visit(*lambda.body, bound, saved)?;
+                bound.truncate(prev_len);
+                *lambda.body = body;
+                Ok(Expr::Lambda(lambda))
+            }
+            other => Ok(other
+                .map_children(|child| Ok(Transformed::yes(visit(child, bound, saved)?)))?
+                .data),
+        }
+    }
+
+    let mut bound = Vec::new();
+    let mut saved = Vec::new();
+    let masked = visit(expr, &mut bound, &mut saved)?;
+    Ok((masked, saved))
+}
+
+fn unmask_lambda_vars(expr: Expr, saved: &[LambdaVariable]) -> Result<Expr> {
+    if saved.is_empty() {
+        return Ok(expr);
+    }
+    Ok(expr
+        .transform_up(|node| {
+            if let Expr::OuterReferenceColumn(_, ref col) = node
+                && is_lambda_mask_sentinel(col)
+                && let Ok(idx) = col.name.parse::<usize>()
+                && let Some(lv) = saved.get(idx)
+            {
+                return Ok(Transformed::yes(Expr::LambdaVariable(lv.clone())));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data)
+}
+
+/// Simplifies expressions in `plan` in a single bottom-up pass while preserving pre-simplification
+/// nested child nullability on every nested-producing sub-expression. Constant-folded nested
+/// literals are relabeled zero-copy in place so parent constant expressions fold on the same pass.
+fn simplify_plan_preserving_nested_nullability(
+    df_rule: &DataFusionSimplifyExpressions,
+    plan: LogicalPlan,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
+    let schema = plan_schema_for_simplify(&plan)?;
+    if !plan_may_produce_nested_type(&plan, schema.as_ref())? {
+        return df_rule.rewrite(plan, config);
+    }
+
+    let is_join = matches!(plan, LogicalPlan::Join(_));
+    let info = SimplifyContext::builder()
+        .with_schema(Arc::clone(&schema))
+        .with_config_options(config.options())
+        .with_query_execution_start_time(config.query_execution_start_time())
+        .build();
+    let simplifier = ExprSimplifier::new(info).with_canonicalize(!is_join);
+    let names = NamePreserver::new(&plan);
+
+    let rewrite_one = |expr: Expr| -> Result<Transformed<Expr>> {
+        let name = names.save(&expr);
+        let has_hof = expr.exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))?;
+        let expr = if has_hof {
+            expr.resolve_lambda_variables(schema.as_ref())?.data
+        } else {
+            expr
+        };
+
+        let bottom_up = expr.transform_up(|node| {
+            if matches!(
+                node,
+                Expr::Literal(_, _)
+                    | Expr::Column(_)
+                    | Expr::LambdaVariable(_)
+                    | Expr::OuterReferenceColumn(_, _)
+                    | Expr::Alias(_)
+                    | Expr::Lambda(_)
+            ) {
+                return Ok(Transformed::no(node));
+            }
+            let Ok((_, before_field)) = node.to_field(schema.as_ref()) else {
+                return Ok(Transformed::no(node));
+            };
+            if !has_nullable_nested_field(before_field.data_type()) {
+                return Ok(Transformed::no(node));
+            }
+            let (simplifier_input, saved_lambda_vars) = if has_hof {
+                match scan_unbound_lambda_vars(&node) {
+                    UnboundLambdaScan::None => (node, Vec::new()),
+                    UnboundLambdaScan::Unmaskable => return Ok(Transformed::no(node)),
+                    UnboundLambdaScan::Maskable => mask_unbound_lambda_vars(node)?,
+                }
+            } else {
+                (node, Vec::new())
+            };
+            let res = simplifier
+                .simplify_with_cycle_count_transformed(simplifier_input)?
+                .0;
+            let unmasked = unmask_lambda_vars(res.data, &saved_lambda_vars)?;
+            if !res.transformed {
+                return Ok(Transformed::no(unmasked));
+            }
+            let restored = match unmasked.get_type(schema.as_ref()) {
+                Ok(after_dt) => restore_nested_type(unmasked, &after_dt, &before_field),
+                Err(_) => unmasked,
+            };
+            Ok(Transformed::yes(restored))
+        })?;
+
+        let root_already_handled = unalias_expr_ref(&bottom_up.data)
+            .to_field(schema.as_ref())
+            .is_ok_and(|(_, f)| has_nullable_nested_field(f.data_type()));
+        let (data, transformed) = if root_already_handled {
+            (bottom_up.data, bottom_up.transformed)
+        } else {
+            let root = simplifier
+                .simplify_with_cycle_count_transformed(bottom_up.data)?
+                .0;
+            (root.data, bottom_up.transformed || root.transformed)
+        };
+        Ok(Transformed::new_transformed(
+            name.restore(data),
+            transformed,
+        ))
+    };
+
+    let mapped = plan.map_expressions(|expr| {
+        if matches!(expr, Expr::GroupingSet(_)) {
+            expr.map_children(&rewrite_one)
+        } else {
+            rewrite_one(expr)
+        }
+    })?;
+    let mut transformed = mapped.transformed;
+    let mut plan = mapped.data;
+
+    if matches!(plan, LogicalPlan::Aggregate(_)) {
+        let agg_res = df_rule.rewrite(plan, config)?;
+        transformed |= agg_res.transformed;
+        plan = agg_res.data;
+    }
+
+    Ok(Transformed::new_transformed(plan, transformed))
 }
 
 fn is_unbound_sketch_udaf(func: &AggregateUDF) -> bool {

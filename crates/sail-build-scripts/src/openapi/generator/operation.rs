@@ -367,6 +367,7 @@ impl OperationDefinition {
                     body: prepared.body,
                     error_type: prepared.error_type,
                     message: prepared.message,
+                    suppress_details: false,
                 })))
             }
         } else {
@@ -389,6 +390,7 @@ impl OperationDefinition {
                             body: prepared.body,
                             error_type: prepared.error_type,
                             message: prepared.message,
+                            suppress_details: false,
                         })));
                     }
                 };
@@ -399,6 +401,7 @@ impl OperationDefinition {
                     body: prepared.body,
                     error_type: prepared.error_type,
                     message: prepared.message,
+                    suppress_details: false,
                 })))
             }
         };
@@ -696,6 +699,7 @@ fn generate_response_body_expression(
                         body: #runtime_path::INVALID_RESPONSE_BODY_MESSAGE.to_string(),
                         error_type: None,
                         message: Some(#runtime_path::INVALID_RESPONSE_BODY_MESSAGE.to_string()),
+                        suppress_details: false,
                     })));
                 };
                 value
@@ -721,6 +725,7 @@ fn generate_error_body_expression(rust_type: &RustType) -> TokenStream {
                         body: prepared.body,
                         error_type: prepared.error_type,
                         message: prepared.message,
+                        suppress_details: false,
                     })));
                 };
                 value

@@ -57,7 +57,7 @@ impl PlanResolver<'_> {
         let function_name: String = function_name.into();
 
         // Separate positional args from named (keyword) args before resolution
-        let (positional_args, kwarg_names) = Self::extract_kwargs(arguments);
+        let (positional_args, mut kwarg_names) = Self::extract_kwargs(arguments);
 
         // Validate named arguments before building the payload:
         // 1. No duplicate kwarg names → DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE
@@ -90,7 +90,7 @@ impl PlanResolver<'_> {
         }
 
         let (argument_display_names, arguments) = self
-            .resolve_expressions_and_names(positional_args, schema, state)
+            .resolve_arguments_and_names(positional_args, Some(&mut kwarg_names), schema, state)
             .await?;
         let function = self.resolve_python_udf(function, state)?;
         let func = self.resolve_python_udf_expr(
@@ -148,7 +148,9 @@ impl PlanResolver<'_> {
             &self.config.pyspark_udf_config,
         )?;
 
-        match function.eval_type {
+        let output_field = function.output_field;
+        let output_type = output_field.data_type().clone();
+        let expr = match function.eval_type {
             PySparkUdfType::None
             | PySparkUdfType::GroupedMapPandas
             | PySparkUdfType::GroupedMapArrow
@@ -167,10 +169,12 @@ impl PlanResolver<'_> {
             | PySparkUdfType::GroupedMapPandasIter
             | PySparkUdfType::Table
             | PySparkUdfType::ArrowTable
-            | PySparkUdfType::ArrowUdtf => Err(PlanError::invalid(format!(
-                "unsupported Python UDF type for common inline UDF: {:?}",
-                function.eval_type
-            ))),
+            | PySparkUdfType::ArrowUdtf => {
+                return Err(PlanError::invalid(format!(
+                    "unsupported Python UDF type for common inline UDF: {:?}",
+                    function.eval_type
+                )));
+            }
             PySparkUdfType::Batched => {
                 let udf = PySparkUDF::new(
                     PySparkUdfKind::Batch,
@@ -178,13 +182,13 @@ impl PlanResolver<'_> {
                     payload,
                     deterministic,
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                 );
-                Ok(Expr::ScalarFunction(expr::ScalarFunction {
+                Expr::ScalarFunction(expr::ScalarFunction {
                     func: Arc::new(ScalarUDF::from(udf)),
                     args: arguments,
-                }))
+                })
             }
             PySparkUdfType::ArrowBatched => {
                 let udf = PySparkUDF::new(
@@ -193,13 +197,13 @@ impl PlanResolver<'_> {
                     payload,
                     deterministic,
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                 );
-                Ok(Expr::ScalarFunction(expr::ScalarFunction {
+                Expr::ScalarFunction(expr::ScalarFunction {
                     func: Arc::new(ScalarUDF::from(udf)),
                     args: arguments,
-                }))
+                })
             }
             PySparkUdfType::ScalarPandas => {
                 let udf = PySparkUDF::new(
@@ -208,13 +212,13 @@ impl PlanResolver<'_> {
                     payload,
                     deterministic,
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                 );
-                Ok(Expr::ScalarFunction(expr::ScalarFunction {
+                Expr::ScalarFunction(expr::ScalarFunction {
                     func: Arc::new(ScalarUDF::from(udf)),
                     args: arguments,
-                }))
+                })
             }
             PySparkUdfType::ScalarPandasIter => {
                 let udf = PySparkUDF::new(
@@ -223,13 +227,13 @@ impl PlanResolver<'_> {
                     payload,
                     deterministic,
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                 );
-                Ok(Expr::ScalarFunction(expr::ScalarFunction {
+                Expr::ScalarFunction(expr::ScalarFunction {
                     func: Arc::new(ScalarUDF::from(udf)),
                     args: arguments,
-                }))
+                })
             }
             PySparkUdfType::GroupedAggPandas | PySparkUdfType::GroupedAggPandasIter => {
                 // Spark CheckAnalysis: aggregate functions cannot be nested inside another
@@ -265,11 +269,11 @@ impl PlanResolver<'_> {
                     deterministic,
                     argument_display_names.to_vec(),
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                     actual_arg_count,
                 );
-                Ok(Expr::AggregateFunction(expr::AggregateFunction {
+                Expr::AggregateFunction(expr::AggregateFunction {
                     func: Arc::new(AggregateUDF::from(udaf)),
                     params: AggregateFunctionParams {
                         args: arguments,
@@ -278,7 +282,7 @@ impl PlanResolver<'_> {
                         order_by: vec![],
                         null_treatment: None,
                     },
-                }))
+                })
             }
             // Arrow-native scalar UDF (250): user func receives/returns pyarrow.Array directly
             PySparkUdfType::ScalarArrow => {
@@ -288,13 +292,13 @@ impl PlanResolver<'_> {
                     payload,
                     deterministic,
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                 );
-                Ok(Expr::ScalarFunction(expr::ScalarFunction {
+                Expr::ScalarFunction(expr::ScalarFunction {
                     func: Arc::new(ScalarUDF::from(udf)),
                     args: arguments,
-                }))
+                })
             }
             // Arrow-native scalar iterator UDF (251): user func is Iterator[pa.Array] → Iterator[pa.Array]
             PySparkUdfType::ScalarArrowIter => {
@@ -304,13 +308,13 @@ impl PlanResolver<'_> {
                     payload,
                     deterministic,
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                 );
-                Ok(Expr::ScalarFunction(expr::ScalarFunction {
+                Expr::ScalarFunction(expr::ScalarFunction {
                     func: Arc::new(ScalarUDF::from(udf)),
                     args: arguments,
-                }))
+                })
             }
             // Arrow-native grouped aggregate UDF (252) and iterator variant (254)
             PySparkUdfType::GroupedAggArrow | PySparkUdfType::GroupedAggArrowIter => {
@@ -347,11 +351,11 @@ impl PlanResolver<'_> {
                     deterministic,
                     argument_display_names.to_vec(),
                     input_types,
-                    function.output_type,
+                    output_type,
                     self.config.pyspark_udf_config.clone(),
                     actual_arg_count,
                 );
-                Ok(Expr::AggregateFunction(expr::AggregateFunction {
+                Expr::AggregateFunction(expr::AggregateFunction {
                     func: Arc::new(AggregateUDF::from(udaf)),
                     params: AggregateFunctionParams {
                         args: arguments,
@@ -360,9 +364,10 @@ impl PlanResolver<'_> {
                         order_by: vec![],
                         null_treatment: None,
                     },
-                }))
+                })
             }
-        }
+        };
+        Ok(Self::finalize_python_udf_output_expr(expr, &output_field))
     }
 
     /// Splits a list of spec expressions into positional expressions and a parallel

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -39,6 +40,7 @@ fn entry_fields(name: &str, entries: &FieldRef) -> Result<(FieldRef, FieldRef)> 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct TransformValues {
     signature: HigherOrderSignature,
+    return_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Default for TransformValues {
@@ -54,7 +56,17 @@ impl TransformValues {
                 vec![ValueOrLambda::Value(()), ValueOrLambda::Lambda(())],
                 Volatility::Immutable,
             ),
+            return_metadata: None,
         }
+    }
+
+    pub fn with_return_metadata(mut self, metadata: Option<BTreeMap<String, String>>) -> Self {
+        self.return_metadata = metadata.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn return_metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.return_metadata.as_ref()
     }
 }
 
@@ -107,11 +119,19 @@ impl HigherOrderUDFImpl for TransformValues {
         // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
         // whereas physical planning keeps `body.return_field()`. Do not copy
         // `lambda.metadata()` here so logical and physical schemas stay identical.
-        let value = Arc::new(Field::new(
+        let mut value_field = Field::new(
             value.name(),
             lambda.data_type().clone(),
             lambda.is_nullable(),
-        ));
+        );
+        if let Some(meta) = &self.return_metadata {
+            value_field = value_field.with_metadata(
+                meta.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<HashMap<_, _>>(),
+            );
+        }
+        let value = Arc::new(value_field);
         let entries = Arc::new(Field::new(
             entries.name(),
             DataType::Struct(Fields::from(vec![key, value])),

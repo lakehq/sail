@@ -9,7 +9,7 @@ use fastrace::collector::SpanContext;
 use fastrace::local::LocalSpan;
 use log::{info, warn};
 use sail_cache::remote_checkpoint::RemoteCheckpointRegistry;
-use sail_common::actor::{ActorAction, ActorContext};
+use sail_common::actor::{ActorAction, ActorContext, ActorTimer};
 use sail_common::telemetry::SpanAttribute;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::activity::ActivityTracker;
@@ -21,7 +21,6 @@ use sail_execution::error::ExecutionResult;
 use sail_object_store::VendedObjectStores;
 use sail_system_store::SystemEvent;
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 
 use crate::error::{SessionError, SessionResult};
 use crate::session_factory::{ServerSessionInfo, SessionJobRunnerInfo};
@@ -39,11 +38,12 @@ impl SessionManagerActor {
         ActorAction::Continue
     }
 
-    pub(super) fn handle_get_or_create_session(
+    pub(super) fn handle_get_session(
         &mut self,
         ctx: &mut ActorContext<Self>,
         client_session_id: String,
         user_id: String,
+        create_if_missing: bool,
         result: oneshot::Sender<SessionResult<SessionContext>>,
     ) -> ActorAction {
         let session_key = SessionKey {
@@ -63,11 +63,19 @@ impl SessionManagerActor {
                 ServerSessionState::Deleted | ServerSessionState::Failed => None,
             };
             if let Some(context) = context {
-                self.schedule_idle_session_probe(ctx, session_id, &context);
+                // The existing probe will recheck the latest activity before expiring.
+                if let Ok(tracker) = context.extension::<ActivityTracker>() {
+                    let _ = tracker.track_activity();
+                }
                 let _ = result.send(Ok(context));
             } else {
                 let _ = result.send(Err(SessionError::NotRunning(session_key.client_session_id)));
             }
+            return ActorAction::Continue;
+        }
+
+        if !create_if_missing {
+            let _ = result.send(Err(SessionError::NotFound(session_key.client_session_id)));
             return ActorAction::Continue;
         }
 
@@ -241,9 +249,21 @@ impl SessionManagerActor {
         };
         match activation {
             Ok(()) => {
+                let mut idle_timer = ActorTimer::default();
+                if let Ok(tracker) = context.extension::<ActivityTracker>() {
+                    let _ = tracker.track_activity();
+                    idle_timer.reset(
+                        ctx,
+                        SessionManagerMessage::ProbeIdleSession {
+                            session_id: session_id.clone(),
+                        },
+                        self.options.session_timeout,
+                    );
+                }
                 session.state = ServerSessionState::Running {
                     context: context.clone(),
                     driver_id,
+                    idle_timer,
                 };
                 self.event_reporter.report(SystemEvent::SessionCreated {
                     session_id: session_id.clone(),
@@ -252,7 +272,6 @@ impl SessionManagerActor {
                     status: session.state.status().to_string(),
                     created_at: Utc::now(),
                 });
-                self.schedule_idle_session_probe(ctx, session_id, &context);
                 for waiter in waiters {
                     let _ = waiter.send(Ok(context.clone()));
                 }
@@ -284,38 +303,33 @@ impl SessionManagerActor {
         ActorAction::Continue
     }
 
-    fn schedule_idle_session_probe(
-        &self,
-        ctx: &mut ActorContext<Self>,
-        session_id: String,
-        context: &SessionContext,
-    ) {
-        if let Ok(active_at) = context
-            .extension::<ActivityTracker>()
-            .and_then(|tracker| tracker.track_activity())
-        {
-            ctx.send_with_delay(
-                SessionManagerMessage::ProbeIdleSession {
-                    session_id,
-                    instant: active_at,
-                },
-                self.options.session_timeout,
-            );
-        }
-    }
-
     pub(super) fn handle_probe_idle_session(
         &mut self,
         ctx: &mut ActorContext<Self>,
         session_id: String,
-        instant: Instant,
     ) -> ActorAction {
         let session = self.sessions.get_mut(&session_id);
         if let Some(session) = session
-            && let ServerSessionState::Running { context, driver_id } = &mut session.state
+            && let ServerSessionState::Running {
+                context,
+                driver_id,
+                idle_timer,
+            } = &mut session.state
             && let Ok(tracker) = context.extension::<ActivityTracker>()
-            && tracker.active_at().is_ok_and(|x| x <= instant)
+            && let Ok(active_at) = tracker.active_at()
         {
+            let remaining = self
+                .options
+                .session_timeout
+                .saturating_sub(active_at.elapsed());
+            if !remaining.is_zero() {
+                idle_timer.reset(
+                    ctx,
+                    SessionManagerMessage::ProbeIdleSession { session_id },
+                    remaining,
+                );
+                return ActorAction::Continue;
+            }
             info!("removing idle session {session_id}");
             Self::delete_session(ctx, session_id.clone(), context);
             if let Some(driver_id) = *driver_id {
@@ -347,7 +361,10 @@ impl SessionManagerActor {
             && let Some(session) = self.sessions.get_mut(&session_id)
         {
             LocalSpan::add_property(|| (SpanAttribute::SESSION_ID, session_id.clone()));
-            if let ServerSessionState::Running { context, driver_id } = &mut session.state {
+            if let ServerSessionState::Running {
+                context, driver_id, ..
+            } = &mut session.state
+            {
                 info!("removing session {session_key}:{session_id}");
                 Self::delete_session(ctx, session_id.clone(), context);
                 if let Some(driver_id) = *driver_id {

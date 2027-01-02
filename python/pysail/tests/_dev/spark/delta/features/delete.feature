@@ -403,7 +403,7 @@ Feature: Delta Lake Delete
         """
       Then query plan matches snapshot
 
-    Scenario: EXPLAIN includes json delta log commits when present
+    Scenario: EXPLAIN shares DELETE candidates after an append
       Given statement
         """
         INSERT INTO delta_delete_partitioned
@@ -419,7 +419,7 @@ Feature: Delta Lake Delete
         """
       Then query plan matches snapshot
 
-    Scenario: EXPLAIN includes multiple json delta log commits when present
+    Scenario: EXPLAIN shares DELETE candidates after multiple appends
       Given statement
         """
         INSERT INTO delta_delete_partitioned
@@ -778,3 +778,40 @@ Feature: Delta Lake Delete
         | 1  | A        | 10    |
         | 2  | B        | 20    |
         | 5  | A        | 99    |
+
+  Rule: Candidate discovery with metadata as data
+
+    Scenario: DELETE shares one replay across the DV and CDC branches
+      Given variable location for temporary directory delta_delete_shared_replay
+      Given final statement
+        """
+        DROP TABLE IF EXISTS delta_delete_shared_replay
+        """
+      Given statement template
+        """
+        CREATE TABLE delta_delete_shared_replay (id INT, v INT)
+        USING DELTA LOCATION {{ location.sql }}
+        OPTIONS (metadataAsDataRead 'true')
+        TBLPROPERTIES ('delta.enableDeletionVectors' = 'true', 'delta.enableChangeDataFeed' = 'true')
+        """
+      Given statement
+        """
+        INSERT INTO delta_delete_shared_replay VALUES (1, 10), (2, 20), (3, 30)
+        """
+      When query
+        """
+        EXPLAIN DELETE FROM delta_delete_shared_replay WHERE id = 2
+        """
+      Then query plan matches snapshot
+      Given statement
+        """
+        DELETE FROM delta_delete_shared_replay WHERE id = 2
+        """
+      When query
+        """
+        SELECT * FROM delta_delete_shared_replay ORDER BY id
+        """
+      Then query result ordered
+        | id | v  |
+        | 1  | 10 |
+        | 3  | 30 |

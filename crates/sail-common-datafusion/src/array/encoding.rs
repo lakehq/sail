@@ -4,19 +4,21 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, DictionaryArray, FixedSizeListArray,
-    Int32Array, PrimitiveArray, RunArray, StructArray, UnionArray, downcast_dictionary_array,
-    make_array, new_empty_array,
+    GenericListArray, GenericListViewArray, Int32Array, MapArray, OffsetSizeTrait, PrimitiveArray,
+    RunArray, StructArray, UnionArray, downcast_dictionary_array, make_array, new_empty_array,
+    new_null_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, take};
+use datafusion::arrow::compute::{CastOptions, cast_with_options, take};
 use datafusion::arrow::datatypes::{
-    ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Field, RunEndIndexType,
+    ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Field, FieldRef,
+    RunEndIndexType, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_expr::ColumnarValue;
 
-use crate::array::container_walk::mask_inactive_slots;
+use crate::array::container_walk::{StructMatchMode, mask_inactive_slots};
 use crate::data_type::{can_take_null_indices, unwrap_dictionary_and_ree};
 
 macro_rules! dispatch_dict_key {
@@ -158,23 +160,6 @@ where
     Ok((active_runs, expand))
 }
 
-pub(crate) fn unpack_run_array_typed<K: RunEndIndexType>(array: &ArrayRef) -> Result<ArrayRef>
-where
-    K::Native: Into<i64>,
-{
-    let run_array = array
-        .as_any()
-        .downcast_ref::<RunArray<K>>()
-        .ok_or_else(|| DataFusionError::Internal("Failed to downcast RunArray".to_string()))?;
-    let active_values = run_array.values_slice();
-    if run_array.is_empty() {
-        return Ok(new_empty_array(active_values.data_type()));
-    }
-    let (_, indices) = scan_run_array_runs(run_array, None, true)?;
-    let idx_array = Int32Array::from(indices.unwrap_or_default());
-    Ok(take(active_values.as_ref(), &idx_array, None)?)
-}
-
 pub(crate) fn build_identity_dictionary_typed<K: ArrowDictionaryKeyType>(
     values: ArrayRef,
 ) -> Result<ArrayRef>
@@ -258,17 +243,345 @@ pub(crate) fn build_run_array_for_end_type(
     })
 }
 
-pub(crate) fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
-    if can_take_null_indices(array.data_type()) {
+fn narrow_ree_exceeds_take_len(re_type: &DataType, take_len: usize) -> bool {
+    match re_type {
+        DataType::Int16 => take_len > i16::MAX as usize,
+        DataType::Int32 => take_len > i32::MAX as usize,
+        _ => false,
+    }
+}
+
+fn max_offset_span<O: OffsetSizeTrait + Into<i64>>(offsets: &[O]) -> usize {
+    offsets
+        .windows(2)
+        .filter_map(|w| {
+            let [start, end] = w else {
+                return None;
+            };
+            let s = usize::try_from((*start).into()).ok()?;
+            let e = usize::try_from((*end).into()).ok()?;
+            e.checked_sub(s)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn max_view_size<O: OffsetSizeTrait + Into<i64>>(sizes: &[O]) -> usize {
+    sizes
+        .iter()
+        .filter_map(|&size| usize::try_from(size.into()).ok())
+        .max()
+        .unwrap_or(0)
+}
+
+fn peel_one_encoded_layer(arr: &dyn Array) -> Option<ArrayRef> {
+    match arr.data_type() {
+        DataType::Dictionary(_, _) => downcast_dictionary_array! {
+            arr => Some(Arc::clone(arr.values())),
+            _ => None,
+        },
+        DataType::RunEndEncoded(re, _) => match re.data_type() {
+            DataType::Int16 => arr
+                .as_any()
+                .downcast_ref::<RunArray<arrow::datatypes::Int16Type>>()
+                .map(RunArray::values_slice),
+            DataType::Int32 => arr
+                .as_any()
+                .downcast_ref::<RunArray<arrow::datatypes::Int32Type>>()
+                .map(RunArray::values_slice),
+            DataType::Int64 => arr
+                .as_any()
+                .downcast_ref::<RunArray<arrow::datatypes::Int64Type>>()
+                .map(RunArray::values_slice),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn peel_encoded_layers(array: &dyn Array) -> Option<ArrayRef> {
+    let mut cur = peel_one_encoded_layer(array)?;
+    while let Some(next) = peel_one_encoded_layer(cur.as_ref()) {
+        cur = next;
+    }
+    Some(cur)
+}
+
+fn list_or_map_child_take_len(
+    array: Option<&dyn Array>,
+    take_len: usize,
+) -> (Option<ArrayRef>, usize) {
+    let Some(arr) = array else {
+        return (None, usize::MAX);
+    };
+    match arr.data_type() {
+        DataType::List(_) => {
+            arr.as_any()
+                .downcast_ref::<GenericListArray<i32>>()
+                .map_or((None, usize::MAX), |l| {
+                    let span = max_offset_span(l.offsets().as_ref());
+                    (Some(Arc::clone(l.values())), take_len.saturating_mul(span))
+                })
+        }
+        DataType::LargeList(_) => {
+            arr.as_any()
+                .downcast_ref::<GenericListArray<i64>>()
+                .map_or((None, usize::MAX), |l| {
+                    let span = max_offset_span(l.offsets().as_ref());
+                    (Some(Arc::clone(l.values())), take_len.saturating_mul(span))
+                })
+        }
+        DataType::ListView(_) => arr
+            .as_any()
+            .downcast_ref::<GenericListViewArray<i32>>()
+            .map_or((None, usize::MAX), |l| {
+                let span = max_view_size(l.sizes().as_ref());
+                (Some(Arc::clone(l.values())), take_len.saturating_mul(span))
+            }),
+        DataType::LargeListView(_) => arr
+            .as_any()
+            .downcast_ref::<GenericListViewArray<i64>>()
+            .map_or((None, usize::MAX), |l| {
+                let span = max_view_size(l.sizes().as_ref());
+                (Some(Arc::clone(l.values())), take_len.saturating_mul(span))
+            }),
+        DataType::Map(_, _) => arr.as_map_opt().map_or((None, usize::MAX), |m| {
+            let span = max_offset_span(m.offsets().as_ref());
+            (
+                Some(Arc::new(m.entries().clone()) as ArrayRef),
+                take_len.saturating_mul(span),
+            )
+        }),
+        DataType::FixedSizeList(_, len) if *len >= 0 => arr
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .map_or((None, usize::MAX), |fsl| {
+                let span = usize::try_from(*len).unwrap_or(usize::MAX);
+                (
+                    Some(Arc::clone(fsl.values())),
+                    take_len.saturating_mul(span),
+                )
+            }),
+        _ => (None, usize::MAX),
+    }
+}
+
+fn needs_narrow_ree_for_take(
+    dt: &DataType,
+    array: Option<&dyn Array>,
+    take_len: usize,
+    struct_matching: StructMatchMode,
+) -> bool {
+    if take_len == 0 {
+        return false;
+    }
+    match dt {
+        DataType::RunEndEncoded(re, values) => {
+            if narrow_ree_exceeds_take_len(re.data_type(), take_len) {
+                return true;
+            }
+            let peeled = array.and_then(|a| {
+                matches!(a.data_type(), DataType::RunEndEncoded(_, _))
+                    .then(|| peel_one_encoded_layer(a))
+                    .flatten()
+            });
+            let next_arr = peeled.as_deref().or(array);
+            needs_narrow_ree_for_take(values.data_type(), next_arr, take_len, struct_matching)
+        }
+        DataType::Dictionary(_, values) => {
+            let peeled = array.and_then(|a| {
+                matches!(a.data_type(), DataType::Dictionary(_, _))
+                    .then(|| peel_one_encoded_layer(a))
+                    .flatten()
+            });
+            let next_arr = peeled.as_deref().or(array);
+            needs_narrow_ree_for_take(values, next_arr, take_len, struct_matching)
+        }
+        _ => {
+            let peeled = array.and_then(peel_encoded_layers);
+            let cur = peeled.as_deref().or(array);
+            match dt {
+                DataType::Struct(fields) => {
+                    let s = cur.and_then(AsArray::as_struct_opt);
+                    let use_positional =
+                        s.is_some_and(|s| struct_matching.uses_positional(s.fields(), fields));
+                    fields.iter().enumerate().any(|(i, f)| {
+                        let child = s
+                            .and_then(|s| {
+                                let idx = if use_positional {
+                                    Some(i)
+                                } else {
+                                    struct_matching.find_source_field_index(s.fields(), f.name())
+                                }?;
+                                s.columns().get(idx)
+                            })
+                            .map(ArrayRef::as_ref);
+                        needs_narrow_ree_for_take(f.data_type(), child, take_len, struct_matching)
+                    })
+                }
+                DataType::List(field)
+                | DataType::LargeList(field)
+                | DataType::ListView(field)
+                | DataType::LargeListView(field)
+                | DataType::Map(field, _) => {
+                    let (child_arr, child_take_len) = list_or_map_child_take_len(cur, take_len);
+                    needs_narrow_ree_for_take(
+                        field.data_type(),
+                        child_arr.as_deref(),
+                        child_take_len,
+                        struct_matching,
+                    )
+                }
+                DataType::FixedSizeList(field, len) if *len > 0 => {
+                    let expanded =
+                        usize::try_from(*len).map_or(usize::MAX, |n| take_len.saturating_mul(n));
+                    let child = cur
+                        .and_then(|a| a.as_any().downcast_ref::<FixedSizeListArray>())
+                        .map(|fsl| fsl.values().as_ref());
+                    needs_narrow_ree_for_take(field.data_type(), child, expanded, struct_matching)
+                }
+                DataType::Union(fields, _) => {
+                    let u = cur.and_then(|a| a.as_any().downcast_ref::<UnionArray>());
+                    fields.iter().any(|(type_id, f)| {
+                        let child = u.and_then(|u| match u.data_type() {
+                            DataType::Union(uf, _) if uf.iter().any(|(id, _)| id == type_id) => {
+                                Some(u.child(type_id).as_ref())
+                            }
+                            _ => None,
+                        });
+                        needs_narrow_ree_for_take(f.data_type(), child, take_len, struct_matching)
+                    })
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+pub(crate) fn array_needs_narrow_ree_take_safe(array: &dyn Array, take_len: usize) -> bool {
+    needs_narrow_ree_for_take(
+        array.data_type(),
+        Some(array),
+        take_len,
+        StructMatchMode::Positional,
+    )
+}
+
+pub(crate) fn target_needs_narrow_ree_for_take(
+    target_dt: &DataType,
+    source_array: &dyn Array,
+    take_len: usize,
+    struct_matching: StructMatchMode,
+) -> bool {
+    needs_narrow_ree_for_take(target_dt, Some(source_array), take_len, struct_matching)
+}
+
+fn update_field_for_safe_child(field: &FieldRef, child: &ArrayRef) -> FieldRef {
+    if child.data_type() == field.data_type()
+        && (field.is_nullable() || child.logical_null_count() == 0)
+    {
+        Arc::clone(field)
+    } else {
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_data_type(child.data_type().clone())
+                .with_nullable(field.is_nullable() || child.logical_null_count() > 0),
+        )
+    }
+}
+
+fn make_take_safe_list<O: OffsetSizeTrait + Into<i64>>(
+    array: &ArrayRef,
+    field: &FieldRef,
+    take_len: usize,
+) -> Result<ArrayRef> {
+    let list = array
+        .as_any()
+        .downcast_ref::<GenericListArray<O>>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(format!("Failed to downcast {}ListArray", O::PREFIX))
+        })?;
+    let max_span = max_offset_span(list.offsets().as_ref());
+    let safe_vals = make_take_safe(list.values(), false, take_len.saturating_mul(max_span))?;
+    let nf = update_field_for_safe_child(field, &safe_vals);
+    Ok(Arc::new(GenericListArray::<O>::try_new(
+        nf,
+        list.offsets().clone(),
+        safe_vals,
+        list.nulls().cloned(),
+    )?))
+}
+
+fn make_take_safe_list_view<O: OffsetSizeTrait + Into<i64>>(
+    array: &ArrayRef,
+    field: &FieldRef,
+    take_len: usize,
+) -> Result<ArrayRef> {
+    let lv = array
+        .as_any()
+        .downcast_ref::<GenericListViewArray<O>>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(format!("Failed to downcast {}ListViewArray", O::PREFIX))
+        })?;
+    let max_span = max_view_size(lv.sizes().as_ref());
+    let safe_vals = make_take_safe(lv.values(), false, take_len.saturating_mul(max_span))?;
+    let nf = update_field_for_safe_child(field, &safe_vals);
+    Ok(Arc::new(GenericListViewArray::<O>::try_new(
+        nf,
+        lv.offsets().clone(),
+        lv.sizes().clone(),
+        safe_vals,
+        lv.nulls().cloned(),
+    )?))
+}
+
+pub(crate) fn make_take_safe(
+    array: &ArrayRef,
+    has_null_indices: bool,
+    take_len: usize,
+) -> Result<ArrayRef> {
+    let needs_null_safety = has_null_indices && !can_take_null_indices(array.data_type());
+    let needs_ree_unpack = array_needs_narrow_ree_take_safe(array.as_ref(), take_len);
+    if !needs_null_safety && !needs_ree_unpack {
         return Ok(Arc::clone(array));
     }
     match array.data_type() {
-        DataType::RunEndEncoded(src_re, _) => {
-            let unpacked = dispatch_run_end!(src_re.data_type(), |K| {
-                unpack_run_array_typed::<K>(array)
-            })?;
-            make_take_null_safe(&unpacked)
-        }
+        DataType::RunEndEncoded(src_re, src_v) => dispatch_run_end!(src_re.data_type(), |K| {
+            let run_array = array
+                .as_any()
+                .downcast_ref::<RunArray<K>>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast RunArray".to_string())
+                })?;
+            if run_array.is_empty() {
+                let empty_values = new_empty_array(src_v.data_type());
+                return make_take_safe(&empty_values, has_null_indices, take_len);
+            }
+            let active_values = run_array.values_slice();
+            let safe_values = make_take_safe(
+                &active_values,
+                has_null_indices,
+                run_array.len().max(take_len),
+            )?;
+            let (_, indices) = scan_run_array_runs(run_array, None, true)?;
+            let idx_array = Int32Array::from(indices.unwrap_or_default());
+            Ok(take(safe_values.as_ref(), &idx_array, None)?)
+        }),
+        DataType::Dictionary(k, _) => dispatch_dict_key!(k.as_ref(), |K| {
+            let dict = array
+                .as_any()
+                .downcast_ref::<DictionaryArray<K>>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast DictionaryArray".to_string())
+                })?;
+            let safe_vals = make_take_safe(dict.values(), false, take_len)?;
+            Ok(Arc::new(DictionaryArray::<K>::try_new(
+                dict.keys().clone(),
+                safe_vals,
+            )?))
+        }),
         DataType::Struct(fields) => {
             let s = array.as_struct_opt().ok_or_else(|| {
                 DataFusionError::Internal("Failed to downcast StructArray".to_string())
@@ -282,17 +595,8 @@ pub(crate) fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
                         s.num_columns()
                     ))
                 })?;
-                let safe_c = make_take_null_safe(c)?;
-                let nf = if safe_c.data_type() == f.data_type() {
-                    Arc::clone(f)
-                } else {
-                    Arc::new(
-                        f.as_ref()
-                            .clone()
-                            .with_data_type(safe_c.data_type().clone()),
-                    )
-                };
-                new_fields.push(nf);
+                let safe_c = make_take_safe(c, has_null_indices, take_len)?;
+                new_fields.push(update_field_for_safe_child(f, &safe_c));
                 new_cols.push(safe_c);
             }
             Ok(Arc::new(StructArray::try_new_with_length(
@@ -302,6 +606,30 @@ pub(crate) fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
                 s.len(),
             )?))
         }
+        DataType::List(field) => make_take_safe_list::<i32>(array, field, take_len),
+        DataType::LargeList(field) => make_take_safe_list::<i64>(array, field, take_len),
+        DataType::ListView(field) => make_take_safe_list_view::<i32>(array, field, take_len),
+        DataType::LargeListView(field) => make_take_safe_list_view::<i64>(array, field, take_len),
+        DataType::Map(field, ordered) => {
+            let map = array.as_map_opt().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast MapArray".to_string())
+            })?;
+            let max_span = max_offset_span(map.offsets().as_ref());
+            let entries_ref: ArrayRef = Arc::new(map.entries().clone());
+            let safe_entries_ref =
+                make_take_safe(&entries_ref, false, take_len.saturating_mul(max_span))?;
+            let safe_entries = safe_entries_ref.as_struct_opt().ok_or_else(|| {
+                DataFusionError::Internal("Failed to downcast Map entries StructArray".to_string())
+            })?;
+            let nf = update_field_for_safe_child(field, &safe_entries_ref);
+            Ok(Arc::new(MapArray::try_new(
+                nf,
+                map.offsets().clone(),
+                safe_entries.clone(),
+                map.nulls().cloned(),
+                *ordered,
+            )?))
+        }
         DataType::FixedSizeList(field, len) if *len > 0 => {
             let fsl = array
                 .as_any()
@@ -309,17 +637,9 @@ pub(crate) fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
                 .ok_or_else(|| {
                     DataFusionError::Internal("Failed to downcast FixedSizeListArray".to_string())
                 })?;
-            let safe_vals = make_take_null_safe(fsl.values())?;
-            let nf = if safe_vals.data_type() == field.data_type() {
-                Arc::clone(field)
-            } else {
-                Arc::new(
-                    field
-                        .as_ref()
-                        .clone()
-                        .with_data_type(safe_vals.data_type().clone()),
-                )
-            };
+            let expanded = usize::try_from(*len).map_or(usize::MAX, |n| take_len.saturating_mul(n));
+            let safe_vals = make_take_safe(fsl.values(), has_null_indices, expanded)?;
+            let nf = update_field_for_safe_child(field, &safe_vals);
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 nf,
                 *len,
@@ -332,14 +652,14 @@ pub(crate) fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
             let u = array.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
                 DataFusionError::Internal("Failed to downcast UnionArray".to_string())
             })?;
-            let mut widened = false;
+            let mut widened = !needs_null_safety;
             let mut new_fields = Vec::with_capacity(fields.len());
             let mut new_children = Vec::with_capacity(fields.len());
             for (type_id, f) in fields.iter() {
                 let child = u.child(type_id);
                 if !widened {
                     widened = true;
-                    let safe_child = make_take_null_safe(child)?;
+                    let safe_child = make_take_safe(child, has_null_indices, take_len)?;
                     let nf = Arc::new(
                         f.as_ref()
                             .clone()
@@ -347,6 +667,10 @@ pub(crate) fn make_take_null_safe(array: &ArrayRef) -> Result<ArrayRef> {
                             .with_nullable(true),
                     );
                     new_fields.push((type_id, nf));
+                    new_children.push(safe_child);
+                } else if array_needs_narrow_ree_take_safe(child.as_ref(), take_len) {
+                    let safe_child = make_take_safe(child, false, take_len)?;
+                    new_fields.push((type_id, update_field_for_safe_child(f, &safe_child)));
                     new_children.push(safe_child);
                 } else {
                     new_fields.push((type_id, Arc::clone(f)));
@@ -388,6 +712,77 @@ pub(crate) fn rebuild_dictionary_keys<K: ArrowDictionaryKeyType>(
     }
 }
 
+fn validate_new_null_array(data_type: &DataType, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    match data_type {
+        DataType::RunEndEncoded(r, v) => {
+            let fits = match r.data_type() {
+                DataType::Int16 => i16::try_from(len).is_ok(),
+                DataType::Int32 => i32::try_from(len).is_ok(),
+                DataType::Int64 => i64::try_from(len).is_ok(),
+                _ => false,
+            };
+            if !fits {
+                return Err(ArrowError::CastError(format!(
+                    "RunEndEncoded run end {len} overflows {}",
+                    r.data_type()
+                ))
+                .into());
+            }
+            validate_new_null_array(v.data_type(), 1)
+        }
+        DataType::Union(fields, mode) => {
+            if fields.is_empty() || (*mode == UnionMode::Dense && i32::try_from(len).is_err()) {
+                return Err(ArrowError::CastError(format!(
+                    "Cannot construct null array of length {len} for {data_type}"
+                ))
+                .into());
+            }
+            for (idx, (_, f)) in fields.iter().enumerate() {
+                if idx == 0 || *mode == UnionMode::Sparse {
+                    validate_new_null_array(f.data_type(), len)?;
+                }
+            }
+            Ok(())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .try_for_each(|f| validate_new_null_array(f.data_type(), len)),
+        DataType::FixedSizeList(f, list_len) => {
+            let child_len = usize::try_from(*list_len)
+                .ok()
+                .and_then(|n| n.checked_mul(len))
+                .ok_or_else(|| {
+                    ArrowError::CastError(format!(
+                        "FixedSizeList({list_len}) null array length {len} overflows"
+                    ))
+                })?;
+            validate_new_null_array(f.data_type(), child_len)
+        }
+        DataType::FixedSizeBinary(w) if *w < 0 => Err(ArrowError::CastError(format!(
+            "Cannot construct null array for {data_type}"
+        ))
+        .into()),
+        DataType::Dictionary(k, _) if k.primitive_width().is_none() => {
+            Err(ArrowError::CastError(format!("Unsupported Dictionary key type: {k}")).into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Fallible wrapper around `arrow::array::new_null_array` that checks run-end capacity and
+/// container invariants before delegating, returning an `ArrowError::CastError` instead of
+/// panicking.
+pub fn try_new_null_array(data_type: &DataType, len: usize) -> Result<ArrayRef> {
+    if len == 0 {
+        return Ok(new_empty_array(data_type));
+    }
+    validate_new_null_array(data_type, len)?;
+    Ok(new_null_array(data_type, len))
+}
+
 /// Peels outer `Dictionary` and `RunEndEncoded` wrappers from a `ScalarValue`.
 pub fn unpack_encoded_scalar(scalar: ScalarValue) -> ScalarValue {
     match scalar {
@@ -412,38 +807,46 @@ pub fn unpack_encoded_scalar_ref(mut scalar: &ScalarValue) -> &ScalarValue {
 
 /// Unpacks outer `Dictionary` and `RunEndEncoded` layers on `array` to its underlying leaf
 /// `ArrayRef`, handling nested `Dictionary`/`RunEndEncoded` combinations and `Union` leaves.
+///
+/// Inner encodings are unpacked on the compact dictionary values / active run slice before
+/// expanding outer indices so narrow `Int16` run-end indices never overflow `arrow_select::take`
+/// when the outer logical length exceeds `i16::MAX`.
 pub fn unpack_encoded_array(array: &ArrayRef) -> Result<ArrayRef> {
     let leaf = unwrap_dictionary_and_ree(array.data_type());
     if leaf == array.data_type() {
         return Ok(Arc::clone(array));
     }
-    if matches!(leaf, DataType::Union(_, _)) || !can_take_null_indices(leaf) {
-        return match array.data_type() {
-            DataType::Dictionary(_, _) => downcast_dictionary_array! {
-                array => {
-                    let take_src = if array.keys().null_count() > 0
-                        && !can_take_null_indices(array.values().data_type())
-                    {
-                        make_take_null_safe(array.values())?
-                    } else {
-                        Arc::clone(array.values())
-                    };
-                    unpack_encoded_array(&take(take_src.as_ref(), array.keys(), None)?)
-                }
-                other => Err(DataFusionError::Plan(format!(
-                    "Unsupported Dictionary key type: {other}"
-                ))),
-            },
-            DataType::RunEndEncoded(src_re, _) => {
-                let step = dispatch_run_end!(src_re.data_type(), |K| {
-                    unpack_run_array_typed::<K>(array)
-                })?;
-                unpack_encoded_array(&step)
-            }
-            _ => Ok(Arc::clone(array)),
-        };
+    if array.is_empty() {
+        return Ok(new_empty_array(leaf));
     }
-    Ok(cast(array.as_ref(), leaf)?)
+    match array.data_type() {
+        DataType::Dictionary(_, _) => downcast_dictionary_array! {
+            array => {
+                let values = unpack_encoded_array(array.values())?;
+                let take_src =
+                    make_take_safe(&values, array.keys().null_count() > 0, array.len())?;
+                Ok(take(take_src.as_ref(), array.keys(), None)?)
+            }
+            other => Err(DataFusionError::Plan(format!(
+                "Unsupported Dictionary key type: {other}"
+            ))),
+        },
+        DataType::RunEndEncoded(src_re, _) => dispatch_run_end!(src_re.data_type(), |K| {
+            let run_array = array
+                .as_any()
+                .downcast_ref::<RunArray<K>>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast RunArray".to_string())
+                })?;
+            let active_values = run_array.values_slice();
+            let values = unpack_encoded_array(&active_values)?;
+            let take_src = make_take_safe(&values, false, run_array.len())?;
+            let (_, indices) = scan_run_array_runs(run_array, None, true)?;
+            let idx_array = Int32Array::from(indices.unwrap_or_default());
+            Ok(take(take_src.as_ref(), &idx_array, None)?)
+        }),
+        _ => Ok(Arc::clone(array)),
+    }
 }
 
 /// Unpacks outer `Dictionary` and `RunEndEncoded` layers on a [`ColumnarValue`].
@@ -483,21 +886,10 @@ where
                     let dict_mask = active_dictionary_mask(array, active_mask);
                     let mapped_values =
                         invoke_lifted_array_masked(array.values(), dict_mask.as_ref(), f)?;
-                    let take_src =
-                        if has_null_keys && !can_take_null_indices(mapped_values.data_type()) {
-                            make_take_null_safe(&mapped_values)?
-                        } else {
-                            mapped_values
-                        };
+                    let take_src = make_take_safe(&mapped_values, has_null_keys, array.len())?;
                     Ok(take(take_src.as_ref(), array.keys(), None)?)
                 } else {
-                    let take_src = if has_null_keys
-                        && !can_take_null_indices(array.values().data_type())
-                    {
-                        make_take_null_safe(array.values())?
-                    } else {
-                        Arc::clone(array.values())
-                    };
+                    let take_src = make_take_safe(array.values(), has_null_keys, array.len())?;
                     let unpacked = take(take_src.as_ref(), array.keys(), None)?;
                     invoke_lifted_array_masked(&unpacked, active_mask, f)
                 }
@@ -521,8 +913,9 @@ where
             let (active_runs, expand_indices) = scan_run_array_runs(run_array, active_mask, true)?;
             let mapped_values =
                 invoke_lifted_array_masked(&active_values, active_runs.as_ref(), f)?;
+            let take_src = make_take_safe(&mapped_values, false, run_array.len())?;
             let idx_array = Int32Array::from(expand_indices.unwrap_or_default());
-            Ok(take(mapped_values.as_ref(), &idx_array, None)?)
+            Ok(take(take_src.as_ref(), &idx_array, None)?)
         }),
         _ => {
             if let Some(mask) = active_mask.filter(|m| m.null_count() > 0) {

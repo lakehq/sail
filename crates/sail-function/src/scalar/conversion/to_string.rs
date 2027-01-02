@@ -13,6 +13,8 @@ use datafusion::logical_expr::{
 };
 use datafusion_expr::ScalarFunctionArgs;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
+use sail_common_datafusion::array::encoding::unpack_encoded_array;
+use sail_common_datafusion::data_type::logical_values_nullable;
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
@@ -80,7 +82,7 @@ macro_rules! define_to_string_udf {
                         args.arg_fields.len()
                     );
                 };
-                let nullable = arg.is_nullable();
+                let nullable = arg.is_nullable() || logical_values_nullable(arg.data_type());
                 Ok(Arc::new(Field::new(self.name(), $return_type, nullable)))
             }
 
@@ -146,59 +148,98 @@ define_to_string_udf!(
 // SPDX-SnippetComment: Credit: https://github.com/apache/arrow-rs/blob/9322547590ab32efeff8c0486e4a3a2cb5887a26/arrow-cast/src/cast/string.rs#L21-L63
 
 fn value_to_string<O: OffsetSizeTrait>(
-    array: &dyn Array,
+    array: &ArrayRef,
     options: &FormatOptions<'_>,
     field: &Field,
 ) -> Result<ArrayRef> {
     if let Some(interval) = spark_interval_metadata(field)? {
-        return interval_value_to_string::<O>(array, interval);
+        let unpacked = unpack_encoded_array(array)?;
+        return interval_value_to_string::<O>(unpacked.as_ref(), interval);
     }
-    let mut builder = GenericStringBuilder::<O>::new();
     let field_options = options.clone().with_field(Some(field));
-    let formatter = ArrayFormatter::try_new(array, &field_options)?;
-    let nulls = array.nulls();
+    format_to_generic_string::<O>(array.as_ref(), &field_options, false)
+}
+
+fn value_to_string_view(
+    array: &ArrayRef,
+    options: &FormatOptions<'_>,
+    field: &Field,
+) -> Result<ArrayRef> {
+    if let Some(interval) = spark_interval_metadata(field)? {
+        let unpacked = unpack_encoded_array(array)?;
+        return interval_value_to_string_view(unpacked.as_ref(), interval);
+    }
+    let field_options = options.clone().with_field(Some(field));
+    format_to_string_view(array.as_ref(), &field_options, false)
+}
+
+fn format_to_generic_string<O: OffsetSizeTrait>(
+    array: &dyn Array,
+    options: &FormatOptions<'_>,
+    is_try: bool,
+) -> Result<ArrayRef> {
+    let mut builder = GenericStringBuilder::<O>::new();
+    let formatter = ArrayFormatter::try_new(array, options)?;
+    let nulls = array.logical_nulls();
+    let mut buf = String::new();
     for i in 0..array.len() {
-        match nulls.map(|x| x.is_null(i)).unwrap_or_default() {
-            true => builder.append_null(),
-            false => {
-                formatter.value(i).write(&mut builder)?;
-                // tell the builder the row is finished
-                builder.append_value("");
+        if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            builder.append_null();
+        } else if is_try {
+            buf.clear();
+            match formatter.value(i).write(&mut buf) {
+                Ok(()) => builder.append_value(&buf),
+                Err(_) => builder.append_null(),
             }
+        } else {
+            formatter.value(i).write(&mut builder)?;
+            // tell the builder the row is finished
+            builder.append_value("");
         }
     }
     Ok(Arc::new(builder.finish()))
 }
 
-fn value_to_string_view(
+fn format_to_string_view(
     array: &dyn Array,
     options: &FormatOptions<'_>,
-    field: &Field,
+    is_try: bool,
 ) -> Result<ArrayRef> {
-    if let Some(interval) = spark_interval_metadata(field)? {
-        return interval_value_to_string_view(array, interval);
-    }
     let mut builder = StringViewBuilder::with_capacity(array.len());
-    let field_options = options.clone().with_field(Some(field));
-    let formatter = ArrayFormatter::try_new(array, &field_options)?;
-    let nulls = array.nulls();
+    let formatter = ArrayFormatter::try_new(array, options)?;
+    let nulls = array.logical_nulls();
     // buffer to avoid reallocating on each value
     // TODO: replace with write to builder after https://github.com/apache/arrow-rs/issues/6373
     let mut buffer = String::new();
     for i in 0..array.len() {
-        match nulls.map(|x| x.is_null(i)).unwrap_or_default() {
-            true => builder.append_null(),
-            false => {
-                // write to buffer first and then copy into target array
-                buffer.clear();
-                formatter.value(i).write(&mut buffer)?;
-                builder.append_value(&buffer)
+        if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            builder.append_null();
+        } else {
+            // write to buffer first and then copy into target array
+            buffer.clear();
+            match formatter.value(i).write(&mut buffer) {
+                Ok(()) => builder.append_value(&buffer),
+                Err(_) if is_try => builder.append_null(),
+                Err(e) => return Err(e.into()),
             }
         }
     }
     Ok(Arc::new(builder.finish()))
 }
 // SPDX-SnippetEnd
+
+pub(crate) fn format_array_to_string(
+    array: &dyn Array,
+    target_type: &DataType,
+    options: &FormatOptions<'_>,
+    is_try: bool,
+) -> Result<ArrayRef> {
+    match target_type {
+        DataType::LargeUtf8 => format_to_generic_string::<i64>(array, options, is_try),
+        DataType::Utf8View => format_to_string_view(array, options, is_try),
+        _ => format_to_generic_string::<i32>(array, options, is_try),
+    }
+}
 
 fn spark_interval_metadata(field: &Field) -> Result<Option<SparkIntervalMetadata>> {
     field

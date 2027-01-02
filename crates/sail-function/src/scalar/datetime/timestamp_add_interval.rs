@@ -2,10 +2,6 @@
 
 use std::sync::Arc;
 
-use chrono::{
-    DateTime, FixedOffset, MappedLocalTime, Months, NaiveDateTime, Offset, TimeDelta, TimeZone, Utc,
-};
-use chrono_tz::{GapInfo, Tz};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{
     DataType, DurationMicrosecondType, Field, FieldRef, IntervalMonthDayNanoType, IntervalUnit,
@@ -15,9 +11,8 @@ use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, inte
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use sail_common::utils::datetime::MICROS_PER_DAY;
-
-use crate::scalar::datetime::convert_tz::{CastZone, parse_cast_zone};
+use sail_common::datetime::calendar::{IntervalDelta, MICROS_PER_DAY};
+use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 
 /// Spark's addition of an interval to a TIMESTAMP, which adds the months and then the days of the
 /// interval to the wall-clock time in the session time zone, and then adds the rest of the
@@ -133,12 +128,22 @@ impl ScalarUDFImpl for TimestampAddInterval {
         let timestamps = timestamps.as_primitive::<TimestampMicrosecondType>();
         let intervals = interval.to_array(rows)?;
         let parts = interval_parts(&intervals)?;
+        let (mut utc_span, mut local_span) = (None, None);
         let result = timestamps
             .iter()
             .zip(parts)
             .map(|(value, parts)| match (value, parts) {
                 (Some(value), Some((months, days, micros))) => {
-                    let result = apply_interval(value, months, days, micros, negate, &zone);
+                    let result = apply_interval(
+                        value,
+                        months,
+                        days,
+                        micros,
+                        negate,
+                        &zone,
+                        &mut utc_span,
+                        &mut local_span,
+                    );
                     if self.null_on_error {
                         Ok(result.ok())
                     } else {
@@ -166,7 +171,9 @@ fn apply_interval(
     days: i32,
     micros: i64,
     negate: bool,
-    zone: &Zone,
+    zone: &SparkTimeZone,
+    utc_span: &mut Option<UtcSpan>,
+    local_span: &mut Option<LocalSafeSpan>,
 ) -> Result<i64> {
     if negate {
         add_interval(
@@ -175,9 +182,11 @@ fn apply_interval(
             days.checked_neg().ok_or_else(overflow)?,
             micros.checked_neg().ok_or_else(overflow)?,
             zone,
+            utc_span,
+            local_span,
         )
     } else {
-        add_interval(value, months, days, micros, zone)
+        add_interval(value, months, days, micros, zone, utc_span, local_span)
     }
 }
 
@@ -223,139 +232,30 @@ fn interval_parts(intervals: &ArrayRef) -> Result<Vec<Option<(i32, i32, i64)>>> 
     Ok(parts)
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Zone {
-    Named(Tz),
-    Fixed(FixedOffset),
-}
-
-/// Parses the session time zone like a cast does, including Spark's short zone IDs.
-fn parse_zone(zone: &str) -> Result<Zone> {
-    match parse_cast_zone(zone)? {
-        CastZone::Named(tz) => Ok(Zone::Named(tz)),
-        CastZone::Fixed(micros) => i32::try_from(micros / 1_000_000)
-            .ok()
-            .and_then(FixedOffset::east_opt)
-            .map(Zone::Fixed)
-            .ok_or_else(|| {
-                exec_datafusion_err!("[INVALID_TIMEZONE] The timezone: {zone:?} is invalid.")
-            }),
-    }
+fn parse_zone(zone: &str) -> Result<SparkTimeZone> {
+    SparkTimeZone::parse(zone)
+        .map_err(|_| exec_datafusion_err!("[INVALID_TIMEZONE] The timezone: {zone:?} is invalid."))
 }
 
 /// Adds the months and days to the wall-clock time of `micros` in `zone` like
 /// `java.time.ZonedDateTime#plusMonths` and `#plusDays`, and then adds `rest` microseconds.
-fn add_interval(micros: i64, months: i32, days: i32, rest: i64, zone: &Zone) -> Result<i64> {
-    let calendar = if months == 0 && days == 0 {
-        micros
-    } else {
-        match zone {
-            // A fixed offset has no DST changes, so only the calendar arithmetic depends on it.
-            Zone::Fixed(offset) => add_calendar(micros, months, days, offset)?,
-            Zone::Named(tz) => add_calendar(micros, months, days, tz)?,
-        }
-    };
-    calendar.checked_add(rest).ok_or_else(overflow)
-}
-
-fn add_calendar<T>(micros: i64, months: i32, days: i32, tz: &T) -> Result<i64>
-where
-    T: TimeZone + ResolveLocal,
-{
-    match add_wall_clock(micros, months, days, tz)? {
-        Some(value) => Ok(value),
-        // Chrono cannot represent every Spark timestamp, so days beyond its range are 24 hours.
-        None if months == 0 => i64::from(days)
-            .checked_mul(MICROS_PER_DAY)
-            .and_then(|days| micros.checked_add(days))
-            .ok_or_else(overflow),
-        None => exec_err!("TIMESTAMP out of range for interval arithmetic: {micros}"),
-    }
-}
-
-/// Adds the months and days to the wall-clock time, or returns `None` beyond the range of chrono.
-fn add_wall_clock<T>(micros: i64, months: i32, days: i32, tz: &T) -> Result<Option<i64>>
-where
-    T: TimeZone + ResolveLocal,
-{
-    let Some(start) = DateTime::<Utc>::from_timestamp_micros(micros) else {
-        return Ok(None);
-    };
-    let mut offset = start.with_timezone(tz).offset().fix();
-    let Some(mut local) = start.naive_utc().checked_add_offset(offset) else {
-        return Ok(None);
-    };
-    if months != 0 {
-        let shifted = if months > 0 {
-            local.checked_add_months(Months::new(months.unsigned_abs()))
-        } else {
-            local.checked_sub_months(Months::new(months.unsigned_abs()))
-        };
-        let Some(resolved) = shifted.and_then(|shifted| tz.resolve(shifted, offset)) else {
-            return Ok(None);
-        };
-        (local, offset) = resolved;
-    }
-    if days != 0 {
-        let Some(resolved) = TimeDelta::try_days(i64::from(days))
-            .and_then(|days| local.checked_add_signed(days))
-            .and_then(|shifted| tz.resolve(shifted, offset))
-        else {
-            return Ok(None);
-        };
-        (local, offset) = resolved;
-    }
-    Ok(local
-        .checked_sub_offset(offset)
-        .map(|utc| utc.and_utc().timestamp_micros()))
-}
-
-/// Resolves a wall-clock time to the time and offset of `java.time.ZonedDateTime#ofLocal`, which
-/// keeps the preferred offset in a DST overlap if it is valid, or takes the earlier offset, and
-/// moves a time in a DST gap forward by the length of the gap. Returns `None` beyond the range of
-/// chrono.
-trait ResolveLocal {
-    fn resolve(
-        &self,
-        local: NaiveDateTime,
-        preferred: FixedOffset,
-    ) -> Option<(NaiveDateTime, FixedOffset)>;
-}
-
-impl ResolveLocal for FixedOffset {
-    fn resolve(
-        &self,
-        local: NaiveDateTime,
-        _preferred: FixedOffset,
-    ) -> Option<(NaiveDateTime, FixedOffset)> {
-        Some((local, *self))
-    }
-}
-
-impl ResolveLocal for Tz {
-    fn resolve(
-        &self,
-        local: NaiveDateTime,
-        preferred: FixedOffset,
-    ) -> Option<(NaiveDateTime, FixedOffset)> {
-        match local.and_local_timezone(*self) {
-            MappedLocalTime::Single(value) => Some((local, value.offset().fix())),
-            MappedLocalTime::Ambiguous(earlier, later) => {
-                if later.offset().fix() == preferred {
-                    Some((local, preferred))
-                } else {
-                    Some((local, earlier.offset().fix()))
-                }
-            }
-            // Chrono also finds no time beyond its range, which is not in a gap.
-            MappedLocalTime::None => {
-                let gap = GapInfo::new(&local, self)?;
-                let (start, _) = gap.begin?;
-                let value = gap.end?.checked_add_signed(local - start)?;
-                Some((value.naive_local(), value.offset().fix()))
-            }
-        }
-    }
+fn add_interval(
+    micros: i64,
+    months: i32,
+    days: i32,
+    rest: i64,
+    zone: &SparkTimeZone,
+    utc_span: &mut Option<UtcSpan>,
+    local_span: &mut Option<LocalSafeSpan>,
+) -> Result<i64> {
+    zone.add_interval_delta_with_spans(
+        micros,
+        TimeUnit::Microsecond,
+        IntervalDelta::new(i64::from(months), i64::from(days), i128::from(rest) * 1_000),
+        utc_span,
+        local_span,
+    )
+    .ok_or_else(overflow)
 }
 
 #[cfg(test)]
@@ -367,7 +267,17 @@ mod tests {
     const LA: &str = "America/Los_Angeles";
 
     fn add(micros: i64, months: i32, days: i32, rest: i64, zone: &str) -> Result<i64> {
-        add_interval(micros, months, days, rest, &parse_zone(zone)?)
+        let mut utc_span = None;
+        let mut local_span = None;
+        add_interval(
+            micros,
+            months,
+            days,
+            rest,
+            &parse_zone(zone)?,
+            &mut utc_span,
+            &mut local_span,
+        )
     }
 
     #[test]
@@ -420,27 +330,29 @@ mod tests {
     }
 
     #[test]
-    fn test_short_zone_id() -> Result<()> {
+    fn test_short_and_systemv_zone_ids() -> Result<()> {
         // Spark's short ID PST is America/Los_Angeles.
         assert_eq!(
             add(1_604_133_000_000_000, 0, 1, 0, "PST")?,
             add(1_604_133_000_000_000, 0, 1, 0, LA)?
+        );
+        // SystemV/EST5EDT springs forward on last Sunday of April (2024-04-28 02:00 EST -> 03:00 EDT):
+        // 2024-04-28 01:30 EST (06:30Z) + 1 day = 2024-04-29 01:30 EDT (05:30Z) = +23h.
+        assert_eq!(
+            add(1_714_285_800_000_000, 0, 1, 0, "SystemV/EST5EDT")?,
+            1_714_368_600_000_000
         );
         Ok(())
     }
 
     #[test]
     fn test_days_beyond_chrono_range() -> Result<()> {
-        // Chrono cannot represent the year 270000, so days are 24 hours and months fail.
         let micros = 8_458_000_000_000_000_000;
         assert_eq!(add(micros, 0, 1, 0, LA)?, micros + 86_400_000_000);
-        assert!(add(micros, 1, 0, 0, LA).is_err());
-        // The wall-clock time of the last instant of chrono in Shanghai, and the day after the
-        // last instant of chrono in Los Angeles, are beyond its range too.
+        assert!(add(micros, 1, 0, 0, LA).is_ok());
         let max = 8_210_266_873_199_999_999;
         assert_eq!(add(max, 0, 1, 0, "Asia/Shanghai")?, max + 86_400_000_000);
         assert_eq!(add(max, 0, 1, 0, LA)?, max + 86_400_000_000);
-        // The wall-clock time a day later is in range, but its instant is not.
         let late = 8_210_266_804_799_999_999;
         assert_eq!(add(late, 0, 1, 0, LA)?, late + 86_400_000_000);
         let early = -8_334_601_156_800_000_000;

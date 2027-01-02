@@ -862,6 +862,7 @@ def test_crc_previous_version_with_matching_header_cannot_decide_scan_results(sp
         reader = spark.read.format("delta").option("metadataAsDataRead", "true")
         latest = reader.load(str(path))
         assert latest.count() == 3
+        assert [row.id for row in latest.orderBy("id").collect()] == [1, 2, 3]
         assert latest.filter("p = 2").count() == 1
         assert latest.groupBy("p").count().orderBy("p").collect() == [Row(p=1, count=2), Row(p=2, count=1)]
         historical = reader.option("versionAsOf", 1).load(str(path))
@@ -872,6 +873,31 @@ def test_crc_previous_version_with_matching_header_cannot_decide_scan_results(sp
         assert [row.id for row in historical.orderBy("id").collect()] == [1, 2]
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("operation", ["optimize", "purge"])
+def test_crc_previous_version_cannot_skip_maintenance(spark, tmp_path: Path, operation: str) -> None:
+    purge = operation == "purge"
+    setup = tmp_path / "setup"
+    path = tmp_path / "cold"
+    spark.range(10, numPartitions=1).write.format("delta").option("delta.enableDeletionVectors", "true").save(
+        str(setup)
+    )
+    if purge:
+        spark.sql(f"DELETE FROM delta.`{escape_sql_identifier(str(setup))}` WHERE id = 0").collect()
+    else:
+        spark.range(10, 15, numPartitions=1).write.format("delta").mode("append").save(str(setup))
+    shutil.copytree(setup, path)
+    shutil.copyfile(_crc_path(path, 0), _crc_path(path, 1))
+    table = f"delta.`{escape_sql_identifier(str(path))}`"
+    command = f"REORG TABLE {table} APPLY (PURGE)" if purge else f"OPTIMIZE {table}"
+    metrics = spark.sql(command).first().metrics
+    assert metrics.numFilesRemoved == (1 if purge else 2)
+    [add] = _active_adds_at_version(path, 2)
+    assert add.get("deletionVector") is None
+    assert [row.id for row in spark.read.format("delta").load(str(path)).orderBy("id").collect()] == list(
+        range(1, 10) if purge else range(15)
+    )
 
 
 def test_crc_dv_append_preserves_transaction_history_when_previous_crc_omits_it(spark, tmp_path: Path) -> None:

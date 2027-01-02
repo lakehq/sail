@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::percent_decode_str;
-use reqwest::header::{ACCEPT, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderName, HeaderValue, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
 use sail_catalog::credentials::CatalogCredentials;
 use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::openapi::{
-    PreparedErrorResponse, REDACTED, SensitiveSecret, collect_request_secrets, extend_raw_secrets,
-    extend_url_secrets, finalize_secrets, is_sensitive_query_param, non_empty_json_str,
-    prepare_error_response, read_error_body, sanitize_reqwest_error, sanitize_url,
-    scrub_text_with_secrets, truncate_error_message,
+    PreparedErrorResponse, REDACTED, SensitiveSecret, can_safely_scrub_header,
+    can_safely_scrub_raw_secret, collect_request_secrets, extend_raw_secrets, extend_url_secrets,
+    finalize_secrets, is_sensitive_query_param, non_empty_json_str, prepare_error_response,
+    read_error_body, sanitize_reqwest_error, sanitize_url, scrub_text_with_secrets,
+    truncate_error_message,
 };
 use sail_common::utils::http::SAIL_USER_AGENT;
 use secrecy::{ExposeSecret, SecretString};
@@ -22,6 +24,8 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use url::Url;
+
+use crate::provider::validate_custom_headers;
 
 const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -41,10 +45,23 @@ pub struct OAuthOptions {
     pub scope: Option<String>,
     pub audience: Option<String>,
     pub resource: Option<String>,
+    pub headers: BTreeMap<String, SecretString>,
 }
 
 impl Debug for OAuthOptions {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        struct RedactedHeaderMap<'a>(&'a BTreeMap<String, SecretString>);
+
+        impl Debug for RedactedHeaderMap<'_> {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                let mut map = f.debug_map();
+                for key in self.0.keys() {
+                    map.entry(key, &REDACTED);
+                }
+                map.finish()
+            }
+        }
+
         f.debug_struct("OAuthOptions")
             .field("token_url", &sanitize_url(&self.token_url))
             .field("client_id", &self.client_id)
@@ -52,8 +69,22 @@ impl Debug for OAuthOptions {
             .field("scope", &self.scope)
             .field("audience", &self.audience)
             .field("resource", &self.resource)
+            .field("headers", &RedactedHeaderMap(&self.headers))
             .finish()
     }
+}
+
+/// Returns whether two HTTP(S) URIs share the same origin (scheme, host, and effective port).
+pub fn same_http_origin(first: &str, second: &str) -> bool {
+    let Ok(first) = Url::parse(first.trim()) else {
+        return false;
+    };
+    let Ok(second) = Url::parse(second.trim()) else {
+        return false;
+    };
+    matches!(first.scheme(), "http" | "https")
+        && matches!(second.scheme(), "http" | "https")
+        && first.origin() == second.origin()
 }
 
 /// Resolves the OAuth 2.0 token endpoint URI for an Iceberg REST catalog.
@@ -243,6 +274,7 @@ struct OAuthTokenResponse {
 /// 2.0 client credentials grant flow.
 pub struct OAuthCatalogCredentials {
     options: OAuthOptions,
+    headers: Vec<(HeaderName, HeaderValue)>,
     client: Client,
     cache: TokenCache,
 }
@@ -279,6 +311,7 @@ impl OAuthCatalogCredentials {
                 "Iceberg REST catalog option 'oauth_client_secret' must not be empty".to_string(),
             ));
         }
+        let headers = validate_custom_headers(&options.headers)?;
         let client = Client::builder()
             .connect_timeout(OAUTH_CONNECT_TIMEOUT)
             .timeout(OAUTH_REQUEST_TIMEOUT)
@@ -293,6 +326,7 @@ impl OAuthCatalogCredentials {
                 token_url: parsed.into(),
                 ..options
             },
+            headers,
             client,
             cache: TokenCache::default(),
         })
@@ -300,7 +334,14 @@ impl OAuthCatalogCredentials {
 
     async fn fetch_token(&self) -> Result<(String, Option<Instant>), TokenFetchError> {
         let secret = self.options.client_secret.expose_secret();
-        let secrets = [secret];
+        let secrets = std::iter::once(secret)
+            .chain(
+                self.options
+                    .headers
+                    .values()
+                    .map(|value| value.expose_secret()),
+            )
+            .collect::<Vec<_>>();
         let mut params = vec![("grant_type", "client_credentials")];
         if let Some(client_id) = self.options.client_id.as_deref() {
             params.push(("client_id", client_id));
@@ -335,11 +376,15 @@ impl OAuthCatalogCredentials {
         }
 
         let started_at = Instant::now();
-        let request = self
+        let mut request_builder = self
             .client
             .request(Method::POST, &self.options.token_url)
             .header(ACCEPT, HeaderValue::from_static(CONTENT_TYPE_JSON))
-            .header(USER_AGENT, HeaderValue::from_static(SAIL_USER_AGENT))
+            .header(USER_AGENT, HeaderValue::from_static(SAIL_USER_AGENT));
+        for (name, value) in &self.headers {
+            request_builder = request_builder.header(name, value);
+        }
+        let request = request_builder
             .form(&params)
             .build()
             .map_err(|e| token_request_error(e, &self.options.token_url, &secrets, &[]))?;
@@ -353,6 +398,7 @@ impl OAuthCatalogCredentials {
             &self.options.token_url,
             &secrets,
             &request_secrets,
+            &self.headers,
         )
         .await?;
 
@@ -422,27 +468,6 @@ fn form_urlencoded_decode(raw: &str) -> String {
 
 fn can_safely_scrub_candidate(value: &str) -> bool {
     value.is_empty() || SensitiveSecret::standalone(value).is_some()
-}
-
-fn can_safely_scrub_raw_and_decoded(raw: &str) -> bool {
-    if !can_safely_scrub_candidate(raw) {
-        return false;
-    }
-    if let Ok(decoded) = percent_decode_str(raw).decode_utf8() {
-        if !can_safely_scrub_candidate(decoded.as_ref()) {
-            return false;
-        }
-        if !can_safely_scrub_candidate(decoded.trim()) {
-            return false;
-        }
-    }
-    true
-}
-
-fn can_safely_scrub_raw_secret(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    can_safely_scrub_raw_and_decoded(raw)
-        && (trimmed == raw || can_safely_scrub_raw_and_decoded(trimmed))
 }
 
 fn can_safely_scrub_url_secrets(endpoint: &str) -> bool {
@@ -591,6 +616,7 @@ async fn parse_token_response(
     endpoint_url: &str,
     raw_secrets: &[&str],
     request_secrets: &[SensitiveSecret],
+    headers: &[(HeaderName, HeaderValue)],
 ) -> Result<OAuthTokenResponse, TokenFetchError> {
     let status = response.status();
     let response_url = response.url().as_str().to_string();
@@ -598,7 +624,12 @@ async fn parse_token_response(
     if !status.is_success() {
         // The shared scrubber skips short standalone secrets. In that case no
         // server-supplied text is safe to include, even the OAuth error code.
-        let summary = if can_safely_scrub_oauth_secrets(&endpoints, raw_secrets) {
+        let summary = if can_safely_scrub_oauth_secrets(&endpoints, raw_secrets)
+            && headers.iter().all(|(name, value)| {
+                value
+                    .to_str()
+                    .is_ok_and(|value| can_safely_scrub_header(name.as_str(), value))
+            }) {
             let body = read_error_body(response).await;
             let secrets = collect_oauth_secrets(&endpoints, raw_secrets, request_secrets);
             let prepared = prepare_error_response(&body, false, &secrets);
@@ -693,6 +724,7 @@ mod tests {
             scope: None,
             audience: None,
             resource: None,
+            headers: BTreeMap::new(),
         }
     }
 
@@ -767,10 +799,15 @@ mod tests {
             scope: Some("catalog".to_string()),
             audience: None,
             resource: None,
+            headers: BTreeMap::from([(
+                "X-Api-Key".to_string(),
+                SecretString::from("header-secret-999".to_string()),
+            )]),
         };
         let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
         let output = format!("{credentials:?}");
         assert!(!output.contains("my-super-secret"), "{output}");
+        assert!(!output.contains("header-secret-999"), "{output}");
         assert!(!output.contains("urlpass"), "{output}");
         assert!(!output.contains("querysecret"), "{output}");
         assert!(output.contains("my-client"), "{output}");
@@ -1196,6 +1233,7 @@ mod tests {
             scope: Some("session:role:DATA_ENGINEER".to_string()),
             audience: None,
             resource: None,
+            headers: BTreeMap::new(),
         };
         let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
         let debug = format!("{credentials:?}");
@@ -1213,6 +1251,7 @@ mod tests {
             scope: None,
             audience: None,
             resource: None,
+            headers: BTreeMap::new(),
         });
         assert!(matches!(blank_id, Err(CatalogError::InvalidArgument(_))));
     }
@@ -1255,6 +1294,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redacts_custom_headers_in_token_errors() {
+        let server = MockServer::start().await;
+        for (name, value, echoed) in [
+            ("X-Api-Key", "Q9x", "Q9x"),
+            ("X-Auth", "private-header-value", "private-header-value"),
+            ("Cookie", "other=longer; session=Q9x", "Q9x"),
+            ("X-Auth", "Basic dXNlcjpROXg=", "Q9x"),
+            ("X-Auth", "Digest nonce=Q9x", "Q9x"),
+            ("X-Auth", "Bearer %2551%2539%2578", "Q9x"),
+            ("X-Auth", r#"Digest nonce="Q\9x""#, "Q9x"),
+        ] {
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::header(name, value))
+                .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": "invalid_client",
+                    "error_description": format!("Rejected {echoed}")
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut options = test_options(server.uri());
+            options
+                .headers
+                .insert(name.into(), SecretString::from(value.to_string()));
+            let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
+            let err = credentials.retrieve().await.unwrap_err();
+            assert!(matches!(err, CatalogError::InvalidArgument(_)));
+            let msg = err.to_string();
+            assert!(!msg.contains(echoed));
+            assert!(msg.contains("400"));
+            assert_eq!(msg.contains("Rejected"), echoed == "private-header-value");
+        }
+    }
+
+    #[tokio::test]
     async fn omits_error_details_for_unscrubbable_short_secret_variants() {
         let server = MockServer::start().await;
 
@@ -1263,6 +1337,7 @@ mod tests {
             ("/padded-short", " Q9x ", "Q9x"),
             ("/encoded-short", "%51%39%78", "Q9x"),
             ("/encoded-padded-short", "%20Q9x%20", "Q9x"),
+            ("/nested-encoding", "%2551%2539%2578", "Q9x"),
         ] {
             let echoed_owned = echoed.to_string();
             Mock::given(method("POST"))
@@ -1444,5 +1519,52 @@ mod tests {
         let past_jwt = format!("{header}.{past_payload}.sig");
         let past_expiry = jwt_expiry(&past_jwt).unwrap();
         assert!(past_expiry <= Instant::now());
+    }
+
+    #[tokio::test]
+    async fn sends_custom_headers_and_redacts_sensitive_header_values_in_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/tokens"))
+            .and(header("polaris-realm", "REALM_B"))
+            .and(header("x-api-key", "secret-key-9999"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "invalid_client",
+                "error_description": "rejected key secret-key-9999"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut options = test_options(format!("{}/v1/oauth/tokens", server.uri()));
+        options.headers = BTreeMap::from([
+            (
+                "Polaris-Realm".to_string(),
+                SecretString::from("REALM_B".to_string()),
+            ),
+            (
+                "X-Api-Key".to_string(),
+                SecretString::from("secret-key-9999".to_string()),
+            ),
+        ]);
+        let credentials = OAuthCatalogCredentials::try_new(options).unwrap();
+        let err = credentials.retrieve().await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CatalogError::Unauthorized(msg)
+                    if msg.contains(REDACTED) && !msg.contains("secret-key-9999")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        assert!(same_http_origin(
+            "https://polaris.example.com/api/catalog",
+            "https://polaris.example.com:443/api/catalog/v1/oauth/tokens"
+        ));
+        assert!(!same_http_origin(
+            "https://polaris.example.com/api/catalog",
+            "https://auth.example.com/oauth2/token"
+        ));
     }
 }

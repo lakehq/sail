@@ -114,7 +114,7 @@ pub fn align_row_level_value(
     target_type: &DataType,
     case_sensitive: bool,
     alignment: StructFieldAlignment,
-    session_timezone_label: &str,
+    session_timezone: &str,
 ) -> Result<Expr> {
     let (aligned, _) = align_row_level_value_inner(
         value,
@@ -122,7 +122,7 @@ pub fn align_row_level_value(
         target_type,
         case_sensitive,
         alignment,
-        session_timezone_label,
+        session_timezone,
     )?;
     Ok(aligned)
 }
@@ -134,7 +134,7 @@ fn align_row_level_value_inner(
     target_type: &DataType,
     case_sensitive: bool,
     alignment: StructFieldAlignment,
-    session_timezone_label: &str,
+    session_timezone: &str,
 ) -> Result<(Expr, bool)> {
     let expand_null = alignment.expands_null_for(target_type);
     if source_type == target_type
@@ -159,26 +159,36 @@ fn align_row_level_value_inner(
         (DataType::Map(source, _), DataType::Map(target, _)) => {
             match (source.data_type(), target.data_type()) {
                 (DataType::Struct(source), DataType::Struct(target))
-                    if source.len() == 2 && target.len() == 2 =>
+                    if let ([src_key, src_val], [dst_key, dst_val]) =
+                        (source.as_ref(), target.as_ref()) =>
                 {
-                    // Map keys cannot evolve. Align source struct keys to
-                    // the existing key type before converting map values.
-                    if evolving
-                        && source[0].data_type().is_nested()
-                        && source[0].data_type() != target[0].data_type()
+                    // Map keys cannot evolve. Align nested map keys (including
+                    // case-insensitive struct field renames and temporal casts)
+                    // to the target key type before converting map values.
+                    if src_key.data_type().is_nested() && src_key.data_type() != dst_key.data_type()
                     {
                         let key = "__sail_key".to_string();
                         let variable = Expr::LambdaVariable(LambdaVariable::new(
                             key.clone(),
-                            Some(Arc::clone(&source[0])),
+                            Some(Arc::clone(src_key)),
                         ));
+                        let key_alignment = match alignment {
+                            StructFieldAlignment::Exact => StructFieldAlignment::Exact,
+                            StructFieldAlignment::FillMissingWithNull => {
+                                StructFieldAlignment::FillMissingWithNull
+                            }
+                            StructFieldAlignment::Evolve
+                            | StructFieldAlignment::PreserveTarget { .. } => {
+                                StructFieldAlignment::Evolve
+                            }
+                        };
                         let body = align_row_level_value(
                             variable,
-                            source[0].data_type(),
-                            target[0].data_type(),
+                            src_key.data_type(),
+                            dst_key.data_type(),
                             case_sensitive,
-                            StructFieldAlignment::Evolve,
-                            session_timezone_label,
+                            key_alignment,
+                            session_timezone,
                         )?;
                         let params = vec![key, "__sail_value".to_string()];
                         value = Expr::HigherOrderFunction(HigherOrderFunction::new(
@@ -186,7 +196,7 @@ fn align_row_level_value_inner(
                             vec![value, Expr::Lambda(Lambda::new(params, body))],
                         ));
                     }
-                    Some((&source[1], &target[1], true))
+                    Some((src_val, dst_val, true))
                 }
                 _ => None,
             }
@@ -212,7 +222,7 @@ fn align_row_level_value_inner(
             } else {
                 StructFieldAlignment::FillMissingWithNull
             },
-            session_timezone_label,
+            session_timezone,
         )?;
         let (function, params) = if is_map {
             (
@@ -241,7 +251,7 @@ fn align_row_level_value_inner(
             (source_type, target_type)
         {
             return Ok((
-                session_wall_clock(value, target_type, session_timezone_label),
+                session_wall_clock(value, target_type, session_timezone),
                 false,
             ));
         }
@@ -289,7 +299,7 @@ fn align_row_level_value_inner(
                 target_field.data_type(),
                 case_sensitive,
                 child_alignment,
-                session_timezone_label,
+                session_timezone,
             )?,
             None => match child_alignment {
                 StructFieldAlignment::FillMissingWithNull | StructFieldAlignment::Evolve => (
@@ -415,6 +425,36 @@ fn widen_row_level_primitive_type(
 /// preserving logical-type annotations.
 pub fn evolved_new_field(field: &Field) -> Field {
     strip_source_owned_metadata(&nullable_query_field(field))
+}
+
+/// Rebuilds a struct expression by replacing the fields specified by `assignments`
+/// while preserving all other fields from `target`.
+pub fn rebuild_row_level_struct(
+    target: Expr,
+    data_type: &DataType,
+    assignments: &[(Vec<String>, Expr)],
+) -> Result<Expr> {
+    let DataType::Struct(fields) = data_type else {
+        return plan_err!("Nested row-level assignment requires a struct");
+    };
+    let mut names = Vec::with_capacity(fields.len());
+    let mut values = Vec::with_capacity(fields.len());
+    for field in fields {
+        let original = target.clone().field(field.name().clone());
+        let children = assignments
+            .iter()
+            .filter(|(path, _)| path.first() == Some(field.name()))
+            .map(|(path, value)| (path[1..].to_vec(), value.clone()))
+            .collect::<Vec<_>>();
+        let child = match children.as_slice() {
+            [] => original,
+            [(path, value)] if path.is_empty() => value.clone(),
+            _ => rebuild_row_level_struct(original, field.data_type(), &children)?,
+        };
+        names.push(field.name().clone());
+        values.push(child);
+    }
+    Ok(ScalarUDF::from(StructFromFields::new(names)).call(values))
 }
 
 fn strip_source_owned_metadata(field: &Field) -> Field {

@@ -12,16 +12,18 @@ use datafusion_expr::conditional_expressions::CaseBuilder;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    Cast, ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility,
 };
 use itertools::Itertools;
 use sail_common::spec::SAIL_SPARK_INTERVAL_METADATA_KEY;
+use sail_common_datafusion::array::record_batch::relabel_columnar_to_type;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::{
-    coerce_nested_type, coerced_type_field, widest_interval_metadata,
+    coerce_nested_type, coerced_type_field, data_type_contains_ree_time, unwrap_time_encodings,
+    widest_interval_metadata,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution;
-use sail_common_datafusion::udf::relabel_columnar_to_type;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::conditional::coalesce_lazy::CoalesceLazy;
@@ -74,7 +76,12 @@ impl ScalarUDFImpl for CoalesceFunc {
             && let Ok(resolved) = try_type_union_resolution(&non_null_types)
             && let Some(common) = resolved.into_iter().next()
         {
-            common
+            if common.is_nested() {
+                let sources = non_null_types.iter().collect::<Vec<_>>();
+                coerce_nested_type(common, &sources)?
+            } else {
+                common
+            }
         } else if let Some(dt) = args
             .arg_fields
             .iter()
@@ -82,7 +89,11 @@ impl ScalarUDFImpl for CoalesceFunc {
             .find_or_first(|d| !d.is_null())
             .cloned()
         {
-            dt
+            if data_type_contains_ree_time(&dt) {
+                unwrap_time_encodings(&dt)
+            } else {
+                dt
+            }
         } else {
             return plan_err!("coalesce must have at least one argument");
         };
@@ -202,6 +213,9 @@ impl ScalarUDFImpl for CoalesceFunc {
 
         if let [arg] = args.as_slice() {
             let (_, arg_field) = arg.to_field(info.schema())?;
+            if data_type_contains_ree_time(arg_field.data_type()) {
+                return Ok(ExprSimplifyResult::Original(args));
+            }
             if !arg_field.metadata().is_empty() {
                 let scalar_argument = match arg {
                     Expr::Literal(v, _) => Some(v),
@@ -224,51 +238,39 @@ impl ScalarUDFImpl for CoalesceFunc {
             .iter()
             .map(|arg| arg.to_field(info.schema()).map(|(_, f)| f))
             .collect::<Result<Vec<_>>>()?;
-        if arg_fields.iter().any(|f| !f.metadata().is_empty()) {
-            let scalar_arguments = args
-                .iter()
-                .map(|arg| match arg {
-                    Expr::Literal(v, _) => Some(v),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let return_field = self.return_field_from_args(ReturnFieldArgs {
-                arg_fields: &arg_fields,
-                scalar_arguments: &scalar_arguments,
-            })?;
-            if !return_field.metadata().is_empty() {
-                // Upstream DataFusion 56's `Expr::Case::to_field` drops top-level field
-                // metadata (e.g. `arrow.uuid`, `geoarrow.wkb`, `SAIL::spark::interval`,
-                // `SAIL::spark::udt`). Keep `CoalesceFunc` when all later arguments are
-                // columns or literals (cheap and cannot fail, same invariant as the
-                // volatile path below); otherwise rewrite to `CoalesceLazy` carrying the
-                // resolved return metadata so both short-circuit evaluation and top-level
-                // metadata are preserved.
-                if args
-                    .get(1..)
-                    .is_some_and(|rest| rest.iter().all(is_column_or_literal))
-                {
-                    return Ok(ExprSimplifyResult::Original(args));
-                }
-                let metadata = return_field
-                    .metadata()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                return Ok(ExprSimplifyResult::Simplified(
-                    CoalesceLazy::call_with_metadata(args, metadata)?,
-                ));
-            }
-        }
-
-        if arg_fields.iter().any(|f| f.data_type().is_null()) {
+        let scalar_arguments = args
+            .iter()
+            .map(|arg| match arg {
+                Expr::Literal(v, _) => Some(v),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let return_field = self.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &scalar_arguments,
+        })?;
+        if !return_field.metadata().is_empty() {
+            // Upstream DataFusion 56's `Expr::Case::to_field` drops top-level field
+            // metadata (e.g. `arrow.uuid`, `geoarrow.wkb`, `SAIL::spark::interval`,
+            // `SAIL::spark::udt`, `SPARK::time::precision`). Keep `CoalesceFunc` when all
+            // later arguments are columns or literals (cheap and cannot fail, same
+            // invariant as the volatile path below); otherwise rewrite to `CoalesceLazy`
+            // carrying the resolved return metadata so both short-circuit evaluation and
+            // top-level metadata are preserved.
             if args
                 .get(1..)
                 .is_some_and(|rest| rest.iter().all(is_column_or_literal))
             {
                 return Ok(ExprSimplifyResult::Original(args));
             }
-            return Ok(ExprSimplifyResult::Simplified(CoalesceLazy::call(args)?));
+            let metadata = return_field
+                .metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            return Ok(ExprSimplifyResult::Simplified(
+                CoalesceLazy::call_with_metadata(args, metadata)?,
+            ));
         }
 
         // `coalesce(a, b)` is rewritten to the (lazy, fast)
@@ -302,9 +304,24 @@ impl ScalarUDFImpl for CoalesceFunc {
             ),
         };
 
+        let return_type = return_field.data_type();
+        let cast_null_branch = |branch: Expr, is_null: bool| -> Expr {
+            if is_null && !return_type.is_null() {
+                Expr::Cast(Cast::new(Box::new(branch), return_type.clone()))
+            } else {
+                branch
+            }
+        };
         let whens = prefix.iter().map(|x| x.clone().is_not_null()).collect();
+        let thens = prefix
+            .iter()
+            .zip(&arg_fields)
+            .map(|(x, f)| cast_null_branch(x.clone(), f.data_type().is_null()))
+            .collect();
+        let rest_is_null = rest.get_type(info.schema()).is_ok_and(|dt| dt.is_null());
+        let rest = cast_null_branch(rest, rest_is_null);
         Ok(ExprSimplifyResult::Simplified(
-            CaseBuilder::new(None, whens, prefix.to_vec(), Some(Box::new(rest))).end()?,
+            CaseBuilder::new(None, whens, thens, Some(Box::new(rest))).end()?,
         ))
     }
 
@@ -338,10 +355,12 @@ impl ScalarUDFImpl for CoalesceFunc {
             return Ok(arg_types.to_vec());
         }
         let mut coerced = try_type_union_resolution(arg_types)?;
-        if matches!(
-            coerced.first(),
-            Some(DataType::Time32(_) | DataType::Time64(_))
-        ) {
+        if coerced.first().is_some_and(|common| {
+            matches!(
+                unwrap_dictionary_and_ree(common),
+                DataType::Time32(_) | DataType::Time64(_)
+            )
+        }) {
             return Ok(arg_types
                 .iter()
                 .zip(coerced)
@@ -572,7 +591,7 @@ mod tests {
         ] {
             assert_eq!(
                 function.coerce_types(&types).map_err(|e| e.to_string()),
-                datafusion_expr::binary::try_type_union_resolution(&types)
+                sail_common_datafusion::type_coercion::binary_type_coercion::try_type_union_resolution(&types)
                     .map_err(|e| e.to_string())
             );
         }

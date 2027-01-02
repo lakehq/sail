@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use datafusion::arrow::datatypes::DataType;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::plan_err;
+use datafusion_expr::Expr;
 use sail_common::spec;
+use sail_common_datafusion::metadata::{TYPE_METADATA_KEYS, cast_with_type_metadata};
+use sail_common_datafusion::time_truncate::{TimeTruncate, truncate_time_expr_if_needed};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -12,7 +17,7 @@ pub(super) struct PythonUdf {
     pub python_version: String,
     pub eval_type: spec::PySparkUdfType,
     pub command: Vec<u8>,
-    pub output_type: DataType,
+    pub output_field: FieldRef,
 }
 
 pub(super) struct PythonUdtf {
@@ -49,13 +54,37 @@ impl PlanResolver<'_> {
                 return plan_err!("Can not load class {class_name}")?;
             }
         };
-        let output_type = self.resolve_data_type(&output_type, state)?;
+        let output_field = Arc::new(self.resolve_field(
+            &spec::Field {
+                name: String::new(),
+                data_type: output_type,
+                nullable: true,
+                metadata: vec![],
+            },
+            state,
+        )?);
         Ok(PythonUdf {
             python_version,
             eval_type,
             command,
-            output_type,
+            output_field,
         })
+    }
+
+    pub(super) fn finalize_python_udf_output_expr(expr: Expr, output_field: &Field) -> Expr {
+        let expr = truncate_time_expr_if_needed(expr, None, output_field);
+        if TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| output_field.metadata().contains_key(key))
+            && !matches!(
+                &expr,
+                Expr::ScalarFunction(func) if func.func.inner().is::<TimeTruncate>()
+            )
+        {
+            cast_with_type_metadata(expr, output_field)
+        } else {
+            expr
+        }
     }
 
     pub(super) fn resolve_python_udtf(

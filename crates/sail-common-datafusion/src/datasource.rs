@@ -10,16 +10,19 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
+use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_expr::{
     LexOrdering, LexRequirement, PhysicalSortRequirement, create_physical_sort_exprs,
 };
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_common::{
     Constraints, DFSchema, DFSchemaRef, Result, not_impl_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::Sort;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, TableSource};
+use sail_common::table::SaveMode;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{CatalogPartitionField, ExistingCatalogSchema, LakehouseExecutionContext};
@@ -206,7 +209,7 @@ pub enum SinkMode {
     ReplaceTable {
         replacement: Box<crate::catalog::TableReplacement>,
         /// Preserve the requested write semantics while staging the initial snapshot.
-        mode: sail_common::spec::SaveMode,
+        mode: SaveMode,
         /// V1 saveAsTable(overwrite) can stage a missing name without redefining existing storage.
         replace_metadata: bool,
         /// The session resolver governs matching against the prior table definition.
@@ -365,13 +368,13 @@ pub struct CatalogFileCommit {
     pub write_options: Vec<(String, String)>,
     /// Effective table-level format read options inherited by partitions without explicit SerDe overrides.
     pub table_options: Vec<(String, String)>,
-    /// Whether this write targets an existing catalog table rather than creating or replacing one.
+    /// Whether the catalog table existed at planning time, including before a replacement.
     pub is_existing_table: bool,
     /// Partition column names in table partition key order.
     pub partition_columns: Vec<String>,
     /// Static partition values in table partition key order (`None` for dynamic columns).
     pub static_partition: Vec<Option<String>>,
-    /// JSON-serialized `CreateTableOptions` when replacing a Hive-style table on commit.
+    /// JSON-serialized `CreateTableOptions` when creating or replacing a Hive-style table on commit.
     pub replace_table_json: Option<String>,
     /// Optional table-level `pathGlobFilter` applied when inspecting existing partition files.
     pub path_glob_filter: Option<String>,
@@ -425,6 +428,48 @@ pub struct SinkInfo {
 }
 
 impl SinkInfo {
+    pub fn catalog_table(&self) -> Option<&[String]> {
+        self.lakehouse_table
+            .as_ref()
+            .map(|context| context.catalog_table())
+    }
+}
+
+/// Information required to create a physical data writer directly from an [`ExecutionPlan`],
+/// without constructing an intermediate DataFusion [`LogicalPlan`] or `MemTable`.
+#[derive(Debug, Clone)]
+pub struct PhysicalSinkInfo {
+    pub input: Arc<dyn ExecutionPlan>,
+    /// Target identities omitted by this write, independent of input field metadata.
+    pub identity_columns_to_track: Vec<String>,
+    /// SQL INSERT has a format-selected result, unlike CTAS and internal writes.
+    pub sql_insert: bool,
+    /// Schema-only table DDL that commits metadata without writing data files.
+    pub metadata_only: bool,
+    pub mode: SinkMode,
+    pub delta_append_predicate: Option<DeltaAppendPredicate>,
+    pub partition_by: Vec<CatalogPartitionField>,
+    pub bucket_by: Option<BucketBy>,
+    pub sort_order: Vec<Sort>,
+    /// Liquid clustering columns: `None` = not specified, `Some(vec![])` = CLUSTER BY NONE,
+    /// `Some(cols)` = CLUSTER BY (cols).
+    pub cluster_by: Option<Vec<Vec<String>>>,
+    /// The sets of options for the data sink.
+    /// A later set of options can override earlier ones.
+    /// The path for the sink is stored under the `"path"` key in options.
+    pub options: Vec<OptionLayer>,
+    /// Unified lakehouse catalog context for catalog-coordinated writes.
+    pub lakehouse_table: Option<LakehouseExecutionContext>,
+    /// The table snapshots that the reads of the statement read, so that a write that reads
+    /// its own table writes on the snapshot that it read.
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
+    /// Static partition `(column, formatted_value)` prefix for listing static partition overwrite.
+    pub overwrite_static_partition: Vec<(String, String)>,
+    /// External catalog table and partition commit metadata for listing file writes.
+    pub catalog_commit: Option<CatalogFileCommit>,
+}
+
+impl PhysicalSinkInfo {
     pub fn catalog_table(&self) -> Option<&[String]> {
         self.lakehouse_table
             .as_ref()
@@ -614,7 +659,7 @@ pub fn find_path_in_options(options: &[OptionLayer]) -> Option<String> {
     })
 }
 
-/// The kind of row-level DML command being executed.
+/// The kind of row-level write command being executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RowLevelCommand {
     Truncate,
@@ -700,6 +745,33 @@ pub trait DataSource: Send + Sync {
 
     /// Creates a logical plan for write.
     async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan>;
+
+    /// Creates a physical execution plan for reading `source` without constructing a DataFusion
+    /// `LogicalPlan` or `TableScan`.
+    async fn create_physical_scan(
+        &self,
+        ctx: &dyn Session,
+        source: Arc<dyn TableSource>,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let provider = source_as_provider(&source)?;
+        provider.scan(ctx, projection, filters, limit).await
+    }
+
+    /// Creates a physical execution plan for writing `info.input` directly without constructing
+    /// a DataFusion `LogicalPlan` or materializing into a `MemTable`.
+    async fn create_physical_writer(
+        &self,
+        _ctx: &dyn Session,
+        _info: PhysicalSinkInfo,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Err(not_impl_datafusion_err!(
+            "physical writer for {}",
+            self.name()
+        ))
+    }
 }
 
 /// Thread-safe registry of named data and lake sources.

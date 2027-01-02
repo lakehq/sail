@@ -9,7 +9,6 @@ use datafusion::physical_optimizer::eliminate_constant_join::EliminateConstantJo
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::hash_join_buffering::HashJoinBuffering;
-use datafusion::physical_optimizer::join_selection::JoinSelection;
 use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion::physical_optimizer::limit_pushdown_past_window::LimitPushPastWindows;
 use datafusion::physical_optimizer::limited_distinct_aggregation::LimitedDistinctAggregation;
@@ -30,6 +29,7 @@ use crate::input_file_name::{
 };
 use crate::join_reorder::JoinReorder;
 pub use crate::join_reorder::{JoinReorderOptions, SharedCteRestrictions};
+use crate::join_selection::JoinSelection;
 use crate::key_distribution::RemoveSatisfiedKeyDistribution;
 use crate::offset::OffsetSafeRequirements;
 use crate::partition_sensitive::KeepPartitionSensitiveInputs;
@@ -47,9 +47,11 @@ mod explicit_repartition;
 mod filter_pushdown;
 mod input_file_name;
 mod join_reorder;
+mod join_selection;
 mod key_distribution;
 mod mixed_numeric;
 mod offset;
+mod parquet_page_index;
 mod partition_sensitive;
 mod projection_pushdown;
 mod scan_partitions;
@@ -116,6 +118,31 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(EnforceBarrierPartitioning::new()));
 
     rules
+}
+
+/// Returns only the physical optimizer rules required for execution correctness
+/// (distribution, sorting, writer input resolution, explicit repartition elimination,
+/// input file metadata propagation, and barrier/collect-left invariants).
+///
+/// Performance-only rules such as join reordering, filter/projection pushdown, and
+/// partial/final aggregate combining are intentionally excluded.
+pub fn get_required_physical_optimizers() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
+    vec![
+        Arc::new(OutputRequirements::new_add_mode()),
+        Arc::new(WrapInputFileMetadataSource::new()),
+        Arc::new(PushDownInputFileMetadata::new()),
+        Arc::new(ResolveWriterInputs),
+        Arc::new(OffsetSafeRequirements),
+        Arc::new(OutputRequirements::new_remove_mode()),
+        Arc::new(EnsureCooperative::new()),
+        Arc::new(PushDownStreamedJoinInputFileMetadata),
+        Arc::new(RewriteInputFileMetadataFallback::new()),
+        Arc::new(KeepPartitionSensitiveInputs),
+        Arc::new(RemoveSatisfiedKeyDistribution),
+        Arc::new(RewriteExplicitRepartition::new()),
+        Arc::new(RewriteCollectLeftHashJoin::new()),
+        Arc::new(EnforceBarrierPartitioning::new()),
+    ]
 }
 
 #[cfg(test)]

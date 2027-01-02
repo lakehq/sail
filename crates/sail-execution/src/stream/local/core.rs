@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use log::info;
-use sail_common::actor::ActorContext;
+use sail_common::actor::{ActorContext, ActorTimer};
 use sail_common::process_memory::available_memory;
 use sail_common_datafusion::error::{CommonErrorCause, RemoteError};
 
@@ -125,12 +125,14 @@ fn retain_task_streams(
 }
 
 fn schedule_probe(
+    timer: &mut ActorTimer,
     ctx: &mut ActorContext<TaskRunnerActor>,
     key: &TaskStreamKey,
     probe: usize,
     timeout: Duration,
 ) {
-    ctx.send_with_delay(
+    timer.reset(
+        ctx,
         TaskRunnerMessage::ProbePendingLocalStream {
             key: key.clone(),
             probe,
@@ -170,11 +172,15 @@ impl LocalStreamManager {
         self.tasks.remove(key);
         let timeout = self.options.task_stream_creation_timeout;
         retain_task_streams(&mut self.streams, key, channels, |stream_key, value| {
-            if let LocalStreamState::Pending { waiters, probes } = value
+            if let LocalStreamState::Pending {
+                waiters,
+                probes,
+                timer,
+            } = value
                 && waiters.iter().any(|waiter| !waiter.is_closed())
             {
                 *probes += 1;
-                schedule_probe(ctx, stream_key, *probes, timeout);
+                schedule_probe(timer, ctx, stream_key, *probes, timeout);
             }
             true
         });
@@ -301,7 +307,11 @@ impl LocalStreamManager {
         match self.streams.entry(key.clone()) {
             Entry::Occupied(mut entry) => match entry.get_mut() {
                 LocalStreamState::Created { stream } => stream.subscribe(),
-                LocalStreamState::Pending { waiters, probes } => {
+                LocalStreamState::Pending {
+                    waiters,
+                    probes,
+                    timer,
+                } => {
                     // There is no need to probe the pending stream again, unless all
                     // earlier readers have left. The earlier probes are then ignored.
                     if waiters.iter().all(|waiter| waiter.is_closed())
@@ -309,6 +319,7 @@ impl LocalStreamManager {
                     {
                         *probes += 1;
                         schedule_probe(
+                            timer,
                             ctx,
                             key,
                             *probes,
@@ -326,6 +337,7 @@ impl LocalStreamManager {
                 }
             },
             Entry::Vacant(entry) => {
+                let mut timer = ActorTimer::default();
                 let probes = match self.tasks.get(&TaskKey::from(key.clone())) {
                     Some(LocalTaskState::Failed { channels, cause }) if key.channel < *channels => {
                         return Err(ExecutionError::RemoteError(RemoteError {
@@ -334,7 +346,13 @@ impl LocalStreamManager {
                     }
                     Some(LocalTaskState::Pending { channels }) if key.channel < *channels => 0,
                     _ => {
-                        schedule_probe(ctx, key, 1, self.options.task_stream_creation_timeout);
+                        schedule_probe(
+                            &mut timer,
+                            ctx,
+                            key,
+                            1,
+                            self.options.task_stream_creation_timeout,
+                        );
                         1
                     }
                 };
@@ -342,6 +360,7 @@ impl LocalStreamManager {
                 entry.insert(LocalStreamState::Pending {
                     waiters: vec![waiter],
                     probes,
+                    timer,
                 });
                 Ok(source)
             }
@@ -408,6 +427,7 @@ impl LocalStreamManager {
                 entry.insert(LocalStreamState::Pending {
                     waiters: vec![waiter],
                     probes: 0,
+                    timer: ActorTimer::default(),
                 });
             }
         }
@@ -443,7 +463,10 @@ impl LocalStreamManager {
         let Some(value) = self.streams.get_mut(key) else {
             return;
         };
-        if let LocalStreamState::Pending { waiters, probes } = value {
+        if let LocalStreamState::Pending {
+            waiters, probes, ..
+        } = value
+        {
             // Readers that have left do not need the stream. Their replicas are closed
             // when the stream is created, which can happen at any later time.
             // A probe that was scheduled for them does not count for later readers.
@@ -549,6 +572,7 @@ mod tests {
             LocalStreamState::Pending {
                 waiters: vec![waiter],
                 probes: 1,
+                timer: ActorTimer::default(),
             },
         );
         source

@@ -513,7 +513,7 @@ impl CatalogCommand {
                 manager.alter_database(&database, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
-            CatalogCommand::CreateTable { table, options } => {
+            CatalogCommand::CreateTable { table, mut options } => {
                 let delta_create_or_replace = is_delta_ddl_create_or_replace(&options);
                 if delta_create_or_replace && manager.delta_table_path(&table).await?.is_some() {
                     // A path has no catalog entry to replace. Create or verify the log only.
@@ -641,26 +641,32 @@ impl CatalogCommand {
                         ));
                     }
                     let mut stage_options = options.clone();
-                    if !stage_options.is_external {
-                        let existing_table = manager.get_catalog_table_or_view(&table).await.ok();
-                        let is_rest = manager
-                            .plan_lakehouse_create(
-                                &table,
-                                LakehouseCreateRequest {
-                                    catalog_table: table.clone(),
-                                    options: CreateTableOptions {
-                                        is_write_precondition: true,
-                                        ..stage_options.clone()
-                                    },
+                    let (existing_table, table_absent) =
+                        match manager.get_catalog_table_or_view(&table).await {
+                            Ok(status) => (Some(status), false),
+                            Err(CatalogError::NotFound(_, _)) => (None, true),
+                            Err(_) => (None, false),
+                        };
+                    let is_rest = manager
+                        .plan_lakehouse_create(
+                            &table,
+                            LakehouseCreateRequest {
+                                catalog_table: table.clone(),
+                                options: CreateTableOptions {
+                                    is_write_precondition: true,
+                                    ..stage_options.clone()
                                 },
+                            },
+                        )
+                        .await
+                        .is_ok_and(|plan| {
+                            matches!(
+                                plan.table.execution.commit,
+                                sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
                             )
-                            .await
-                            .is_ok_and(|plan| {
-                                matches!(
-                                    plan.table.execution.commit,
-                                    sail_common_datafusion::catalog::CommitAuthority::IcebergRestCommit
-                                )
-                            });
+                        });
+                    let is_rest_new = is_rest && table_absent;
+                    if !stage_options.is_external {
                         if is_rest {
                             stage_options.location = None;
                         } else if let Some(TableKind::Table {
@@ -671,9 +677,16 @@ impl CatalogCommand {
                             stage_options.location = Some(existing_location.clone());
                         }
                     }
-                    if let Some(mut staged) = manager
+                    let staged_replacement = manager
                         .stage_table_replacement(&table, stage_options)
-                        .await?
+                        .await?;
+                    if staged_replacement.is_none()
+                        && is_rest_new
+                        && options.mode == CreateTableMode::CreateOrReplace
+                    {
+                        options.mode = CreateTableMode::Create;
+                    }
+                    if let Some(mut staged) = staged_replacement
                         && !matches!(
                             staged.replacement.authority,
                             sail_common_datafusion::catalog::ReplacementAuthority::Path { .. }
@@ -1743,7 +1756,7 @@ impl CatalogCommand {
             } => {
                 let input = manager.get_tracked_logical_plan(options.input)?;
                 let options = CreateTemporaryViewOptions {
-                    input,
+                    input: input.into(),
                     columns: options.columns,
                     if_not_exists: options.if_not_exists,
                     replace: options.replace,
@@ -3021,7 +3034,13 @@ fn format_sql_field_type(field: &datafusion::arrow::datatypes::Field) -> Catalog
         Ok(format!("{kind}({srid})"))
     } else if let Some(raw) = field.metadata().get(SAIL_SPARK_INTERVAL_METADATA_KEY) {
         format_sql_interval_type(field.data_type(), raw)
-    } else if let Some(precision) = sail_common_datafusion::metadata::field_time_precision(field) {
+    } else if matches!(
+        field.data_type(),
+        datafusion::arrow::datatypes::DataType::Time32(_)
+            | datafusion::arrow::datatypes::DataType::Time64(_)
+    ) && let Some(precision) =
+        sail_common_datafusion::metadata::field_time_precision(field)
+    {
         Ok(format!("TIME({precision})"))
     } else {
         format_sql_data_type(field.data_type())
@@ -3096,10 +3115,6 @@ fn format_sql_data_type(
         | DataType::FixedSizeBinary(_)
         | DataType::BinaryView => Ok("BINARY".to_string()),
         DataType::Date32 | DataType::Date64 => Ok("DATE".to_string()),
-        DataType::Time32(TimeUnit::Second) => Ok("TIME(0)".to_string()),
-        DataType::Time32(TimeUnit::Millisecond) => Ok("TIME(3)".to_string()),
-        DataType::Time64(TimeUnit::Microsecond) => Ok("TIME(6)".to_string()),
-        DataType::Time64(TimeUnit::Nanosecond) => Ok("TIME(9)".to_string()),
         DataType::Timestamp(TimeUnit::Second, Some(_)) => Ok("TIMESTAMP_LTZ(0)".to_string()),
         DataType::Timestamp(TimeUnit::Millisecond, Some(_)) => Ok("TIMESTAMP_LTZ(3)".to_string()),
         DataType::Timestamp(TimeUnit::Microsecond, Some(_)) => Ok("TIMESTAMP_LTZ".to_string()),
