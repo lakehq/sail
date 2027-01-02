@@ -401,8 +401,6 @@ impl PlanResolver<'_> {
         is_union: bool,
         by_name: bool,
     ) -> PlanResult<(LogicalPlan, LogicalPlan, Vec<Field>)> {
-        let pre_ts_left_fields = left.schema().fields().clone();
-        let pre_ts_right_fields = right.schema().fields().clone();
         let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
         let timezone = self.config.session_timezone_label();
         let allow_positional_struct_union = is_union && !by_name;
@@ -411,60 +409,64 @@ impl PlanResolver<'_> {
             .fields()
             .iter()
             .zip(right.schema().fields())
-            .zip(pre_ts_left_fields.iter().zip(pre_ts_right_fields.iter()))
-            .map(
-                |((left_field, right_field), (pre_left_field, pre_right_field))| {
-                    let (raw_data_type, positional_rename) = match set_operation_coercion(
-                        left_field.data_type(),
-                        right_field.data_type(),
-                        self.config.ansi_mode,
-                        &timezone,
-                    ) {
-                        Some(dt) => (dt, false),
-                        None if allow_positional_struct_union => (
-                            merge_structurally_equal_union_type(
-                                pre_left_field,
-                                pre_right_field,
-                                self.config.ansi_mode,
-                                &timezone,
-                            )
-                            .ok_or_else(|| {
-                                PlanError::analysis(format!(
-                                    "incompatible set operation types: {} and {}",
-                                    pre_left_field.data_type(),
-                                    pre_right_field.data_type()
-                                ))
-                            })?,
-                            true,
-                        ),
-                        None => {
-                            return Err(PlanError::analysis(format!(
+            .map(|(left_field, right_field)| {
+                let mut metadata = left_field.metadata().clone();
+                if is_union {
+                    metadata.extend(right_field.metadata().clone());
+                }
+                match set_operation_coercion(
+                    left_field.data_type(),
+                    right_field.data_type(),
+                    self.config.ansi_mode,
+                    &timezone,
+                ) {
+                    Some(raw_data_type) => {
+                        let nullable = left_field.is_nullable() || right_field.is_nullable();
+                        let preserved =
+                            Field::new(left_field.name(), raw_data_type.clone(), nullable)
+                                .with_metadata(metadata);
+                        let data_type = coerce_nested_type(
+                            raw_data_type,
+                            &[left_field.data_type(), right_field.data_type()],
+                        )?;
+                        let target = Field::new(left_field.name(), data_type, nullable);
+                        let coerced = coerced_type_field(
+                            &target,
+                            &[left_field.as_ref(), right_field.as_ref()],
+                        )?;
+                        Ok((overlay_type_metadata(&preserved, &coerced), false))
+                    }
+                    None if allow_positional_struct_union => {
+                        let merged_field = merge_structurally_equal_union_field(
+                            left_field,
+                            right_field,
+                            self.config.ansi_mode,
+                            &timezone,
+                        )
+                        .ok_or_else(|| {
+                            PlanError::analysis(format!(
                                 "incompatible set operation types: {} and {}",
                                 left_field.data_type(),
                                 right_field.data_type()
-                            )));
-                        }
-                    };
-                    let nullable = left_field.is_nullable() || right_field.is_nullable();
-                    let mut metadata = left_field.metadata().clone();
-                    if is_union {
-                        metadata.extend(right_field.metadata().clone());
+                            ))
+                        })?;
+                        let merged_meta =
+                            sync_top_level_type_metadata(&metadata, merged_field.metadata());
+                        let field = Field::new(
+                            left_field.name(),
+                            merged_field.data_type().clone(),
+                            merged_field.is_nullable(),
+                        )
+                        .with_metadata(merged_meta);
+                        Ok((field, true))
                     }
-                    let preserved = Field::new(left_field.name(), raw_data_type.clone(), nullable)
-                        .with_metadata(metadata);
-                    let data_type = coerce_nested_type(
-                        raw_data_type,
-                        &[left_field.data_type(), right_field.data_type()],
-                    )?;
-                    let target = Field::new(left_field.name(), data_type, nullable);
-                    let coerced =
-                        coerced_type_field(&target, &[left_field.as_ref(), right_field.as_ref()])?;
-                    Ok((
-                        overlay_type_metadata(&preserved, &coerced),
-                        positional_rename,
-                    ))
-                },
-            )
+                    None => Err(PlanError::analysis(format!(
+                        "incompatible set operation types: {} and {}",
+                        left_field.data_type(),
+                        right_field.data_type()
+                    ))),
+                }
+            })
             .collect::<PlanResult<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -479,33 +481,40 @@ impl PlanResolver<'_> {
 
         // Phase 1: rewrite branch-specific temporal conversions (which may widen nested child
         // nullability when extracting fields from a nullable parent struct or applying fallible
-        // temporal UDFs).
+        // temporal UDFs). Positional struct fallback columns have identical logical types on both
+        // sides and are renamed directly in Phase 3.
         let rewrite_branch = |plan: &LogicalPlan| -> PlanResult<Vec<RewrittenBranchColumn>> {
             plan.schema()
                 .columns()
                 .into_iter()
                 .zip(plan.schema().fields())
-                .zip(&fields)
-                .map(|((column, col_field), target_field)| {
-                    let value = Expr::Column(column.clone());
-                    let rewritten = self.rewrite_set_operation_temporal_cast(
-                        &value,
-                        col_field.data_type(),
-                        col_field.is_nullable(),
-                        target_field.data_type(),
-                        0,
-                    )?;
-                    let was_rewritten = rewritten.is_some();
-                    let expr = rewritten.unwrap_or(value);
-                    let (_, source_field) = expr.to_field(plan.schema())?;
-                    Ok(RewrittenBranchColumn {
-                        column,
-                        col_field: Arc::clone(col_field),
-                        expr,
-                        was_rewritten,
-                        source_field,
-                    })
-                })
+                .zip(fields.iter().zip(&positional_renames))
+                .map(
+                    |((column, col_field), (target_field, &positional_rename))| {
+                        let value = Expr::Column(column.clone());
+                        let rewritten = if positional_rename {
+                            None
+                        } else {
+                            self.rewrite_set_operation_temporal_cast(
+                                &value,
+                                col_field.data_type(),
+                                col_field.is_nullable(),
+                                target_field.data_type(),
+                                0,
+                            )?
+                        };
+                        let was_rewritten = rewritten.is_some();
+                        let expr = rewritten.unwrap_or(value);
+                        let (_, source_field) = expr.to_field(plan.schema())?;
+                        Ok(RewrittenBranchColumn {
+                            column,
+                            col_field: Arc::clone(col_field),
+                            expr,
+                            was_rewritten,
+                            source_field,
+                        })
+                    },
+                )
                 .collect()
         };
         let left_rewritten = rewrite_branch(&left)?;
@@ -515,12 +524,19 @@ impl PlanResolver<'_> {
         // either branch so both branches converge on the exact same nested nullability.
         let fields: Vec<Field> = fields
             .into_iter()
+            .zip(&positional_renames)
             .zip(left_rewritten.iter().zip(right_rewritten.iter()))
-            .map(|(target_field, (left_col, right_col))| {
-                let widened =
-                    widen_field_nullability(&target_field, left_col.source_field.as_ref());
-                widen_field_nullability(&widened, right_col.source_field.as_ref())
-            })
+            .map(
+                |((target_field, &positional_rename), (left_col, right_col))| {
+                    if positional_rename {
+                        target_field
+                    } else {
+                        let widened =
+                            widen_field_nullability(&target_field, left_col.source_field.as_ref());
+                        widen_field_nullability(&widened, right_col.source_field.as_ref())
+                    }
+                },
+            )
             .collect();
 
         // Phase 3: coerce both branches against the widened target fields.
@@ -846,31 +862,40 @@ impl PlanResolver<'_> {
     ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
         let left_schema = Arc::clone(left.schema());
         let right_schema = Arc::clone(right.schema());
-        let timezone = &self.config.session_timezone;
-        let is_mix = |left: &DataType, right: &DataType| {
-            session_timestamp_targets(left, right, timezone).is_some()
-        };
-        if left_schema.fields().len() != right_schema.fields().len()
-            || !left_schema
-                .fields()
-                .iter()
-                .zip(right_schema.fields())
-                .any(|(left, right)| is_mix(left.data_type(), right.data_type()))
-        {
+        if left_schema.fields().len() != right_schema.fields().len() {
             return Ok((left, right));
         }
-        let coerce = |schema: &DFSchema, other: &DFSchema| {
+        let timezone = &self.config.session_timezone;
+        let tz_label = self.config.session_timezone_label();
+        let targets: Vec<Option<(DataType, DataType)>> = left_schema
+            .fields()
+            .iter()
+            .zip(right_schema.fields())
+            .map(|(left_field, right_field)| {
+                let (target_l, target_r) = session_timestamp_targets(
+                    left_field.data_type(),
+                    right_field.data_type(),
+                    timezone,
+                )?;
+                set_operation_coercion(&target_l, &target_r, self.config.ansi_mode, &tz_label)
+                    .is_some()
+                    .then_some((target_l, target_r))
+            })
+            .collect();
+        if targets.iter().all(Option::is_none) {
+            return Ok((left, right));
+        }
+        let coerce = |schema: &DFSchema, take_left: bool| {
             schema
                 .iter()
-                .zip(other.fields())
-                .map(|((qualifier, field), other)| {
+                .zip(&targets)
+                .map(|((qualifier, field), target)| {
                     let column = Expr::Column(Column::from((qualifier, field.as_ref())));
-                    match session_timestamp_targets(field.data_type(), other.data_type(), timezone)
-                    {
-                        Some((target, _)) => cast_to_common_timestamp_type_with_field(
+                    match target {
+                        Some((target_l, target_r)) => cast_to_common_timestamp_type_with_field(
                             column,
                             field.as_ref(),
-                            &target,
+                            if take_left { target_l } else { target_r },
                             timezone,
                         )
                         .alias_qualified(qualifier.cloned(), field.name()),
@@ -879,8 +904,8 @@ impl PlanResolver<'_> {
                 })
                 .collect::<Vec<_>>()
         };
-        let left_expressions = coerce(&left_schema, &right_schema);
-        let right_expressions = coerce(&right_schema, &left_schema);
+        let left_expressions = coerce(&left_schema, true);
+        let right_expressions = coerce(&right_schema, false);
         Ok((
             project(left, left_expressions)?,
             project(right, right_expressions)?,

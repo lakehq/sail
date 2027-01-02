@@ -7517,3 +7517,24 @@ def test_positional_struct_time_insert_and_union_boundaries(spark):
         ("{01:02:03.12}", "struct<a:time(2)>"),
         ("{04:05:06.78}", "struct<a:time(2)>"),
     ]
+
+    # Positional UNION ALL with cyclic swapped outer names must preserve per-position TIME(p)
+    # precision rather than widening TIME(1) to TIME(5) by name.
+    assert sorted(
+        tuple(r)
+        for r in spark.sql(
+            """
+            SELECT CAST(s AS STRING), typeof(s) FROM (
+                SELECT named_struct('a', CAST(TIME '01:02:03.12345' AS TIME(5)), 'b', CAST(TIME '01:02:03.1' AS TIME(1)), 'c', array(1)) AS s
+                UNION ALL
+                SELECT named_struct('b', CAST(TIME '04:05:06.54321' AS TIME(5)), 'c', CAST(TIME '04:05:06.7' AS TIME(1)), 'a', array(2)) AS s
+                UNION ALL
+                SELECT named_struct('c', CAST(TIME '07:08:09.11111' AS TIME(5)), 'a', CAST(TIME '07:08:09.9' AS TIME(1)), 'b', array(CAST(NULL AS INT))) AS s
+            )
+            """
+        ).collect()
+    ) == [
+        ("{01:02:03.12345, 01:02:03.1, [1]}", "struct<a:time(5),b:time(1),c:array<int>>"),
+        ("{04:05:06.54321, 04:05:06.7, [2]}", "struct<a:time(5),b:time(1),c:array<int>>"),
+        ("{07:08:09.11111, 07:08:09.9, [null]}", "struct<a:time(5),b:time(1),c:array<int>>"),
+    ]

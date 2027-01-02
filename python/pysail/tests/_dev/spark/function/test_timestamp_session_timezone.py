@@ -3737,3 +3737,294 @@ def test_struct_positional_write_and_union_boundaries(spark, tmp_path):
                 spark.sql(bad_union).collect()
     finally:
         spark.conf.set("spark.sql.session.timeZone", prev_tz)
+
+
+def test_positional_union_swapped_struct_fields_no_by_name_corruption(spark, tmp_path):
+    from pyarrow import ipc
+
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    prev_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+
+        # 1. STRING UNION ALL STRING with cyclic swapped outer names must not route through
+        # by-name STRING -> TIMESTAMP parsing (which shifted ISO strings or crashed on 'world').
+        str_ts_rows = sorted(
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT s.a, CAST(s.b AS STRING), s.c, typeof(s) FROM (
+                    SELECT named_struct('a', '2024-09-01 00:00:00Z', 'b', TIMESTAMP '2024-09-01 00:00:00Z', 'c', array(1)) AS s
+                    UNION ALL
+                    SELECT named_struct('b', '2024-09-01 00:00:00Z', 'c', TIMESTAMP '2024-09-01 00:00:00Z', 'a', array(2)) AS s
+                    UNION ALL
+                    SELECT named_struct('c', 'world', 'a', TIMESTAMP '2024-09-01 00:00:00Z', 'b', array(CAST(NULL AS INT))) AS s
+                )
+                """
+            ).collect()
+        )
+        assert [r[:3] for r in str_ts_rows] == [
+            ("2024-09-01 00:00:00Z", "2024-08-31 17:00:00", [1]),
+            ("2024-09-01 00:00:00Z", "2024-08-31 17:00:00", [2]),
+            ("world", "2024-08-31 17:00:00", [None]),
+        ]
+        if not is_jvm_spark():
+            assert all(r[3] == "struct<a:string,b:timestamp,c:array<int>>" for r in str_ts_rows)
+
+        # 2. TIMESTAMP_NTZ UNION ALL TIMESTAMP_NTZ at a DST spring-forward gap must not
+        # round-trip through LTZ when outer struct names cyclically overlap.
+        ntz_rows = sorted(
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT CAST(s.a AS STRING), CAST(s.b AS STRING), s.c, typeof(s) FROM (
+                    SELECT named_struct('a', TIMESTAMP_NTZ '2024-03-10 02:30:00', 'b', TIMESTAMP '2024-07-15 12:00:00', 'c', array(1)) AS s
+                    UNION ALL
+                    SELECT named_struct('b', TIMESTAMP_NTZ '2024-03-10 02:30:00', 'c', TIMESTAMP '2024-07-15 12:00:00', 'a', array(2)) AS s
+                    UNION ALL
+                    SELECT named_struct('c', TIMESTAMP_NTZ '2024-03-10 02:30:00', 'a', TIMESTAMP '2024-07-15 12:00:00', 'b', array(3)) AS s
+                )
+                """
+            ).collect()
+        )
+        assert [r[:3] for r in ntz_rows] == [
+            ("2024-03-10 02:30:00", "2024-07-15 12:00:00", [1]),
+            ("2024-03-10 02:30:00", "2024-07-15 12:00:00", [2]),
+            ("2024-03-10 02:30:00", "2024-07-15 12:00:00", [3]),
+        ]
+        if not is_jvm_spark():
+            assert all(r[3] == "struct<a:timestamp_ntz,b:timestamp,c:array<int>>" for r in ntz_rows)
+
+        # 3. INTERVAL YEAR + INTERVAL SECOND + ARRAY<INT> with swapped names must not fail with
+        # incompatible Spark interval metadata and must preserve declared interval qualifiers.
+        iv_df = spark.sql(
+            """
+            SELECT s, CAST(s.a AS STRING) AS sa, CAST(s.b AS STRING) AS sb, s.c AS sc FROM (
+                SELECT named_struct('a', INTERVAL '1' YEAR, 'b', INTERVAL '2' SECOND, 'c', array(1)) AS s
+                UNION ALL
+                SELECT named_struct('b', INTERVAL '3' YEAR, 'c', INTERVAL '4' SECOND, 'a', array(2)) AS s
+            )
+            """
+        )
+        assert iv_df.schema["s"].dataType.simpleString() == "struct<a:interval year,b:interval second,c:array<int>>"
+        assert sorted(tuple(r) for r in iv_df.select("sa", "sb", "sc").collect()) == [
+            ("INTERVAL '1' YEAR", "INTERVAL '02' SECOND", [1]),
+            ("INTERVAL '3' YEAR", "INTERVAL '04' SECOND", [2]),
+        ]
+
+        # 4. Timestamp(us, UTC) vs Timestamp(us, America/Los_Angeles) + nullable widening + NULL rows
+        # inside swapped outer struct names.
+        pa_utc = pa.table(
+            {
+                "s": pa.StructArray.from_arrays(
+                    [
+                        pa.array([1_721_070_000_000_000], type=pa.timestamp("us", tz="UTC")),
+                        pa.array([[1]], type=pa.list_(pa.field("item", pa.int32(), nullable=False))),
+                    ],
+                    fields=[
+                        pa.field("a", pa.timestamp("us", tz="UTC"), nullable=False),
+                        pa.field("b", pa.list_(pa.field("item", pa.int32(), nullable=False)), nullable=False),
+                    ],
+                )
+            }
+        )
+        spark.createDataFrame(pa_utc).createOrReplaceTempView("v_ts_utc_swapped_9d")
+        assert sorted(
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT CAST(s AS STRING), hour(s.a) FROM (
+                    SELECT s FROM v_ts_utc_swapped_9d
+                    UNION ALL
+                    SELECT named_struct('b', TIMESTAMP '2024-01-15 08:30:00', 'a', array(CAST(NULL AS INT))) AS s
+                )
+                """
+            ).collect()
+        ) == [
+            ("{2024-01-15 08:30:00, [null]}", 8),
+            ("{2024-07-15 12:00:00, [1]}", 12),
+        ]
+
+        for query in [
+            """
+            SELECT CAST(s AS STRING) FROM (
+                SELECT named_struct('a', named_struct('i', named_struct('k', 1)), 'b', array(1)) AS s
+                UNION ALL
+                SELECT named_struct('b', named_struct('j', named_struct('m', CAST(NULL AS INT))), 'a', array(CAST(NULL AS INT))) AS s
+            )
+            """,
+            """
+            SELECT CAST(s AS STRING) FROM (
+                SELECT named_struct('a', named_struct('i', named_struct('k', CAST(NULL AS INT))), 'b', array(CAST(NULL AS INT))) AS s
+                UNION ALL
+                SELECT named_struct('b', named_struct('j', named_struct('m', 1)), 'a', array(1)) AS s
+            )
+            """,
+        ]:
+            assert sorted(r[0] for r in spark.sql(query).collect()) == [
+                "{{{1}}, [1]}",
+                "{{{null}}, [null]}",
+            ]
+
+        assert sorted(
+            str(r[0])
+            for r in spark.sql(
+                """
+                SELECT CAST(s AS STRING) FROM (
+                    SELECT named_struct('a', array(1), 'b', 'hello') AS s
+                    UNION ALL
+                    SELECT CAST(NULL AS STRUCT<b: ARRAY<INT>, a: STRING>) AS s
+                    UNION ALL
+                    SELECT named_struct('b', array(2), 'a', 'world') AS s
+                )
+                """
+            ).collect()
+        ) == ["None", "{[1], hello}", "{[2], world}"]
+
+        assert sorted(
+            tuple(r)
+            for r in spark.sql(
+                """
+                SELECT CAST(a AS STRING), CAST(m AS STRING) FROM (
+                    SELECT
+                        array(named_struct('a', array(1), 'b', 'hi')) AS a,
+                        map('k', named_struct('a', array(1), 'b', 'hi')) AS m
+                    UNION ALL
+                    SELECT
+                        array(named_struct('b', array(CAST(NULL AS INT)), 'a', 'yo')) AS a,
+                        map('k', named_struct('b', array(CAST(NULL AS INT)), 'a', 'yo')) AS m
+                )
+                """
+            ).collect()
+        ) == [
+            ("[{[1], hi}]", "{k -> {[1], hi}}"),
+            ("[{[null], yo}]", "{k -> {[null], yo}}"),
+        ]
+
+        # 5. TIMESTAMP_NTZ + TIMESTAMP with mismatched inner struct names inside ARRAY / MAP must still reject.
+        for bad_sql in [
+            """
+            SELECT array(named_struct('t', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'a', 1)) AS arr
+            UNION ALL
+            SELECT array(named_struct('t', TIMESTAMP '2024-07-15 12:00:00', 'x', 2)) AS arr
+            """,
+            """
+            SELECT map('k', named_struct('t', TIMESTAMP_NTZ '2024-07-15 12:00:00', 'a', 1)) AS m
+            UNION ALL
+            SELECT map('k', named_struct('t', TIMESTAMP '2024-07-15 12:00:00', 'x', 2)) AS m
+            """,
+        ]:
+            with pytest.raises(Exception):  # noqa: B017, PT011
+                spark.sql(bad_sql).collect()
+
+        # 6. Arrow UUID extension metadata and physical encodings in swapped-name positional UNION ALL.
+        if not is_jvm_spark():
+            uuid_bytes = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"
+            uuid_meta = {b"ARROW:extension:name": b"arrow.uuid"}
+            s_uuid_l = pa.StructArray.from_arrays(
+                [pa.array([uuid_bytes], type=pa.binary(16)), pa.array([10], type=pa.int32())],
+                fields=[
+                    pa.field("a", pa.binary(16), nullable=False, metadata=uuid_meta),
+                    pa.field("b", pa.int32(), nullable=False),
+                ],
+            )
+            s_uuid_r = pa.StructArray.from_arrays(
+                [pa.array([uuid_bytes], type=pa.binary(16)), pa.array([20], type=pa.int32())],
+                fields=[
+                    pa.field("b", pa.binary(16), nullable=False, metadata=uuid_meta),
+                    pa.field("a", pa.int32(), nullable=False),
+                ],
+            )
+            arr_left = pa.StructArray.from_arrays(
+                [
+                    pa.array([[1]], type=pa.list_(pa.field("item", pa.int32(), nullable=False))),
+                    pa.array(["hi"], type=pa.string_view()),
+                ],
+                fields=[
+                    pa.field("a", pa.list_(pa.field("item", pa.int32(), nullable=False)), nullable=False),
+                    pa.field("b", pa.string_view(), nullable=False),
+                ],
+            )
+            arr_right = pa.StructArray.from_arrays(
+                [
+                    pa.array([[None]], type=pa.large_list(pa.field("item", pa.int32(), nullable=True))),
+                    pa.array(["yo"], type=pa.large_utf8()),
+                ],
+                fields=[
+                    pa.field("b", pa.large_list(pa.field("item", pa.int32(), nullable=True)), nullable=False),
+                    pa.field("a", pa.large_utf8(), nullable=False),
+                ],
+            )
+            st_bin_l = pa.StructArray.from_arrays(
+                [
+                    pa.array([b"ab"], type=pa.binary_view()),
+                    pa.array([[1]], type=pa.list_view(pa.field("item", pa.int32(), nullable=False))),
+                ],
+                fields=[
+                    pa.field("a", pa.binary_view(), nullable=False),
+                    pa.field("b", pa.list_view(pa.field("item", pa.int32(), nullable=False)), nullable=False),
+                ],
+            )
+            st_bin_r = pa.StructArray.from_arrays(
+                [
+                    pa.array([b"cd"], type=pa.large_binary()),
+                    pa.array([[None]], type=pa.list_(pa.field("item", pa.int32(), nullable=True))),
+                ],
+                fields=[
+                    pa.field("b", pa.large_binary(), nullable=False),
+                    pa.field("a", pa.list_(pa.field("item", pa.int32(), nullable=True)), nullable=False),
+                ],
+            )
+            arrow_file = tmp_path / "positional_union_swapped_9d.arrow"
+            tbl = pa.table(
+                {
+                    "uuid_l": s_uuid_l,
+                    "uuid_r": s_uuid_r,
+                    "dict8_l": pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int8()), arr_left),
+                    "dict16_r": pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int16()), arr_right),
+                    "ree_l": pa.RunEndEncodedArray.from_arrays(pa.array([1], type=pa.int32()), arr_left),
+                    "plain_r": arr_right,
+                    "bin_l": st_bin_l,
+                    "bin_r": st_bin_r,
+                }
+            )
+            with pa.OSFile(str(arrow_file), "wb") as sink, ipc.new_file(sink, tbl.schema) as writer:
+                writer.write_table(tbl)
+            spark.read.format("arrow").load(str(arrow_file)).createOrReplaceTempView("v_arrow_swapped_9d")
+
+            assert sorted(
+                tuple(r)
+                for r in spark.sql(
+                    "SELECT typeof(s), CAST(s AS STRING) FROM (SELECT uuid_l AS s FROM v_arrow_swapped_9d UNION ALL SELECT uuid_r AS s FROM v_arrow_swapped_9d)"
+                ).collect()
+            ) == [
+                ("struct<a:uuid,b:int>", "{[00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F], 10}"),
+                ("struct<a:uuid,b:int>", "{[00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F], 20}"),
+            ]
+            for left_col, right_col in [
+                ("dict8_l", "dict16_r"),
+                ("dict8_l", "plain_r"),
+                ("ree_l", "plain_r"),
+            ]:
+                assert sorted(
+                    tuple(r)
+                    for r in spark.sql(
+                        f"SELECT typeof(s), CAST(s AS STRING) FROM (SELECT {left_col} AS s FROM v_arrow_swapped_9d UNION ALL SELECT {right_col} AS s FROM v_arrow_swapped_9d)"  # noqa: S608
+                    ).collect()
+                ) == [
+                    ("struct<a:array<int>,b:string>", "{[1], hi}"),
+                    ("struct<a:array<int>,b:string>", "{[null], yo}"),
+                ]
+            assert sorted(
+                tuple(r)
+                for r in spark.sql(
+                    "SELECT typeof(s), CAST(s AS STRING) FROM (SELECT bin_l AS s FROM v_arrow_swapped_9d UNION ALL SELECT bin_r AS s FROM v_arrow_swapped_9d)"
+                ).collect()
+            ) == [
+                ("struct<a:binary,b:array<int>>", "{[61 62], [1]}"),
+                ("struct<a:binary,b:array<int>>", "{[63 64], [null]}"),
+            ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+        spark.conf.set("spark.sql.ansi.enabled", prev_ansi)
