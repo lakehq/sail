@@ -338,7 +338,11 @@ fn time_truncate_output_field(source: &Field, target: &Field) -> Field {
         merged_child_type(Some(source.data_type()), target.data_type())
     };
     let metadata = sync_top_level_type_metadata(source.metadata(), target.metadata());
-    let field = Field::new(target.name(), data_type, source.is_nullable());
+    let field = Field::new(
+        target.name(),
+        data_type,
+        source.is_nullable() || target.is_nullable(),
+    );
     if metadata.is_empty() {
         field
     } else {
@@ -690,6 +694,7 @@ fn is_already_time_truncated_to(expr: &Expr, clean_target: &Field) -> bool {
             .is_some_and(|tt| {
                 tt.target().data_type() == clean_target.data_type()
                     && tt.target().metadata() == clean_target.metadata()
+                    && (!clean_target.is_nullable() || tt.target().is_nullable())
             }),
         Expr::Cast(cast) if cast.field.data_type() == clean_target.data_type() => {
             is_already_time_truncated_to(&cast.expr, clean_target)
@@ -737,7 +742,9 @@ fn truncate_time_expr_inner(
     mode: StructMatchMode,
 ) -> Expr {
     if field_needs_time_truncation_inner(src_field, target_field, mode) {
-        let clean_target = Arc::new(clean_target_field(target_field));
+        let out_nullable = src_field
+            .is_some_and(|sf| crate::metadata::cast_output_nullable(sf, target_field.data_type()));
+        let clean_target = Arc::new(clean_target_field(target_field).with_nullable(out_nullable));
         if is_already_time_truncated_to(&expr, &clean_target) {
             expr
         } else {

@@ -7378,3 +7378,380 @@ def test_union_dup_struct_time_precision_uint64_and_ree_union_coercion(spark, tm
     finally:
         spark.conf.set("spark.sql.session.timeZone", orig_tz)
         spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+
+
+def test_time_union_ree_nonnull_and_nary_widening(spark, tmp_path):
+    """Regression coverage for >32,767-row REE-in-Union extraction, non-nullable nested Union nullability,
+    and permutation-invariant n-ary lockstep Union widening."""
+    import pyarrow as pa
+    import pyarrow.ipc as pa_ipc
+
+    orig_tz = spark.conf.get("spark.sql.session.timeZone")
+    orig_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    orig_batch = spark.conf.get("spark.sql.execution.arrow.maxRecordsPerBatch")
+    try:
+        spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", "65536")
+
+        base_s = 12 * 3600
+        base_us = base_s * 1_000_000
+        base_ns = base_s * 1_000_000_000
+
+        # 1. > i16::MAX (33,000 rows) Dictionary / REE wrapping Union([REE(Int16, Time64/Timestamp), Int32])
+        n = 33_000
+        ree16_t9 = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1], type=pa.int16()),
+            pa.array([base_ns + 120_000_000], type=pa.time64("ns")),
+        )
+        ree16_t9_sparse = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1, 2], type=pa.int16()),
+            pa.array([base_ns + 120_000_000, None], type=pa.time64("ns")),
+        )
+        ree16_ts = pa.RunEndEncodedArray.from_arrays(
+            pa.array([1], type=pa.int16()),
+            pa.array([1_704_067_200_000_000], type=pa.timestamp("us", tz="UTC")),
+        )
+        du_ree16_t9 = pa.UnionArray.from_dense(
+            pa.array([0, 1], type=pa.int8()),
+            pa.array([0, 0], type=pa.int32()),
+            [ree16_t9, pa.array([7], type=pa.int32())],
+            field_names=["rt", "i"],
+        )
+        su_ree16_t9 = pa.UnionArray.from_sparse(
+            pa.array([0, 1], type=pa.int8()),
+            [ree16_t9_sparse, pa.array([None, 7], type=pa.int32())],
+            field_names=["rt", "i"],
+        )
+        du_ree16_ts = pa.UnionArray.from_dense(
+            pa.array([0, 1], type=pa.int8()),
+            pa.array([0, 0], type=pa.int32()),
+            [ree16_ts, pa.array([7], type=pa.int32())],
+            field_names=["rts", "i"],
+        )
+        dict_keys = pa.array([0 if i % 2 == 0 else 1 for i in range(n)], type=pa.int8())
+        dict_keys_null = pa.array([None if i == 0 else (0 if i % 2 == 0 else 1) for i in range(n)], type=pa.int8())
+        du_ree16_nn = pa.UnionArray.from_buffers(
+            pa.dense_union(
+                [
+                    pa.field("rt", ree16_t9.type, nullable=False),
+                    pa.field("i", pa.int32(), nullable=False),
+                ]
+            ),
+            2,
+            [None, pa.array([0, 1], type=pa.int8()).buffers()[1], pa.array([0, 0], type=pa.int32()).buffers()[1]],
+            children=[ree16_t9, pa.array([7], type=pa.int32())],
+        )
+        ree32_du = pa.RunEndEncodedArray.from_arrays(
+            pa.array([n // 2, n], type=pa.int32()),
+            du_ree16_t9,
+        )
+        ree32_su = pa.RunEndEncodedArray.from_arrays(
+            pa.array([n // 2, n], type=pa.int32()),
+            su_ree16_t9,
+        )
+        tbl_big = pa.table(
+            {
+                "dict_du_t9": pa.DictionaryArray.from_arrays(dict_keys, du_ree16_t9),
+                "dict_su_t9": pa.DictionaryArray.from_arrays(dict_keys, su_ree16_t9),
+                "dict_du_ts": pa.DictionaryArray.from_arrays(dict_keys, du_ree16_ts),
+                "dict_du_nn_null": pa.DictionaryArray.from_arrays(dict_keys_null, du_ree16_nn),
+                "ree32_du_t9": ree32_du,
+                "ree32_su_t9": ree32_su,
+            }
+        )
+        big_path = tmp_path / "union_8m_big.arrow"
+        with pa_ipc.new_file(big_path, tbl_big.schema) as writer:
+            writer.write_table(tbl_big)
+        spark.read.format("arrow").load(str(big_path)).createOrReplaceTempView("v_8m_big")
+
+        big_row = spark.sql(
+            "SELECT "
+            "COUNT(CAST(dict_du_t9 AS STRING)), MIN(CAST(dict_du_t9 AS STRING)), "
+            "COUNT(CAST(dict_su_t9 AS STRING)), MIN(CAST(dict_su_t9 AS STRING)), "
+            "COUNT(CAST(dict_du_ts AS STRING)), MIN(CAST(dict_du_ts AS STRING)), "
+            "COUNT(CAST(dict_du_nn_null AS STRING)), MIN(CAST(dict_du_nn_null AS STRING)), "
+            "COUNT(CAST(ree32_du_t9 AS STRING)), MIN(CAST(ree32_du_t9 AS STRING)), "
+            "COUNT(CAST(ree32_su_t9 AS STRING)), MIN(CAST(ree32_su_t9 AS STRING)) "
+            "FROM v_8m_big"
+        ).collect()[0]
+        assert tuple(big_row) == (
+            n // 2,
+            "12:00:00.12",
+            n // 2,
+            "12:00:00.12",
+            n // 2,
+            "2023-12-31 19:00:00",
+            n // 2 - 1,
+            "12:00:00.12",
+            n // 2,
+            "12:00:00.12",
+            n // 2,
+            "12:00:00.12",
+        )
+
+        # 2. Non-nullable flat and nested Union nullability propagation
+        flat_u_nn_type = pa.dense_union(
+            [
+                pa.field("t", pa.time64("us"), nullable=False),
+                pa.field("i", pa.int32(), nullable=False),
+            ]
+        )
+        flat_u_nn = pa.UnionArray.from_buffers(
+            flat_u_nn_type,
+            3,
+            [None, pa.array([0, 1, 0], type=pa.int8()).buffers()[1], pa.array([0, 0, 1], type=pa.int32()).buffers()[1]],
+            children=[
+                pa.array([base_us + 120_000, base_us + 340_000], type=pa.time64("us")),
+                pa.array([9], type=pa.int32()),
+            ],
+        )
+        inner_su_nn_type = pa.sparse_union(
+            [
+                pa.field("t", pa.time64("ns"), nullable=False),
+                pa.field("i", pa.int32(), nullable=False),
+            ]
+        )
+        inner_su_nn = pa.UnionArray.from_buffers(
+            inner_su_nn_type,
+            3,
+            [None, pa.array([0, 1, 0], type=pa.int8()).buffers()[1]],
+            children=[
+                pa.array([base_ns + 120_000_000, base_ns, base_ns + 340_000_000], type=pa.time64("ns")),
+                pa.array([0, 9, 0], type=pa.int32()),
+            ],
+        )
+        nested_su_nn_type = pa.sparse_union([pa.field("inner", inner_su_nn_type, nullable=False)])
+        nested_su_nn = pa.UnionArray.from_buffers(
+            nested_su_nn_type,
+            3,
+            [None, pa.array([0, 0, 0], type=pa.int8()).buffers()[1]],
+            children=[inner_su_nn],
+        )
+        nn_schema = pa.schema(
+            [
+                pa.field("id", pa.int32(), nullable=False),
+                pa.field("flat_u_nn", flat_u_nn_type, nullable=False),
+                pa.field("flat_u_nn_meta", flat_u_nn_type, nullable=False, metadata={b"custom": b"v"}),
+                pa.field("nested_u_nn", nested_su_nn_type, nullable=False),
+                pa.field("nested_u_nn_meta", nested_su_nn_type, nullable=False, metadata={b"custom": b"v"}),
+            ]
+        )
+        tbl_nn = pa.Table.from_arrays(
+            [pa.array([0, 1, 2], type=pa.int32()), flat_u_nn, flat_u_nn, nested_su_nn, nested_su_nn],
+            schema=nn_schema,
+        )
+        nn_path = tmp_path / "union_8m_nn.arrow"
+        with pa_ipc.new_file(nn_path, tbl_nn.schema) as writer:
+            writer.write_table(tbl_nn)
+
+        from pyspark.sql.connect.dataframe import DataFrame
+        from pyspark.sql.connect.plan import LocalRelation
+
+        for nn_df in (
+            DataFrame(LocalRelation(tbl_nn), spark),
+            spark.read.format("arrow").load(str(nn_path)),
+        ):
+            nn_df.createOrReplaceTempView("v_8m_nn")
+            for str_sql, where_sql, t2_sql in (
+                (
+                    "SELECT id, CAST(flat_u_nn AS STRING) AS s, CAST(flat_u_nn AS STRING) IS NULL AS is_n, "
+                    "COALESCE(CAST(flat_u_nn AS STRING), 'FB') AS coal FROM v_8m_nn ORDER BY id",
+                    "SELECT id FROM v_8m_nn WHERE CAST(flat_u_nn AS STRING) IS NULL",
+                    "SELECT id, CAST(CAST(flat_u_nn AS TIME(2)) AS STRING) AS s, CAST(flat_u_nn AS TIME(2)) IS NULL AS is_n, "
+                    "CAST(COALESCE(CAST(flat_u_nn AS TIME(2)), TIME '00:00:00') AS STRING) AS coal "
+                    "FROM v_8m_nn ORDER BY id",
+                ),
+                (
+                    "SELECT id, CAST(flat_u_nn_meta AS STRING) AS s, CAST(flat_u_nn_meta AS STRING) IS NULL AS is_n, "
+                    "COALESCE(CAST(flat_u_nn_meta AS STRING), 'FB') AS coal FROM v_8m_nn ORDER BY id",
+                    "SELECT id FROM v_8m_nn WHERE CAST(flat_u_nn_meta AS STRING) IS NULL",
+                    "SELECT id, CAST(CAST(flat_u_nn_meta AS TIME(2)) AS STRING) AS s, CAST(flat_u_nn_meta AS TIME(2)) IS NULL AS is_n, "
+                    "CAST(COALESCE(CAST(flat_u_nn_meta AS TIME(2)), TIME '00:00:00') AS STRING) AS coal "
+                    "FROM v_8m_nn ORDER BY id",
+                ),
+                (
+                    "SELECT id, CAST(nested_u_nn AS STRING) AS s, CAST(nested_u_nn AS STRING) IS NULL AS is_n, "
+                    "COALESCE(CAST(nested_u_nn AS STRING), 'FB') AS coal FROM v_8m_nn ORDER BY id",
+                    "SELECT id FROM v_8m_nn WHERE CAST(nested_u_nn AS STRING) IS NULL",
+                    "SELECT id, CAST(CAST(nested_u_nn AS TIME(2)) AS STRING) AS s, CAST(nested_u_nn AS TIME(2)) IS NULL AS is_n, "
+                    "CAST(COALESCE(CAST(nested_u_nn AS TIME(2)), TIME '00:00:00') AS STRING) AS coal "
+                    "FROM v_8m_nn ORDER BY id",
+                ),
+                (
+                    "SELECT id, CAST(nested_u_nn_meta AS STRING) AS s, CAST(nested_u_nn_meta AS STRING) IS NULL AS is_n, "
+                    "COALESCE(CAST(nested_u_nn_meta AS STRING), 'FB') AS coal FROM v_8m_nn ORDER BY id",
+                    "SELECT id FROM v_8m_nn WHERE CAST(nested_u_nn_meta AS STRING) IS NULL",
+                    "SELECT id, CAST(CAST(nested_u_nn_meta AS TIME(2)) AS STRING) AS s, CAST(nested_u_nn_meta AS TIME(2)) IS NULL AS is_n, "
+                    "CAST(COALESCE(CAST(nested_u_nn_meta AS TIME(2)), TIME '00:00:00') AS STRING) AS coal "
+                    "FROM v_8m_nn ORDER BY id",
+                ),
+            ):
+                str_df = spark.sql(str_sql)
+                assert str_df.schema["s"].nullable is True
+                assert [tuple(r) for r in str_df.collect()] == [
+                    (0, "12:00:00.12", False, "12:00:00.12"),
+                    (1, None, True, "FB"),
+                    (2, "12:00:00.34", False, "12:00:00.34"),
+                ]
+                assert [tuple(r) for r in spark.sql(where_sql).collect()] == [(1,)]
+
+                t2_df = spark.sql(t2_sql)
+                assert t2_df.schema["s"].nullable is True
+                assert [tuple(r) for r in t2_df.collect()] == [
+                    (0, "12:00:00.12", False, "12:00:00.12"),
+                    (1, None, True, "00:00:00"),
+                    (2, "12:00:00.34", False, "12:00:00.34"),
+                ]
+
+        # 3. Permutation-invariant n-ary lockstep Union widening across IN, NOT IN, BETWEEN, CASE, GREATEST, LEAST
+        u1 = pa.UnionArray.from_dense(
+            pa.array([1, 0, 1], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([10], type=pa.int32()),
+                pa.array([base_ns + 1, base_ns + 2], type=pa.time64("ns")),
+            ],
+            field_names=["i", "ns"],
+        )
+        u2 = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_us + 120_000, base_us + 340_000], type=pa.time64("us")),
+                pa.array(["x"], type=pa.string()),
+            ],
+            field_names=["us", "s"],
+        )
+        t0 = pa.array([base_s, base_s, base_s], type=pa.time32("s"))
+        tbl_nary = pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int32()),
+                "t0": t0,
+                "u1": u1,
+                "u2": u2,
+            }
+        )
+        nary_path = tmp_path / "union_8m_nary.arrow"
+        with pa_ipc.new_file(nary_path, tbl_nary.schema) as writer:
+            writer.write_table(tbl_nary)
+        spark.read.format("arrow").load(str(nary_path)).createOrReplaceTempView("v_8m_nary")
+
+        expected_in = [(0, False), (1, None), (2, False)]
+        expected_not_in = [(0, True), (1, None), (2, True)]
+        for sql in (
+            "SELECT id, t0 IN (u1, u2) FROM v_8m_nary ORDER BY id",
+            "SELECT id, t0 IN (u2, u1) FROM v_8m_nary ORDER BY id",
+            "SELECT id, u1 IN (u2, t0) FROM v_8m_nary ORDER BY id",
+            "SELECT id, u1 IN (t0, u2) FROM v_8m_nary ORDER BY id",
+        ):
+            assert [tuple(r) for r in spark.sql(sql).collect()] == expected_in
+        for sql in (
+            "SELECT id, t0 NOT IN (u1, u2) FROM v_8m_nary ORDER BY id",
+            "SELECT id, t0 NOT IN (u2, u1) FROM v_8m_nary ORDER BY id",
+        ):
+            assert [tuple(r) for r in spark.sql(sql).collect()] == expected_not_in
+
+        for gl_sql in (
+            "SELECT id, typeof(greatest(t0, u1, u2)), CAST(greatest(t0, u1, u2) AS STRING), "
+            "typeof(least(t0, u1, u2)), CAST(least(t0, u1, u2) AS STRING) FROM v_8m_nary ORDER BY id",
+            "SELECT id, typeof(greatest(t0, u2, u1)), CAST(greatest(t0, u2, u1) AS STRING), "
+            "typeof(least(t0, u2, u1)), CAST(least(t0, u2, u1) AS STRING) FROM v_8m_nary ORDER BY id",
+            "SELECT id, typeof(greatest(u1, t0, u2)), CAST(greatest(u1, t0, u2) AS STRING), "
+            "typeof(least(u1, t0, u2)), CAST(least(u1, t0, u2) AS STRING) FROM v_8m_nary ORDER BY id",
+            "SELECT id, typeof(greatest(u1, u2, t0)), CAST(greatest(u1, u2, t0) AS STRING), "
+            "typeof(least(u1, u2, t0)), CAST(least(u1, u2, t0) AS STRING) FROM v_8m_nary ORDER BY id",
+            "SELECT id, typeof(greatest(u2, t0, u1)), CAST(greatest(u2, t0, u1) AS STRING), "
+            "typeof(least(u2, t0, u1)), CAST(least(u2, t0, u1) AS STRING) FROM v_8m_nary ORDER BY id",
+            "SELECT id, typeof(greatest(u2, u1, t0)), CAST(greatest(u2, u1, t0) AS STRING), "
+            "typeof(least(u2, u1, t0)), CAST(least(u2, u1, t0) AS STRING) FROM v_8m_nary ORDER BY id",
+        ):
+            gl_rows = spark.sql(gl_sql).collect()
+            assert [tuple(r) for r in gl_rows] == [
+                (0, "time(9)", "12:00:00.12", "time(9)", "12:00:00"),
+                (1, "time(9)", "12:00:00", "time(9)", "12:00:00"),
+                (2, "time(9)", "12:00:00.34", "time(9)", "12:00:00"),
+            ]
+
+        # Test greatest/least where u1 is the true max (t0 & u2_small = 12:00:00) and where u1 is the true min
+        u2_small = pa.UnionArray.from_dense(
+            pa.array([0, 1, 0], type=pa.int8()),
+            pa.array([0, 0, 1], type=pa.int32()),
+            [
+                pa.array([base_us, base_us], type=pa.time64("us")),
+                pa.array(["x"], type=pa.string()),
+            ],
+            field_names=["us", "s"],
+        )
+        t0_hi = pa.array([base_s + 1, base_s + 1, base_s + 1], type=pa.time32("s"))
+        tbl_nary2 = pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int32()),
+                "t0": t0,
+                "t0_hi": t0_hi,
+                "u1": u1,
+                "u2": u2,
+                "u2_small": u2_small,
+            }
+        )
+        nary2_path = tmp_path / "union_8m_nary2.arrow"
+        with pa_ipc.new_file(nary2_path, tbl_nary2.schema) as writer:
+            writer.write_table(tbl_nary2)
+        spark.read.format("arrow").load(str(nary2_path)).createOrReplaceTempView("v_8m_nary2")
+        for g_sql in (
+            "SELECT id, typeof(greatest(t0, u1, u2_small)), CAST(greatest(t0, u1, u2_small) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(greatest(t0, u2_small, u1)), CAST(greatest(t0, u2_small, u1) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(greatest(u1, t0, u2_small)), CAST(greatest(u1, t0, u2_small) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(greatest(u1, u2_small, t0)), CAST(greatest(u1, u2_small, t0) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(greatest(u2_small, t0, u1)), CAST(greatest(u2_small, t0, u1) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(greatest(u2_small, u1, t0)), CAST(greatest(u2_small, u1, t0) AS STRING) FROM v_8m_nary2 ORDER BY id",
+        ):
+            assert [tuple(r) for r in spark.sql(g_sql).collect()] == [
+                (0, "time(9)", "12:00:00.000000001"),
+                (1, "time(9)", "12:00:00"),
+                (2, "time(9)", "12:00:00.000000002"),
+            ]
+        for l_sql in (
+            "SELECT id, typeof(least(t0_hi, u1, u2)), CAST(least(t0_hi, u1, u2) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(least(t0_hi, u2, u1)), CAST(least(t0_hi, u2, u1) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(least(u1, t0_hi, u2)), CAST(least(u1, t0_hi, u2) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(least(u1, u2, t0_hi)), CAST(least(u1, u2, t0_hi) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(least(u2, t0_hi, u1)), CAST(least(u2, t0_hi, u1) AS STRING) FROM v_8m_nary2 ORDER BY id",
+            "SELECT id, typeof(least(u2, u1, t0_hi)), CAST(least(u2, u1, t0_hi) AS STRING) FROM v_8m_nary2 ORDER BY id",
+        ):
+            assert [tuple(r) for r in spark.sql(l_sql).collect()] == [
+                (0, "time(9)", "12:00:00.000000001"),
+                (1, "time(9)", "12:00:01"),
+                (2, "time(9)", "12:00:00.000000002"),
+            ]
+
+        assert [
+            tuple(r)
+            for r in spark.sql(
+                "SELECT id, (u1 BETWEEN t0 AND u2), (t0 BETWEEN u1 AND u2), "
+                "(t0 BETWEEN u2 AND u1), (u2 BETWEEN t0 AND u1) "
+                "FROM v_8m_nary ORDER BY id"
+            ).collect()
+        ] == [
+            (0, True, False, False, False),
+            (1, None, None, None, None),
+            (2, True, False, False, False),
+        ]
+
+        assert [
+            tuple(r)
+            for r in spark.sql(
+                "SELECT id, "
+                "(CASE t0 WHEN u1 THEN 'u1' WHEN u2 THEN 'u2' ELSE 'none' END), "
+                "(CASE t0 WHEN u2 THEN 'u2' WHEN u1 THEN 'u1' ELSE 'none' END) "
+                "FROM v_8m_nary ORDER BY id"
+            ).collect()
+        ] == [
+            (0, "none", "none"),
+            (1, "none", "none"),
+            (2, "none", "none"),
+        ]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", orig_tz)
+        spark.conf.set("spark.sql.ansi.enabled", orig_ansi)
+        spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", orig_batch)

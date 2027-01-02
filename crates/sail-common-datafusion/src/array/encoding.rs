@@ -8,7 +8,7 @@ use datafusion::arrow::array::{
     make_array, new_empty_array,
 };
 use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, take};
+use datafusion::arrow::compute::{CastOptions, cast_with_options, take};
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, ArrowPrimitiveType, DataType, Field, RunEndIndexType,
 };
@@ -412,38 +412,73 @@ pub fn unpack_encoded_scalar_ref(mut scalar: &ScalarValue) -> &ScalarValue {
 
 /// Unpacks outer `Dictionary` and `RunEndEncoded` layers on `array` to its underlying leaf
 /// `ArrayRef`, handling nested `Dictionary`/`RunEndEncoded` combinations and `Union` leaves.
+///
+/// Inner encodings are unpacked on the compact dictionary values / active run slice before
+/// expanding outer indices so narrow `Int16` run-end indices never overflow `arrow_select::take`
+/// when the outer logical length exceeds `i16::MAX`.
 pub fn unpack_encoded_array(array: &ArrayRef) -> Result<ArrayRef> {
     let leaf = unwrap_dictionary_and_ree(array.data_type());
     if leaf == array.data_type() {
         return Ok(Arc::clone(array));
     }
-    if matches!(leaf, DataType::Union(_, _)) || !can_take_null_indices(leaf) {
-        return match array.data_type() {
-            DataType::Dictionary(_, _) => downcast_dictionary_array! {
-                array => {
-                    let take_src = if array.keys().null_count() > 0
-                        && !can_take_null_indices(array.values().data_type())
-                    {
-                        make_take_null_safe(array.values())?
-                    } else {
-                        Arc::clone(array.values())
-                    };
-                    unpack_encoded_array(&take(take_src.as_ref(), array.keys(), None)?)
-                }
-                other => Err(DataFusionError::Plan(format!(
-                    "Unsupported Dictionary key type: {other}"
-                ))),
-            },
-            DataType::RunEndEncoded(src_re, _) => {
-                let step = dispatch_run_end!(src_re.data_type(), |K| {
-                    unpack_run_array_typed::<K>(array)
-                })?;
-                unpack_encoded_array(&step)
-            }
-            _ => Ok(Arc::clone(array)),
-        };
+    if array.is_empty() {
+        return Ok(new_empty_array(leaf));
     }
-    Ok(cast(array.as_ref(), leaf)?)
+    match array.data_type() {
+        DataType::Dictionary(_, _) => downcast_dictionary_array! {
+            array => {
+                let values = unpack_encoded_array(array.values())?;
+                let take_src = if array.keys().null_count() > 0
+                    && !can_take_null_indices(values.data_type())
+                {
+                    make_take_null_safe(&values)?
+                } else {
+                    values
+                };
+                Ok(take(take_src.as_ref(), array.keys(), None)?)
+            }
+            other => Err(DataFusionError::Plan(format!(
+                "Unsupported Dictionary key type: {other}"
+            ))),
+        },
+        DataType::RunEndEncoded(src_re, _) => dispatch_run_end!(src_re.data_type(), |K| {
+            let run_array = array
+                .as_any()
+                .downcast_ref::<RunArray<K>>()
+                .ok_or_else(|| {
+                    DataFusionError::Internal("Failed to downcast RunArray".to_string())
+                })?;
+            let active_values = run_array.values_slice();
+            let values = unpack_encoded_array(&active_values)?;
+            let (_, indices) = scan_run_array_runs(run_array, None, true)?;
+            let idx_array = Int32Array::from(indices.unwrap_or_default());
+            Ok(take(values.as_ref(), &idx_array, None)?)
+        }),
+        _ => Ok(Arc::clone(array)),
+    }
+}
+
+fn has_outer_run_end_encoding(mut data_type: &DataType) -> bool {
+    loop {
+        match data_type {
+            DataType::RunEndEncoded(_, _) => return true,
+            DataType::Dictionary(_, values) => data_type = values.as_ref(),
+            _ => return false,
+        }
+    }
+}
+
+fn prepare_union_take_source(array: ArrayRef, has_null_indices: bool) -> Result<ArrayRef> {
+    let unpacked = if has_outer_run_end_encoding(array.data_type()) {
+        unpack_encoded_array(&array)?
+    } else {
+        array
+    };
+    if has_null_indices && !can_take_null_indices(unpacked.data_type()) {
+        make_take_null_safe(&unpacked)
+    } else {
+        Ok(unpacked)
+    }
 }
 
 /// Extracts the single variant selected by Arrow's `union_extract_by_type` for `target_type`
@@ -455,15 +490,53 @@ pub fn extract_union_cast_array(array: &ArrayRef, target_type: &DataType) -> Res
             let union_array = array.as_any().downcast_ref::<UnionArray>().ok_or_else(|| {
                 DataFusionError::Internal(format!("Expected UnionArray, got {}", array.data_type()))
             })?;
-            let (type_id, _) = crate::data_type::resolve_union_cast_variant(fields, target_type)
-                .ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "Cannot cast Union {} to {target_type}",
-                        array.data_type()
-                    ))
-                })?;
-            let extracted = arrow_select::union_extract::union_extract_by_id(union_array, type_id)?;
-            extract_union_cast_array(&extracted, target_type)
+            let (type_id, selected_field) =
+                crate::data_type::resolve_union_cast_variant(fields, target_type).ok_or_else(
+                    || {
+                        DataFusionError::Execution(format!(
+                            "Cannot cast Union {} to {target_type}",
+                            array.data_type()
+                        ))
+                    },
+                )?;
+            let selected_child = union_array.child(type_id);
+            let extracted_child = extract_union_cast_array(selected_child, target_type)?;
+            let prepared_child = prepare_union_take_source(extracted_child, fields.len() > 1)?;
+            if Arc::ptr_eq(&prepared_child, selected_child) {
+                Ok(arrow_select::union_extract::union_extract_by_id(
+                    union_array,
+                    type_id,
+                )?)
+            } else {
+                let mut new_fields = Vec::with_capacity(fields.len());
+                let mut new_children = Vec::with_capacity(fields.len());
+                for (id, f) in fields.iter() {
+                    if id == type_id {
+                        let nf = Arc::new(
+                            selected_field
+                                .as_ref()
+                                .clone()
+                                .with_data_type(prepared_child.data_type().clone())
+                                .with_nullable(true),
+                        );
+                        new_fields.push((id, nf));
+                        new_children.push(Arc::clone(&prepared_child));
+                    } else {
+                        new_fields.push((id, Arc::clone(f)));
+                        new_children.push(Arc::clone(union_array.child(id)));
+                    }
+                }
+                let safe_union = UnionArray::try_new(
+                    new_fields.into_iter().collect(),
+                    union_array.type_ids().clone(),
+                    union_array.offsets().cloned(),
+                    new_children,
+                )?;
+                Ok(arrow_select::union_extract::union_extract_by_id(
+                    &safe_union,
+                    type_id,
+                )?)
+            }
         }
         DataType::RunEndEncoded(src_re, values)
             if matches!(
@@ -471,10 +544,25 @@ pub fn extract_union_cast_array(array: &ArrayRef, target_type: &DataType) -> Res
                 DataType::Union(_, _)
             ) =>
         {
-            let step = dispatch_run_end!(src_re.data_type(), |K| {
-                unpack_run_array_typed::<K>(array)
-            })?;
-            extract_union_cast_array(&step, target_type)
+            dispatch_run_end!(src_re.data_type(), |K| {
+                let run_array = array
+                    .as_any()
+                    .downcast_ref::<RunArray<K>>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("Failed to downcast RunArray".to_string())
+                    })?;
+                let active_values = run_array.values_slice();
+                if run_array.is_empty() {
+                    let empty = new_empty_array(active_values.data_type());
+                    let extracted = extract_union_cast_array(&empty, target_type)?;
+                    return prepare_union_take_source(extracted, false);
+                }
+                let extracted_values = extract_union_cast_array(&active_values, target_type)?;
+                let take_src = prepare_union_take_source(extracted_values, false)?;
+                let (_, indices) = scan_run_array_runs(run_array, None, true)?;
+                let idx_array = Int32Array::from(indices.unwrap_or_default());
+                Ok(take(take_src.as_ref(), &idx_array, None)?)
+            })
         }
         DataType::Dictionary(_, values)
             if matches!(
@@ -485,13 +573,10 @@ pub fn extract_union_cast_array(array: &ArrayRef, target_type: &DataType) -> Res
             downcast_dictionary_array! {
                 array => {
                     let extracted_values = extract_union_cast_array(array.values(), target_type)?;
-                    let take_src = if array.keys().null_count() > 0
-                        && !can_take_null_indices(extracted_values.data_type())
-                    {
-                        unpack_encoded_array(&extracted_values)?
-                    } else {
-                        extracted_values
-                    };
+                    let take_src = prepare_union_take_source(
+                        extracted_values,
+                        array.keys().null_count() > 0,
+                    )?;
                     Ok(take(take_src.as_ref(), array.keys(), None)?)
                 }
                 other => Err(DataFusionError::Plan(format!(

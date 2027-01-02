@@ -23,8 +23,8 @@ use sail_common_datafusion::array::container_walk::{
     StructMatchMode, allows_arrow_positional_struct_fallback, is_cross_shell_list_pair,
 };
 use sail_common_datafusion::data_type::{
-    has_aligned_field_names, list_element_field, resolve_union_cast_variant,
-    unwrap_dictionary_and_ree,
+    has_aligned_field_names, list_element_field, logical_values_nullable,
+    resolve_union_cast_variant, union_cast_may_produce_null, unwrap_dictionary_and_ree,
 };
 use sail_common_datafusion::metadata::{data_type_contains_time, effective_cast_target_field};
 use sail_common_datafusion::session::time_zone::{effective_query_start, session_time_zone};
@@ -243,7 +243,8 @@ impl Rewriter<'_> {
                     str_expr
                 } else {
                     let target = if !effective_field.is_nullable()
-                        && matches!(value_leaf, DataType::Union(fields, _) if fields.len() > 1)
+                        && (logical_values_nullable(value_type)
+                            || union_cast_may_produce_null(value_type, effective_field.data_type()))
                     {
                         Arc::new(effective_field.as_ref().clone().with_nullable(true))
                     } else {

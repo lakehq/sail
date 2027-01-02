@@ -14,7 +14,9 @@ use datafusion::logical_expr::{
 use datafusion_expr::ScalarFunctionArgs;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use sail_common_datafusion::array::encoding::{extract_union_cast_array, unpack_encoded_array};
-use sail_common_datafusion::data_type::{logical_values_nullable, unwrap_dictionary_and_ree};
+use sail_common_datafusion::data_type::{
+    logical_values_nullable, union_cast_may_produce_null, unwrap_dictionary_and_ree,
+};
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
@@ -82,13 +84,9 @@ macro_rules! define_to_string_udf {
                         args.arg_fields.len()
                     );
                 };
-                let union_extraction_nullable = matches!(
-                    unwrap_dictionary_and_ree(arg.data_type()),
-                    DataType::Union(fields, _) if fields.len() > 1
-                );
                 let nullable = arg.is_nullable()
                     || logical_values_nullable(arg.data_type())
-                    || union_extraction_nullable;
+                    || union_cast_may_produce_null(arg.data_type(), &$return_type);
                 Ok(Arc::new(Field::new(self.name(), $return_type, nullable)))
             }
 

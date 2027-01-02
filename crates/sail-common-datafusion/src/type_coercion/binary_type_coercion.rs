@@ -1607,6 +1607,9 @@ where
 /// complex types, and accounting for inner nulls exposed when unpacking `Dictionary` or
 /// `RunEndEncoded` fields).
 pub(crate) fn cast_may_produce_null(from: &DataType, to: &DataType) -> bool {
+    if crate::data_type::union_cast_may_produce_null(from, to) {
+        return true;
+    }
     if !matches!(to, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
         && crate::data_type::unpacked_values_nullable(from)
     {
@@ -1767,6 +1770,79 @@ pub fn widen_time_with_union_variants(target: &DataType, data_type: &DataType) -
         }
         _ => Some(target.clone()),
     }
+}
+
+/// Widens a `Time32`/`Time64` target type against all `unions` in lockstep until fixed point
+/// (at most 4 iterations across `s < ms < us < ns`), so n-ary coercion is permutation-invariant
+/// and never truncates a selected `TIME` variant from any union.
+pub fn widen_time_with_unions(unions: &[&DataType], target: &DataType) -> Option<DataType> {
+    if !matches!(target, DataType::Time32(_) | DataType::Time64(_)) {
+        return Some(target.clone());
+    }
+    let mut current = target.clone();
+    loop {
+        let mut next = current.clone();
+        for u in unions {
+            let widened = widen_time_with_union_variants(&current, u)?;
+            next = time_coercion(&next, &widened)?;
+        }
+        if next == current {
+            return Some(current);
+        }
+        current = next;
+    }
+}
+
+/// Computes the common comparison type across `types` using
+/// [`comparison_coercion_with_session_timezone`].
+///
+/// When `types` mixes `Union` (or `Dictionary`/`RunEndEncoded`-wrapped `Union`) inputs with
+/// non-`Union`, non-`Null` inputs, folds the non-`Union` inputs first, widens any resulting
+/// `Time32`/`Time64` target in lockstep across all `Union` inputs via [`widen_time_with_unions`],
+/// and verifies every `Union` input can be coerced to that target.
+pub fn widen_comparison_types_with_unions(
+    types: &[&DataType],
+    session_timezone: Option<&str>,
+) -> Option<DataType> {
+    let (first, rest) = types.split_first()?;
+    let (unions, non_unions): (Vec<&DataType>, Vec<&DataType>) = types
+        .iter()
+        .copied()
+        .filter(|dt| !crate::data_type::unwrap_dictionary_and_ree(dt).is_null())
+        .partition(|dt| {
+            matches!(
+                crate::data_type::unwrap_dictionary_and_ree(dt),
+                DataType::Union(_, _)
+            )
+        });
+    if !unions.is_empty() && !non_unions.is_empty() {
+        let (nu_first, nu_rest) = non_unions.split_first()?;
+        let base_target = nu_rest.iter().try_fold((*nu_first).clone(), |acc, dt| {
+            comparison_coercion_with_session_timezone(&acc, dt, session_timezone)
+        })?;
+        // Coercing a Union with a Dictionary/REE-encoded non-Union unwraps the outer encoding
+        // (matching binary `comparison_coercion`), so resolve against the unwrapped leaf first.
+        let unwrapped_target = crate::data_type::unwrap_dictionary_and_ree(&base_target);
+        let target = widen_time_with_unions(&unions, unwrapped_target)?;
+        if types
+            .iter()
+            .any(|dt| crate::data_type::unwrap_dictionary_and_ree(dt).is_null())
+            && comparison_coercion_with_session_timezone(&DataType::Null, &target, session_timezone)
+                .is_none()
+        {
+            return None;
+        }
+        return unions
+            .iter()
+            .all(|u| {
+                comparison_coercion_with_session_timezone(u, &target, session_timezone)
+                    .is_some_and(|coerced| coerced.equals_datatype(&target))
+            })
+            .then_some(target);
+    }
+    rest.iter().try_fold((*first).clone(), |acc, dt| {
+        comparison_coercion_with_session_timezone(&acc, dt, session_timezone)
+    })
 }
 
 /// Coerce a Union and an "opaque" (non-Union) type for comparison.

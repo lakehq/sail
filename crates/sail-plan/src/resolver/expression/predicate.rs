@@ -16,7 +16,7 @@ use sail_common_datafusion::metadata::{
     data_type_contains_time, unwrap_time_encodings,
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
-    comparison_coercion, try_type_union_resolution,
+    try_type_union_resolution, widen_comparison_types_with_unions,
 };
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
@@ -753,21 +753,12 @@ fn coerce_greatest_least_values(
     {
         return Ok(expr::Expr::ScalarFunction(function));
     }
-    let mut common_dt: Option<DataType> = None;
-    for field in &arg_fields {
-        if field.data_type().is_null() {
-            continue;
-        }
-        let candidate_dt = unwrap_time_encodings(field.data_type());
-        common_dt = match common_dt {
-            None => Some(candidate_dt),
-            Some(prev) => match comparison_coercion(&prev, &candidate_dt) {
-                Some(next) => Some(next),
-                None => return Ok(expr::Expr::ScalarFunction(function)),
-            },
-        };
-    }
-    let Some(common_dt) = common_dt else {
+    let candidate_dts = arg_fields
+        .iter()
+        .map(|field| unwrap_time_encodings(field.data_type()))
+        .collect::<Vec<_>>();
+    let candidate_refs = candidate_dts.iter().collect::<Vec<_>>();
+    let Some(common_dt) = widen_comparison_types_with_unions(&candidate_refs, None) else {
         return Ok(expr::Expr::ScalarFunction(function));
     };
     if !data_type_contains_time(&common_dt) {
@@ -1412,6 +1403,30 @@ impl PlanResolver<'_> {
         let expr = self.resolve_expression(expr, schema, state).await?;
         let low = self.resolve_expression(low, schema, state).await?;
         let high = self.resolve_expression(high, schema, state).await?;
+
+        let (expr, low, high) = if let (Ok((_, ef)), Ok((_, lf)), Ok((_, hf))) = (
+            expr.to_field(schema),
+            low.to_field(schema),
+            high.to_field(schema),
+        ) && [ef.data_type(), lf.data_type(), hf.data_type()]
+            .iter()
+            .any(|dt| matches!(unwrap_dictionary_and_ree(dt), DataType::Union(_, _)))
+            && let Some(common_dt) = widen_comparison_types_with_unions(
+                &[ef.data_type(), lf.data_type(), hf.data_type()],
+                Some(self.config.session_timezone_label().as_ref()),
+            ) {
+            let coerced_target = coerced_type_field(
+                &Field::new("between", common_dt, true),
+                &[ef.as_ref(), lf.as_ref(), hf.as_ref()],
+            )?;
+            (
+                coerce_expr_to_target_field(expr, ef.as_ref(), &coerced_target, schema)?,
+                coerce_expr_to_target_field(low, lf.as_ref(), &coerced_target, schema)?,
+                coerce_expr_to_target_field(high, hf.as_ref(), &coerced_target, schema)?,
+            )
+        } else {
+            (expr, low, high)
+        };
 
         // DataFusion's BETWEEN operator has a bug, so we construct the expression manually.
         let greater_eq = coerce_comparison_predicate(

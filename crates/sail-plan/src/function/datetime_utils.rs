@@ -24,7 +24,7 @@ use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     binary_numeric_coercion, comparison_coercion_with_session_timezone, pure_binary_coercion,
-    string_coercion, time_coercion, values_temporal_coercion, widen_time_with_union_variants,
+    string_coercion, time_coercion, values_temporal_coercion, widen_time_with_unions,
 };
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
@@ -1156,6 +1156,9 @@ fn field_cast_may_produce_null(
     dst: &DataType,
     string_mode: TimeStringCoercion,
 ) -> bool {
+    if sail_common_datafusion::data_type::union_cast_may_produce_null(src, dst) {
+        return true;
+    }
     if !matches!(dst, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
         && sail_common_datafusion::data_type::unpacked_values_nullable(src)
     {
@@ -1480,23 +1483,8 @@ pub(crate) fn widen_common_type(
             .copied()
             .partition(|dt| matches!(dt, DataType::Union(_, _)));
         if !unions.is_empty() && !non_unions.is_empty() {
-            let mut target = widen_common_type(&non_unions, string_mode, session_timezone, true)?;
-            if matches!(target, DataType::Time32(_) | DataType::Time64(_)) {
-                // Widen all unions in lockstep against the current target until fixed point
-                // (at most 4 iterations across `s < ms < us < ns`) so n-ary coercion is
-                // permutation-invariant and never truncates a selected TIME variant.
-                loop {
-                    let mut next = target.clone();
-                    for u in &unions {
-                        let widened = widen_time_with_union_variants(&target, u)?;
-                        next = time_coercion(&next, &widened)?;
-                    }
-                    if next == target {
-                        break;
-                    }
-                    target = next;
-                }
-            }
+            let target = widen_common_type(&non_unions, string_mode, session_timezone, true)?;
+            let target = widen_time_with_unions(&unions, &target)?;
             return unions
                 .iter()
                 .all(|u| can_cast_types(u, &target))

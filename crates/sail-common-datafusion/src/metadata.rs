@@ -490,10 +490,12 @@ pub fn field_has_type_metadata(field: &Field) -> bool {
 }
 
 /// Effective outer nullability after casting `src_field` to `target_dt`, accounting for inner
-/// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns and for top-level
-/// `STRING -> TIMESTAMP` / `STRING -> TIME` casts that can fail or produce NULLs.
+/// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns, `Union` variant
+/// extraction, and top-level `STRING -> TIMESTAMP` / `STRING -> TIME` casts that can fail or
+/// produce NULLs.
 pub fn cast_output_nullable(src_field: &Field, target_dt: &DataType) -> bool {
     src_field.is_nullable()
+        || crate::data_type::union_cast_may_produce_null(src_field.data_type(), target_dt)
         || (!matches!(
             target_dt,
             DataType::Dictionary(..) | DataType::RunEndEncoded(..)
@@ -554,7 +556,7 @@ pub fn effective_cast_target_field(
         } else {
             explicit_cast_target_field(
                 target_field.data_type().clone(),
-                source_field.is_nullable() || is_try,
+                is_try || cast_output_nullable(source_field, target_field.data_type()),
                 preserved_meta,
             )
         }

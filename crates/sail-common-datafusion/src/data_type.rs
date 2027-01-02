@@ -163,6 +163,36 @@ pub fn resolve_union_cast_variant<'a>(
 }
 // SPDX-SnippetEnd
 
+/// Returns `true` when casting a value of `data_type` to `target_type` via Arrow's
+/// `union_extract_by_type` (recursing through `Dictionary`, `RunEndEncoded`, and nested `Union`
+/// layers) can produce `NULL` values even if the outer field is declared non-nullable.
+pub fn union_cast_may_produce_null(
+    mut data_type: &adt::DataType,
+    target_type: &adt::DataType,
+) -> bool {
+    let mut crossed_union = false;
+    loop {
+        let leaf = unwrap_dictionary_and_ree(data_type);
+        if crossed_union && unpacked_values_nullable(data_type) {
+            return true;
+        }
+        if leaf == target_type {
+            return false;
+        }
+        let adt::DataType::Union(fields, _) = leaf else {
+            return false;
+        };
+        let Some((_, selected)) = resolve_union_cast_variant(fields, target_type) else {
+            return false;
+        };
+        if fields.len() > 1 || selected.is_nullable() || selected.data_type().is_null() {
+            return true;
+        }
+        crossed_union = true;
+        data_type = selected.data_type();
+    }
+}
+
 /// Unwraps outer `Dictionary` and `RunEndEncoded` layers on `field`, merging any inner
 /// `RunEndEncoded` value metadata (outer keys take precedence).
 pub fn unwrap_encoded_field(field: &adt::Field) -> adt::Field {
