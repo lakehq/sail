@@ -22,8 +22,8 @@ use sail_common::datetime::calendar::{MILLIS_PER_DAY, unit_rank, unit_scale_fact
 
 use crate::array::encoding::{
     active_dictionary_mask, build_identity_dictionary_typed, build_run_array_for_end_type,
-    dispatch_dict_key, dispatch_run_end, make_take_null_safe, rebuild_dictionary_keys,
-    scan_run_array_runs,
+    contains_narrow_ree_for_take, dispatch_dict_key, dispatch_run_end, make_take_safe,
+    rebuild_dictionary_keys, scan_run_array_runs,
 };
 use crate::array::placeholder::placeholder_array;
 use crate::array::relabel::relabel_array;
@@ -771,6 +771,7 @@ where
                     let can_transform_values_first = array.values().len() < array.len()
                         && !matches!(dst, DataType::RunEndEncoded(_, _))
                         && (!has_null_keys || can_take_null_indices(dst))
+                        && !contains_narrow_ree_for_take(dst, array.len())
                         && (cfg.mask_inactive || (cfg.cast_options.safe && !dst.is_nested()));
                     if can_transform_values_first {
                         let dict_mask = cfg
@@ -785,12 +786,7 @@ where
                             cfg,
                             leaf_fn,
                         )?;
-                        let take_src =
-                            if has_null_keys && !can_take_null_indices(values.data_type()) {
-                                make_take_null_safe(&values)?
-                            } else {
-                                values
-                            };
+                        let take_src = make_take_safe(&values, has_null_keys, array.len())?;
                         let unpacked = take(take_src.as_ref(), array.keys(), None)?;
                         if cfg.mask_inactive
                             && let Some(active) = active_mask.filter(|n| n.null_count() > 0)
@@ -806,13 +802,7 @@ where
                         }
                         Ok(unpacked)
                     } else {
-                        let take_src = if has_null_keys
-                            && !can_take_null_indices(array.values().data_type())
-                        {
-                            make_take_null_safe(array.values())?
-                        } else {
-                            Arc::clone(array.values())
-                        };
+                        let take_src = make_take_safe(array.values(), has_null_keys, array.len())?;
                         let unpacked = take(take_src.as_ref(), array.keys(), None)?;
                         let unpacked_source = if unpacked.data_type() == val_source.data_type() {
                             val_source

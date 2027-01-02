@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, new_empty_array, new_null_array};
 use datafusion::arrow::compute::{CastOptions, can_cast_types, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UnionFields};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::arrow::util::display::FormatOptions;
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use datafusion_expr::expr::{Cast, TryCast};
@@ -17,8 +17,8 @@ use sail_common_datafusion::array::container_walk::{
     StructMatchMode, WalkConfig, mask_inactive_slots, walk_arrow_array,
 };
 use sail_common_datafusion::data_type::{
-    data_types_have_aligned_struct_names, has_unique_field_names, list_element_field,
-    struct_names_aligned_and_unique, struct_names_same_unique_set, unwrap_dictionary_and_ree,
+    has_unique_field_names, list_element_field, struct_names_aligned_and_unique,
+    struct_names_same_unique_set, unwrap_dictionary_and_ree,
 };
 
 /// Returns whether two Arrow data types are compatible physical representations of
@@ -259,7 +259,9 @@ fn all_nested_structs_native_castable(
             allow_reorder_by_name,
         );
     }
-    if matches!(from, DataType::Dictionary(..) | DataType::RunEndEncoded(..)) {
+    if matches!(from, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
+        || matches!(to, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
+    {
         return false;
     }
     match (from, unwrap_dictionary_and_ree(to)) {
@@ -320,17 +322,6 @@ fn all_nested_structs_native_castable(
                     )
             }
         }
-        (DataType::Union(a, am), DataType::Union(b, bm)) => {
-            am == bm
-                && a == b
-                && a.iter().all(|(_, f)| {
-                    all_nested_structs_native_castable(
-                        f.data_type(),
-                        f.data_type(),
-                        allow_reorder_by_name,
-                    )
-                })
-        }
         _ => true,
     }
 }
@@ -338,14 +329,16 @@ fn all_nested_structs_native_castable(
 /// Returns `true` when every `Struct` pair at matching nesting positions has identical,
 /// unique field names (and neither side introduces a `Struct` where the other does not).
 pub fn all_nested_structs_aligned_and_unique(from: &DataType, to: &DataType) -> bool {
-    all_nested_structs_native_castable(from, to, false)
+    (!data_type_contains_struct(from) && !data_type_contains_struct(to))
+        || all_nested_structs_native_castable(from, to, false)
 }
 
 /// Returns `true` when Arrow's native name-based `cast` can coerce `from` to `to` directly without
 /// `StructRename` (i.e. every `Struct` pair shares the exact same unique field name set, whether
 /// aligned or reordered).
 pub fn all_nested_structs_coercible_by_name(from: &DataType, to: &DataType) -> bool {
-    all_nested_structs_native_castable(from, to, true)
+    (!data_type_contains_struct(from) && !data_type_contains_struct(to))
+        || all_nested_structs_native_castable(from, to, true)
 }
 
 /// Replaces duplicate struct field names at any nesting level with temporary unique positional
@@ -391,13 +384,6 @@ pub fn unique_struct_field_names(data_type: &DataType) -> DataType {
         DataType::ListView(field) => DataType::ListView(nested(field)),
         DataType::LargeListView(field) => DataType::LargeListView(nested(field)),
         DataType::Map(field, sorted) => DataType::Map(nested(field), *sorted),
-        DataType::Union(fields, mode) => {
-            let (ids, new_fields): (Vec<i8>, Vec<FieldRef>) =
-                fields.iter().map(|(id, field)| (id, nested(field))).unzip();
-            UnionFields::try_new(ids, new_fields)
-                .map(|uf| DataType::Union(uf, *mode))
-                .unwrap_or_else(|_| data_type.clone())
-        }
         DataType::Dictionary(key, val) => {
             DataType::Dictionary(key.clone(), Box::new(unique_struct_field_names(val)))
         }
@@ -631,28 +617,6 @@ fn build_rename_target_type_with_mode(
                     *sorted,
                 )
             }
-        }
-        (
-            DataType::Union(src_fields, src_mode),
-            DataType::Union(orig_tgt_fields, orig_mode),
-            DataType::Union(uniq_tgt_fields, uniq_mode),
-        ) if src_mode == orig_mode
-            && orig_mode == uniq_mode
-            && src_fields.len() == orig_tgt_fields.len()
-            && orig_tgt_fields.len() == uniq_tgt_fields.len()
-            && src_fields
-                .iter()
-                .zip(orig_tgt_fields.iter().zip(uniq_tgt_fields.iter()))
-                .all(|((sid, sf), ((oid, of), (uid, uf)))| {
-                    sid == oid
-                        && oid == uid
-                        && sf.data_type().equals_datatype(of.data_type())
-                        && of.data_type().equals_datatype(uf.data_type())
-                        && (mode == StructCastMode::Positional
-                            || data_types_have_aligned_struct_names(sf.data_type(), of.data_type()))
-                }) =>
-        {
-            DataType::Union(uniq_tgt_fields.clone(), *uniq_mode)
         }
         _ => from.clone(),
     }

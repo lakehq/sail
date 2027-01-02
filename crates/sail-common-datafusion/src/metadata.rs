@@ -192,23 +192,6 @@ pub fn field_time_precision(field: &Field) -> Option<u8> {
     Some(p)
 }
 
-/// Returns the Spark `TIME(p)` precision contributed by `field` when coerced to `target_dt`,
-/// querying only the single variant selected by Arrow's `union_extract_by_type` for
-/// `DataType::Union` sources (recursing through `Dictionary`, `RunEndEncoded`, and nested `Union`
-/// layers).
-fn field_widest_time_precision(field: &Field, target_dt: &DataType) -> Option<u8> {
-    if let Some(p) = field_time_precision(field) {
-        return Some(p);
-    }
-    match crate::data_type::unwrap_dictionary_and_ree(field.data_type()) {
-        DataType::Union(fields, _) => {
-            let (_, selected) = crate::data_type::resolve_union_cast_variant(fields, target_dt)?;
-            field_widest_time_precision(selected.as_ref(), target_dt)
-        }
-        _ => None,
-    }
-}
-
 fn data_type_tree_any(data_type: &DataType, pred: &impl Fn(&Field) -> bool) -> bool {
     match data_type {
         DataType::List(child)
@@ -490,12 +473,10 @@ pub fn field_has_type_metadata(field: &Field) -> bool {
 }
 
 /// Effective outer nullability after casting `src_field` to `target_dt`, accounting for inner
-/// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns, `Union` variant
-/// extraction, and top-level `STRING -> TIMESTAMP` / `STRING -> TIME` casts that can fail or
-/// produce NULLs.
+/// nulls exposed when unpacking `Dictionary` or `RunEndEncoded` columns and for top-level
+/// `STRING -> TIMESTAMP` / `STRING -> TIME` casts that can fail or produce NULLs.
 pub fn cast_output_nullable(src_field: &Field, target_dt: &DataType) -> bool {
     src_field.is_nullable()
-        || crate::data_type::union_cast_may_produce_null(src_field.data_type(), target_dt)
         || (!matches!(
             target_dt,
             DataType::Dictionary(..) | DataType::RunEndEncoded(..)
@@ -764,14 +745,19 @@ pub fn coerced_type_field(target: &Field, sources: &[&Field]) -> Result<Field, D
         }
     }
     metadata.remove(SPARK_TIME_PRECISION_METADATA_KEY);
-    let target_leaf = crate::data_type::unwrap_dictionary_and_ree(target.data_type());
-    let widest_time_precision = time_precision_for_data_type(target_leaf).and_then(|_| {
+    let widest_time_precision = if time_precision_for_data_type(
+        crate::data_type::unwrap_dictionary_and_ree(target.data_type()),
+    )
+    .is_some()
+    {
         sources
             .iter()
             .copied()
-            .filter_map(|source| field_widest_time_precision(source, target_leaf))
+            .filter_map(field_time_precision)
             .max()
-    });
+    } else {
+        None
+    };
     if metadata.get(EXTENSION_TYPE_NAME_KEY).map(String::as_str) == Some(UUID_EXTENSION_NAME)
         && (target.data_type() != &DataType::FixedSizeBinary(16)
             || sources.is_empty()

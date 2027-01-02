@@ -95,7 +95,7 @@ use sail_common_datafusion::time_truncate::{
 };
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
-    type_union_coercion, type_union_coercion_with_ansi, widen_comparison_types_with_unions,
+    type_union_coercion, type_union_coercion_with_ansi,
 };
 use sail_function::scalar::array::array_aggregate::ArrayAggregate;
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
@@ -1046,16 +1046,27 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 let (_, high_field) = high.to_field(self.schema)?;
                 let expr_type = expr_field.data_type();
                 let low_type = low_field.data_type();
-                let high_type = high_field.data_type();
-                let coercion_type = widen_comparison_types_with_unions(
-                    &[expr_type, low_type, high_type],
+                let low_coerced_type = comparison_coercion_with_session_timezone(
+                    expr_type,
+                    low_type,
                     self.session_time_zone,
                 )
                 .ok_or_else(|| {
                     internal_datafusion_err!(
-                        "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
+                        "Failed to coerce types {expr_type} and {low_type} in BETWEEN expression"
                     )
                 })?;
+                let high_type = high_field.data_type();
+                let coercion_type = comparison_coercion_with_session_timezone(
+                    &low_coerced_type,
+                    high_type,
+                    self.session_time_zone,
+                )
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Failed to coerce types {expr_type}, {low_type} and {high_type} in BETWEEN expression"
+                        )
+                    })?;
                 let (expr_cast, low_cast, high_cast) =
                     if contains_time_precision_metadata(expr_field.as_ref())
                         || contains_time_precision_metadata(low_field.as_ref())
@@ -1114,11 +1125,16 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     .iter()
                     .map(|f| f.data_type().clone())
                     .collect::<Vec<_>>();
-                let all_types = std::iter::once(&expr_data_type)
-                    .chain(list_data_types.iter())
-                    .collect::<Vec<_>>();
-                let result_type =
-                    widen_comparison_types_with_unions(&all_types, self.session_time_zone);
+                let result_type = list_data_types.iter().try_fold(
+                    expr_data_type.clone(),
+                    |coerced_type, list_data_type| {
+                        comparison_coercion_with_session_timezone(
+                            &coerced_type,
+                            list_data_type,
+                            self.session_time_zone,
+                        )
+                    },
+                );
                 match result_type {
                     None => plan_err!(
                         "Can not find compatible types to compare {expr_data_type} with [{}]",
@@ -2018,10 +2034,16 @@ fn coerce_case_expression_with_ansi(
                 .iter()
                 .map(|(when, _then)| when.get_type(schema))
                 .collect::<Result<Vec<_>>>()?;
-            let all_types = std::iter::once(case_type)
-                .chain(when_types.iter())
-                .collect::<Vec<_>>();
-            let coerced_type = widen_comparison_types_with_unions(&all_types, session_time_zone);
+            let coerced_type =
+                when_types
+                    .iter()
+                    .try_fold(case_type.clone(), |coerced_type, when_type| {
+                        comparison_coercion_with_session_timezone(
+                            &coerced_type,
+                            when_type,
+                            session_time_zone,
+                        )
+                    });
             coerced_type.ok_or_else(|| {
                 plan_datafusion_err!(
                     "Failed to coerce case ({case_type}) and when ({}) \

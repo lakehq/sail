@@ -13,10 +13,8 @@ use datafusion::logical_expr::{
 };
 use datafusion_expr::ScalarFunctionArgs;
 use sail_common::spec::{SAIL_SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
-use sail_common_datafusion::array::encoding::{extract_union_cast_array, unpack_encoded_array};
-use sail_common_datafusion::data_type::{
-    logical_values_nullable, union_cast_may_produce_null, unwrap_dictionary_and_ree,
-};
+use sail_common_datafusion::array::encoding::unpack_encoded_array;
+use sail_common_datafusion::data_type::logical_values_nullable;
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_common_datafusion::formatter::{
     SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
@@ -84,9 +82,7 @@ macro_rules! define_to_string_udf {
                         args.arg_fields.len()
                     );
                 };
-                let nullable = arg.is_nullable()
-                    || logical_values_nullable(arg.data_type())
-                    || union_cast_may_produce_null(arg.data_type(), &$return_type);
+                let nullable = arg.is_nullable() || logical_values_nullable(arg.data_type());
                 Ok(Arc::new(Field::new(self.name(), $return_type, nullable)))
             }
 
@@ -160,18 +156,6 @@ fn value_to_string<O: OffsetSizeTrait>(
         let unpacked = unpack_encoded_array(array)?;
         return interval_value_to_string::<O>(unpacked.as_ref(), interval);
     }
-    if matches!(
-        unwrap_dictionary_and_ree(array.data_type()),
-        DataType::Union(_, _)
-    ) {
-        let target_type = if O::IS_LARGE {
-            DataType::LargeUtf8
-        } else {
-            DataType::Utf8
-        };
-        let extracted = extract_union_cast_array(array, &target_type)?;
-        return format_to_generic_string::<O>(extracted.as_ref(), options, false);
-    }
     format_to_generic_string::<O>(array.as_ref(), options, false)
 }
 
@@ -183,13 +167,6 @@ fn value_to_string_view(
     if let Some(interval) = spark_interval_metadata(field)? {
         let unpacked = unpack_encoded_array(array)?;
         return interval_value_to_string_view(unpacked.as_ref(), interval);
-    }
-    if matches!(
-        unwrap_dictionary_and_ree(array.data_type()),
-        DataType::Union(_, _)
-    ) {
-        let extracted = extract_union_cast_array(array, &DataType::Utf8View)?;
-        return format_to_string_view(extracted.as_ref(), options, false);
     }
     format_to_string_view(array.as_ref(), options, false)
 }

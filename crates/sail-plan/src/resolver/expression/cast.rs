@@ -200,10 +200,9 @@ impl PlanResolver<'_> {
         let (expr, expr_field, expr_type) = if matches!(
             expr_type,
             DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
-        ) && !matches!(
-            sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type),
-            DataType::Union(_, _)
-        ) {
+        )
+            && !sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type).is_nested()
+        {
             let unpacked_dt =
                 sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type).clone();
             let unpacked_target = sail_common_datafusion::metadata::coerced_type_field(
@@ -228,7 +227,7 @@ impl PlanResolver<'_> {
             (expr, expr_field, expr_type)
         };
         let override_string_cast = matches!(
-            expr_type,
+            sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type),
             DataType::Date32
                 | DataType::Date64
                 | DataType::Time32(_)

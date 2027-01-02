@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields,
 };
@@ -24,7 +23,7 @@ use sail_common_datafusion::session::plan::PlanFormatter;
 use sail_common_datafusion::time_truncate::truncate_time_expr_for_coercion_if_needed;
 use sail_common_datafusion::type_coercion::binary_type_coercion::{
     binary_numeric_coercion, comparison_coercion_with_session_timezone, pure_binary_coercion,
-    string_coercion, time_coercion, values_temporal_coercion, widen_time_with_unions,
+    string_coercion, time_coercion, values_temporal_coercion,
 };
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
 use sail_function::scalar::datetime::timestamp_cast::{
@@ -1156,15 +1155,28 @@ fn field_cast_may_produce_null(
     dst: &DataType,
     string_mode: TimeStringCoercion,
 ) -> bool {
-    if sail_common_datafusion::data_type::union_cast_may_produce_null(src, dst) {
-        return true;
-    }
     if !matches!(dst, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
         && sail_common_datafusion::data_type::unpacked_values_nullable(src)
     {
         return true;
     }
     string_mode == TimeStringCoercion::PromoteToTime && is_nullable_string_key_promotion(src, dst)
+}
+
+fn data_type_contains_union(data_type: &DataType) -> bool {
+    match unwrap_dictionary_and_ree(data_type) {
+        DataType::Union(_, _) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::Map(f, _) => data_type_contains_union(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_union(f.data_type())),
+        _ => false,
+    }
 }
 
 fn widen_common_leaf_pair(
@@ -1244,17 +1256,13 @@ fn widen_common_leaf_pair(
 /// `DataType::Null` inputs are ignored (returning `Some(DataType::Null)` if all non-empty inputs
 /// are `Null`, or `None` for an empty slice). Matching `Struct` inputs always preserve the first
 /// non-null struct's field order, aligning remaining structs positionally (including duplicate-name
-/// structs) or by unique field name. When `allow_union_extraction` is `true`, mixing `DataType::Union`
-/// with non-`Union` inputs extracts to the widened non-`Union` target (widening `TIME` units against
-/// `Union` variants so higher-precision `TIME` variants are never truncated) whenever every `Union`
-/// can be cast to that target. In non-ANSI (`PromoteToString`) mode, string-first ordering is
+/// structs) or by unique field name. In non-ANSI (`PromoteToString`) mode, string-first ordering is
 /// applied only at non-container leaves so non-associative combinations like `TIME + DATE + STRING`
 /// widen cleanly without perturbing outer struct field order.
 pub(crate) fn widen_common_type(
     types: &[&DataType],
     string_mode: TimeStringCoercion,
     session_timezone: Option<&str>,
-    allow_union_extraction: bool,
 ) -> Option<DataType> {
     if types.is_empty() {
         return None;
@@ -1291,12 +1299,7 @@ pub(crate) fn widen_common_type(
             .collect::<Option<Vec<_>>>()?;
         let first_elem = elem_fields.first()?;
         let elem_types: Vec<&DataType> = elem_fields.iter().map(|f| f.data_type()).collect();
-        let elem = widen_common_type(
-            &elem_types,
-            string_mode,
-            session_timezone,
-            allow_union_extraction,
-        )?;
+        let elem = widen_common_type(&elem_types, string_mode, session_timezone)?;
         let nullable = elem_fields.iter().any(|f| {
             f.is_nullable() || field_cast_may_produce_null(f.data_type(), &elem, string_mode)
         });
@@ -1369,12 +1372,7 @@ pub(crate) fn widen_common_type(
                     .collect::<Option<Vec<_>>>()?;
                 let child_types: Vec<&DataType> =
                     child_fields.iter().map(|f| f.data_type()).collect();
-                let dt = widen_common_type(
-                    &child_types,
-                    string_mode,
-                    session_timezone,
-                    allow_union_extraction,
-                )?;
+                let dt = widen_common_type(&child_types, string_mode, session_timezone)?;
                 let nullable = child_fields.iter().any(|f| {
                     f.is_nullable() || field_cast_may_produce_null(f.data_type(), &dt, string_mode)
                 });
@@ -1409,12 +1407,7 @@ pub(crate) fn widen_common_type(
         let first_v = val_fields.first()?;
         let key_types: Vec<&DataType> = key_fields.iter().map(|f| f.data_type()).collect();
         let val_types: Vec<&DataType> = val_fields.iter().map(|f| f.data_type()).collect();
-        let k = widen_common_type(
-            &key_types,
-            string_mode,
-            session_timezone,
-            allow_union_extraction,
-        )?;
+        let k = widen_common_type(&key_types, string_mode, session_timezone)?;
         if string_mode == TimeStringCoercion::PromoteToTime
             && key_fields
                 .iter()
@@ -1422,12 +1415,7 @@ pub(crate) fn widen_common_type(
         {
             return None;
         }
-        let v = widen_common_type(
-            &val_types,
-            string_mode,
-            session_timezone,
-            allow_union_extraction,
-        )?;
+        let v = widen_common_type(&val_types, string_mode, session_timezone)?;
         let val_nullable = val_fields.iter().any(|f| {
             f.is_nullable() || field_cast_may_produce_null(f.data_type(), &v, string_mode)
         });
@@ -1473,25 +1461,6 @@ pub(crate) fn widen_common_type(
         return coerce_nested_type((*first).clone(), &non_null).ok();
     }
 
-    // Union + non-Union extraction (for variadic value constructors such as `array`, `map`,
-    // `coalesce`): widen the non-Union inputs recursively, widen any `TIME` unit against `Union`
-    // variants so higher-precision variants are never silently truncated, and require every
-    // `Union` to be castable to the target.
-    if allow_union_extraction {
-        let (unions, non_unions): (Vec<&DataType>, Vec<&DataType>) = non_null
-            .iter()
-            .copied()
-            .partition(|dt| matches!(dt, DataType::Union(_, _)));
-        if !unions.is_empty() && !non_unions.is_empty() {
-            let target = widen_common_type(&non_unions, string_mode, session_timezone, true)?;
-            let target = widen_time_with_unions(&unions, &target)?;
-            return unions
-                .iter()
-                .all(|u| can_cast_types(u, &target))
-                .then_some(target);
-        }
-    }
-
     // Non-container leaves: in non-ANSI mode, order string leaves before non-string leaves so
     // non-associative combinations like `TIME + DATE + STRING` widen cleanly to the widest string.
     let ordered: Vec<&DataType> =
@@ -1517,7 +1486,7 @@ pub(crate) fn widen_time_types(
     string_mode: TimeStringCoercion,
     session_timezone: Option<&str>,
 ) -> Option<DataType> {
-    widen_common_type(&[left, right], string_mode, session_timezone, false)
+    widen_common_type(&[left, right], string_mode, session_timezone)
 }
 
 /// Casts `expr` to `target_type`, routing any struct-bearing conversion through
@@ -1576,14 +1545,20 @@ pub(crate) fn coerce_time_values(
     if rest.iter().all(|f| fields_have_same_logical_type(f, first)) {
         return Ok(arguments);
     }
+    // Leave Arrow `Union` inputs to standard type coercion (`union_coercion`).
+    if non_null
+        .iter()
+        .any(|f| data_type_contains_union(f.data_type()))
+    {
+        return Ok(arguments);
+    }
     let string_mode = if ansi_mode {
         TimeStringCoercion::PromoteToTime
     } else {
         TimeStringCoercion::PromoteToString
     };
     let non_null_types: Vec<&DataType> = non_null.iter().map(|f| f.data_type()).collect();
-    let Some(common_dt) = widen_common_type(&non_null_types, string_mode, session_timezone, true)
-    else {
+    let Some(common_dt) = widen_common_type(&non_null_types, string_mode, session_timezone) else {
         return Err(PlanError::analysis(
             "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Input expressions should all be the same type.",
         ));
