@@ -3,17 +3,18 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    ArrayData, AsArray, FixedSizeListArray, LargeListArray, MapArray, StructArray, new_empty_array,
-    new_null_array,
+    ArrayRef, AsArray, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray,
+    new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes as adt;
 use datafusion_common::ScalarValue;
 use datafusion_common::scalar::ScalarStructBuilder;
-use datafusion_common::utils::SingleRowListArrayBuilder;
 use sail_common::spec::{
     self, Literal, SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME,
 };
+use sail_common_datafusion::array::record_batch::cast_array_positionally_recursively;
+use sail_common_datafusion::time_truncate::truncate_array_time_to_field;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -73,10 +74,10 @@ impl PlanResolver<'_> {
             Literal::Time32Millisecond { milliseconds } => {
                 Ok(ScalarValue::Time32Millisecond(milliseconds))
             }
-            Literal::Time64Microsecond { microseconds } => {
+            Literal::Time64Microsecond { microseconds, .. } => {
                 Ok(ScalarValue::Time64Microsecond(microseconds))
             }
-            Literal::Time64Nanosecond { nanoseconds } => {
+            Literal::Time64Nanosecond { nanoseconds, .. } => {
                 Ok(ScalarValue::Time64Nanosecond(nanoseconds))
             }
             Literal::DurationSecond { seconds } => Ok(ScalarValue::DurationSecond(seconds)),
@@ -117,6 +118,11 @@ impl PlanResolver<'_> {
             }
             Literal::Binary { value } => Ok(ScalarValue::Binary(value)),
             Literal::FixedSizeBinary { size, value } => {
+                if size < 0 {
+                    return Err(PlanError::invalid(format!(
+                        "FixedSizeBinary size cannot be negative: {size}"
+                    )));
+                }
                 Ok(ScalarValue::FixedSizeBinary(size, value))
             }
             Literal::LargeBinary { value } => Ok(ScalarValue::LargeBinary(value)),
@@ -129,19 +135,29 @@ impl PlanResolver<'_> {
                 nullable,
                 values,
             } => {
-                let data_type = self.resolve_data_type(&data_type, state)?;
-                if let Some(values) = values {
-                    let scalars: Vec<ScalarValue> = values
-                        .into_iter()
-                        .map(|literal| self.resolve_literal(literal, state))
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    Ok(ScalarValue::List(ScalarValue::new_list_from_iter(
-                        scalars.into_iter(),
-                        &data_type,
+                let item_field = Arc::new(self.resolve_field(
+                    &spec::Field {
+                        name: adt::Field::LIST_FIELD_DEFAULT_NAME.to_string(),
+                        data_type,
                         nullable,
-                    )))
+                        metadata: vec![],
+                    },
+                    state,
+                )?);
+                if let Some(values) = values {
+                    let arr = self.resolve_literal_elements_array(values, &item_field, state)?;
+                    let offsets = OffsetBuffer::from_lengths([arr.len()]);
+                    Ok(ScalarValue::List(Arc::new(ListArray::try_new(
+                        item_field, offsets, arr, None,
+                    )?)))
                 } else {
-                    Ok(ScalarValue::new_null_list(data_type, true, 0))
+                    let list_type = adt::DataType::List(item_field);
+                    Ok(ScalarValue::List(
+                        new_null_array(&list_type, 1)
+                            .as_list::<i32>()
+                            .to_owned()
+                            .into(),
+                    ))
                 }
             }
             Literal::FixedSizeList {
@@ -150,33 +166,33 @@ impl PlanResolver<'_> {
                 nullable,
                 values,
             } => {
-                let data_type = self.resolve_data_type(&data_type, state)?;
+                if length < 0 {
+                    return Err(PlanError::invalid(format!(
+                        "FixedSizeList length cannot be negative: {length}"
+                    )));
+                }
+                let item_field = Arc::new(self.resolve_field(
+                    &spec::Field {
+                        name: adt::Field::LIST_FIELD_DEFAULT_NAME.to_string(),
+                        data_type,
+                        nullable,
+                        metadata: vec![],
+                    },
+                    state,
+                )?);
                 if let Some(values) = values {
-                    let scalars: Vec<ScalarValue> = values
-                        .into_iter()
-                        .map(|literal| self.resolve_literal(literal, state))
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    let scalars = if scalars.is_empty() {
-                        new_empty_array(&data_type)
-                    } else {
-                        ScalarValue::iter_to_array(scalars).map_err(|e| {
-                            PlanError::internal(format!(
-                                "Resolve Literal: Error creating large list array: {e}"
-                            ))
-                        })?
-                    };
+                    let arr = self.resolve_literal_elements_array(values, &item_field, state)?;
                     Ok(ScalarValue::FixedSizeList(Arc::new(
-                        SingleRowListArrayBuilder::new(scalars)
-                            .build_fixed_size_list_array(length as usize),
+                        FixedSizeListArray::try_new_with_length(item_field, length, arr, None, 1)?,
                     )))
                 } else {
-                    let data_type = adt::DataType::FixedSizeList(
-                        adt::Field::new_list_field(data_type, nullable).into(),
-                        length,
-                    );
-                    Ok(ScalarValue::FixedSizeList(Arc::new(
-                        FixedSizeListArray::from(ArrayData::new_null(&data_type, 0)),
-                    )))
+                    let list_type = adt::DataType::FixedSizeList(item_field, length);
+                    Ok(ScalarValue::FixedSizeList(
+                        new_null_array(&list_type, 1)
+                            .as_fixed_size_list()
+                            .to_owned()
+                            .into(),
+                    ))
                 }
             }
             Literal::LargeList {
@@ -184,49 +200,64 @@ impl PlanResolver<'_> {
                 nullable,
                 values,
             } => {
-                let data_type = self.resolve_data_type(&data_type, state)?;
+                let item_field = Arc::new(self.resolve_field(
+                    &spec::Field {
+                        name: adt::Field::LIST_FIELD_DEFAULT_NAME.to_string(),
+                        data_type,
+                        nullable,
+                        metadata: vec![],
+                    },
+                    state,
+                )?);
                 if let Some(values) = values {
-                    let scalars: Vec<ScalarValue> = values
-                        .into_iter()
-                        .map(|literal| self.resolve_literal(literal, state))
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    let scalars = if scalars.is_empty() {
-                        new_empty_array(&data_type)
-                    } else {
-                        ScalarValue::iter_to_array(scalars).map_err(|e| {
-                            PlanError::internal(format!(
-                                "Resolve Literal: Error creating large list array: {e}"
-                            ))
-                        })?
-                    };
-                    Ok(ScalarValue::LargeList(Arc::new(
-                        SingleRowListArrayBuilder::new(scalars).build_large_list_array(),
-                    )))
+                    let arr = self.resolve_literal_elements_array(values, &item_field, state)?;
+                    let offsets = OffsetBuffer::from_lengths([arr.len()]);
+                    Ok(ScalarValue::LargeList(Arc::new(LargeListArray::try_new(
+                        item_field, offsets, arr, None,
+                    )?)))
                 } else {
-                    let data_type = adt::DataType::LargeList(
-                        adt::Field::new_list_field(data_type, nullable).into(),
-                    );
-                    Ok(ScalarValue::LargeList(Arc::new(LargeListArray::from(
-                        ArrayData::new_null(&data_type, 0),
-                    ))))
+                    let list_type = adt::DataType::LargeList(item_field);
+                    Ok(ScalarValue::LargeList(
+                        new_null_array(&list_type, 1)
+                            .as_list::<i64>()
+                            .to_owned()
+                            .into(),
+                    ))
                 }
             }
             Literal::Struct { data_type, values } => {
                 let data_type = self.resolve_data_type(&data_type, state)?;
                 let fields = match &data_type {
-                    datafusion::arrow::datatypes::DataType::Struct(fields) => fields.clone(),
+                    adt::DataType::Struct(fields) => fields.clone(),
                     _ => return Err(PlanError::invalid("expected struct type")),
                 };
 
                 if let Some(values) = values {
-                    let mut builder: ScalarStructBuilder = ScalarStructBuilder::new();
+                    if values.len() != fields.len() {
+                        return Err(PlanError::invalid(
+                            "Struct values and fields must have the same length",
+                        ));
+                    }
+                    let mut builder = ScalarStructBuilder::new();
                     for (literal, field) in values.into_iter().zip(&fields) {
                         let scalar = self.resolve_literal(literal, state)?;
-                        builder = builder.with_scalar(field, scalar);
+                        let array = if scalar.is_null() {
+                            new_null_array(field.data_type(), 1)
+                        } else {
+                            let arr = scalar.to_array_of_size(1)?;
+                            let arr = cast_array_positionally_recursively(&arr, field.data_type())?;
+                            truncate_array_time_to_field(&arr, field)?
+                        };
+                        builder = builder.with_array(Arc::clone(field), array);
                     }
                     Ok(builder.build()?)
                 } else {
-                    Ok(ScalarStructBuilder::new_null(fields))
+                    Ok(ScalarValue::Struct(
+                        new_null_array(&adt::DataType::Struct(fields), 1)
+                            .as_struct()
+                            .to_owned()
+                            .into(),
+                    ))
                 }
             }
             Literal::Union {
@@ -312,28 +343,15 @@ impl PlanResolver<'_> {
                             "Map keys and values must have the same length",
                         ));
                     }
-                    let keys: Vec<ScalarValue> = keys
-                        .into_iter()
-                        .map(|literal| self.resolve_literal(literal, state))
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    let values: Vec<ScalarValue> = values
-                        .into_iter()
-                        .map(|literal| self.resolve_literal(literal, state))
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    let keys = ScalarValue::iter_to_array(keys).map_err(|e| {
-                        PlanError::internal(format!(
-                            "Resolve Literal: Error creating large list array: {e}"
-                        ))
-                    })?;
-                    let values = ScalarValue::iter_to_array(values).map_err(|e| {
-                        PlanError::internal(format!(
-                            "Resolve Literal: Error creating large list array: {e}"
-                        ))
-                    })?;
+                    let [key_field, value_field] = key_value_fields.as_ref() else {
+                        return Err(PlanError::internal("expected 2 map entry fields"));
+                    };
+                    let keys = self.resolve_literal_elements_array(keys, key_field, state)?;
+                    let values = self.resolve_literal_elements_array(values, value_field, state)?;
                     let keys_len = keys.len();
                     let struct_array =
                         StructArray::try_new(key_value_fields, vec![keys, values], None)?;
-                    let offsets = OffsetBuffer::new(vec![0, keys_len as i32].into());
+                    let offsets = OffsetBuffer::from_lengths([keys_len]);
                     let map_array = Arc::new(MapArray::try_new(
                         field,
                         offsets,
@@ -344,7 +362,7 @@ impl PlanResolver<'_> {
                     Ok(ScalarValue::Map(map_array))
                 } else {
                     Ok(ScalarValue::Map(
-                        new_null_array(&adt::DataType::Map(field, false), 0)
+                        new_null_array(&adt::DataType::Map(field, false), 1)
                             .as_map()
                             .to_owned()
                             .into(),
@@ -352,5 +370,53 @@ impl PlanResolver<'_> {
                 }
             }
         }
+    }
+
+    fn resolve_literal_elements_array(
+        &self,
+        literals: Vec<Literal>,
+        target_field: &adt::Field,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<ArrayRef> {
+        let target_type = target_field.data_type();
+        if literals.is_empty() {
+            return Ok(new_empty_array(target_type));
+        }
+        let mut scalars = Vec::with_capacity(literals.len());
+        let mut all_match_target = true;
+        for literal in literals {
+            let scalar = self.resolve_literal(literal, state)?;
+            let scalar = if scalar.data_type().is_null() && !target_type.is_null() {
+                match ScalarValue::try_from(target_type) {
+                    Ok(typed_null) => typed_null,
+                    Err(_) => scalar,
+                }
+            } else {
+                scalar
+            };
+            if scalar.data_type() != *target_type {
+                all_match_target = false;
+            }
+            scalars.push(scalar);
+        }
+        let array = if all_match_target {
+            ScalarValue::iter_to_array(scalars)?
+        } else {
+            let arrays = scalars
+                .into_iter()
+                .map(|scalar| -> PlanResult<ArrayRef> {
+                    if scalar.is_null() {
+                        Ok(new_null_array(target_type, 1))
+                    } else {
+                        let arr = scalar.to_array_of_size(1)?;
+                        Ok(cast_array_positionally_recursively(&arr, target_type)?)
+                    }
+                })
+                .collect::<PlanResult<Vec<_>>>()?;
+            let refs: Vec<&dyn datafusion::arrow::array::Array> =
+                arrays.iter().map(AsRef::as_ref).collect();
+            datafusion::arrow::compute::concat(&refs)?
+        };
+        Ok(truncate_array_time_to_field(&array, target_field)?)
     }
 }

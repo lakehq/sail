@@ -5,13 +5,19 @@ use std::sync::{Arc, LazyLock};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
-use datafusion_expr::binary::try_type_union_resolution;
 use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
 use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
 use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use sail_common::spec;
-use sail_common_datafusion::metadata::coerce_nested_type;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, coerce_nested_type, coerced_type_field,
+    data_type_contains_time, unwrap_time_encodings,
+};
+use sail_common_datafusion::type_coercion::binary_type_coercion::{
+    comparison_coercion, try_type_union_resolution,
+};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::array::array_transform::ArrayTransform;
 use sail_function::scalar::conversion::to_string::ToUtf8;
@@ -19,12 +25,16 @@ use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::r#struct::struct_rename::StructRename;
 use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_logical_optimizer::type_coercion::{
-    case_result_type, cast_case_result_value, cast_nested_value,
+    case_result_type_with_ansi, cast_case_result_value, cast_nested_value,
+    coerce_expr_to_target_field,
 };
 
 use super::struct_comparison::{align_comparison_inputs, struct_field_names_equal};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
+use crate::function::datetime_utils::{
+    coerce_time_comparison_operands, coerce_time_comparison_operands_with_schemas,
+};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -137,8 +147,14 @@ fn find_timestamp_string_in_coercion(
     let has_timestamp = non_null_types
         .iter()
         .any(|data_type| matches!(data_type, DataType::Timestamp(_, _)));
+    let has_time = non_null_types.iter().any(|data_type| {
+        matches!(
+            unwrap_dictionary_and_ree(data_type),
+            DataType::Time32(_) | DataType::Time64(_)
+        )
+    });
     let has_string = non_null_types.iter().any(is_string_type);
-    if !has_timestamp || !has_string {
+    if (!has_timestamp && !(has_time && !ansi_mode)) || !has_string {
         return None;
     }
 
@@ -189,7 +205,12 @@ fn apply_timestamp_string_in_coercion(
             }
         }
         TimestampStringInCoercion::ToTimestamp(timezone) => {
-            let target_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
+            let target_label = timezone.as_deref().map(|tz| {
+                Arc::from(
+                    sail_common_datafusion::utils::datetime::arrow_timezone_label(tz).as_ref(),
+                )
+            });
+            let target_type = DataType::Timestamp(TimeUnit::Microsecond, target_label);
             Ok(match data_type {
                 data_type if data_type.is_string() => {
                     ScalarUDF::from(Timestamp::try_new(timezone.clone(), ansi_mode, false)?)
@@ -321,7 +342,12 @@ fn timestamp_string_coercion_requires_rewrite(
     match coercion {
         TimestampStringInCoercion::ToString => !is_string_type(data_type),
         TimestampStringInCoercion::ToTimestamp(timezone) => {
-            data_type != &DataType::Timestamp(TimeUnit::Microsecond, timezone.clone())
+            let target_label = timezone.as_deref().map(|tz| {
+                Arc::from(
+                    sail_common_datafusion::utils::datetime::arrow_timezone_label(tz).as_ref(),
+                )
+            });
+            data_type != &DataType::Timestamp(TimeUnit::Microsecond, target_label)
         }
         TimestampStringInCoercion::List { element, .. } => {
             data_type.is_null()
@@ -614,12 +640,16 @@ pub(super) fn coerce_ansi_float_widening(
 pub(super) fn coerce_conditional_values(
     expression: expr::Expr,
     schema: &DFSchemaRef,
+    ansi_mode: bool,
 ) -> DataFusionResult<expr::Expr> {
     match expression {
-        expr::Expr::Case(case) => coerce_case_result_values(case, schema.as_ref()),
+        expr::Expr::Case(case) => coerce_case_result_values(case, schema.as_ref(), ansi_mode),
         // DataFusion simplifies its `coalesce` function to a CASE expression.
         expr::Expr::ScalarFunction(function) if function.name() == "coalesce" => {
             Ok(cast_nested_coalesce_arguments(function, schema.as_ref()))
+        }
+        expr::Expr::ScalarFunction(function) if matches!(function.name(), "greatest" | "least") => {
+            coerce_greatest_least_values(function, schema.as_ref())
         }
         expression => Ok(expression),
     }
@@ -628,38 +658,53 @@ pub(super) fn coerce_conditional_values(
 fn coerce_case_result_values(
     mut case: expr::Case,
     schema: &DFSchema,
+    ansi_mode: bool,
 ) -> DataFusionResult<expr::Expr> {
     // Leave values that are not typed yet, such as `grouping_id()`, to the analyzer.
-    let Ok(then_types) = case
+    let Ok(then_fields) = case
         .when_then_expr
         .iter()
-        .map(|(_, then)| then.get_type(schema))
+        .map(|(_, then)| then.to_field(schema).map(|(_, f)| f))
         .collect::<DataFusionResult<Vec<_>>>()
     else {
         return Ok(expr::Expr::Case(case));
     };
-    let Ok(else_type) = case
+    let Ok(else_field) = case
         .else_expr
         .as_ref()
-        .map(|value| value.get_type(schema))
+        .map(|value| value.to_field(schema).map(|(_, f)| f))
         .transpose()
     else {
         return Ok(expr::Expr::Case(case));
     };
+    let then_types = then_fields
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect::<Vec<_>>();
+    let else_type = else_field.as_ref().map(|f| f.data_type().clone());
     // The analyzer reports the error if there is no common type.
-    let Some(common_type) = case_result_type(&then_types, else_type.as_ref()) else {
+    let Some(raw_common_type) =
+        case_result_type_with_ansi(&then_types, else_type.as_ref(), ansi_mode)
+    else {
         return Ok(expr::Expr::Case(case));
     };
+    let branch_refs = then_fields
+        .iter()
+        .chain(else_field.iter())
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>();
+    let coerced_target =
+        coerced_type_field(&Field::new("case", raw_common_type, true), &branch_refs)?;
     let coerce =
-        |value: Box<expr::Expr>, data_type: &DataType| -> DataFusionResult<Box<expr::Expr>> {
-            if data_type.is_null() {
+        |value: Box<expr::Expr>, source_field: &Field| -> DataFusionResult<Box<expr::Expr>> {
+            if source_field.data_type().is_null() {
                 // The analyzer casts NULL values, including parameters that are not bound yet.
                 Ok(value)
             } else {
                 Ok(Box::new(cast_case_result_value(
                     *value,
-                    data_type,
-                    &common_type,
+                    source_field,
+                    &coerced_target,
                     schema,
                 )?))
             }
@@ -667,15 +712,90 @@ fn coerce_case_result_values(
     case.when_then_expr = case
         .when_then_expr
         .into_iter()
-        .zip(&then_types)
-        .map(|((when, then), data_type)| Ok((when, coerce(then, data_type)?)))
+        .zip(&then_fields)
+        .map(|((when, then), field)| Ok((when, coerce(then, field.as_ref())?)))
         .collect::<DataFusionResult<_>>()?;
     case.else_expr = case
         .else_expr
-        .zip(else_type.as_ref())
-        .map(|(value, data_type)| coerce(value, data_type))
+        .zip(else_field.as_ref())
+        .map(|(value, field)| coerce(value, field.as_ref()))
         .transpose()?;
-    Ok(expr::Expr::Case(case))
+    let case_expr = expr::Expr::Case(case);
+    if TYPE_METADATA_KEYS
+        .iter()
+        .any(|&key| coerced_target.metadata().contains_key(key))
+    {
+        let nullable = case_expr.nullable(schema)?;
+        Ok(cast_with_type_metadata(
+            case_expr,
+            &coerced_target.with_nullable(nullable),
+        ))
+    } else {
+        Ok(case_expr)
+    }
+}
+
+fn coerce_greatest_least_values(
+    mut function: expr::ScalarFunction,
+    schema: &DFSchema,
+) -> DataFusionResult<expr::Expr> {
+    let Ok(arg_fields) = function
+        .args
+        .iter()
+        .map(|arg| arg.to_field(schema).map(|(_, f)| f))
+        .collect::<DataFusionResult<Vec<_>>>()
+    else {
+        return Ok(expr::Expr::ScalarFunction(function));
+    };
+    if !arg_fields
+        .iter()
+        .any(|f| data_type_contains_time(f.data_type()))
+    {
+        return Ok(expr::Expr::ScalarFunction(function));
+    }
+    let mut common_dt: Option<DataType> = None;
+    for field in &arg_fields {
+        if field.data_type().is_null() {
+            continue;
+        }
+        let candidate_dt = unwrap_time_encodings(field.data_type());
+        common_dt = match common_dt {
+            None => Some(candidate_dt),
+            Some(prev) => match comparison_coercion(&prev, &candidate_dt) {
+                Some(next) => Some(next),
+                None => return Ok(expr::Expr::ScalarFunction(function)),
+            },
+        };
+    }
+    let Some(common_dt) = common_dt else {
+        return Ok(expr::Expr::ScalarFunction(function));
+    };
+    if !data_type_contains_time(&common_dt) {
+        return Ok(expr::Expr::ScalarFunction(function));
+    }
+    let refs = arg_fields.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    let coerced_target = coerced_type_field(&Field::new(function.name(), common_dt, true), &refs)?;
+    function.args = function
+        .args
+        .into_iter()
+        .zip(&arg_fields)
+        .map(|(arg, src_field)| {
+            coerce_expr_to_target_field(arg, src_field.as_ref(), &coerced_target, schema)
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let func_expr = expr::Expr::ScalarFunction(function);
+    if TYPE_METADATA_KEYS
+        .iter()
+        .any(|&key| coerced_target.metadata().contains_key(key))
+    {
+        let nullable = func_expr.nullable(schema)?;
+        Ok(cast_with_type_metadata(
+            func_expr,
+            &coerced_target.with_nullable(nullable),
+        ))
+    } else {
+        Ok(func_expr)
+    }
 }
 
 /// Casts the nested arguments of `coalesce` that already have the type that the analyzer
@@ -920,6 +1040,17 @@ fn coerce_comparison_pair(
         let left = coerce_string_to_timestamp(left, timezone, config.ansi_mode)?;
         return Ok((left, right));
     }
+
+    if data_type_contains_time(&left_type) || data_type_contains_time(&right_type) {
+        let tz_label = config.session_timezone_label();
+        return coerce_time_comparison_operands(
+            left,
+            right,
+            schema.as_ref(),
+            config.ansi_mode,
+            Some(tz_label.as_ref()),
+        );
+    }
     Ok((left, right))
 }
 
@@ -947,8 +1078,10 @@ fn stringify_non_ansi_expression(
             .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
         return Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression, lit(metadata)]));
     }
-    let expression = localize_timestamp_for_string(expression, data_type, session_timezone);
-    Ok(ScalarUDF::from(ToUtf8::new()).call(vec![expression]))
+    Ok(
+        ScalarUDF::from(ToUtf8::new().with_timezone(Some(Arc::clone(session_timezone))))
+            .call(vec![expression]),
+    )
 }
 
 pub(in crate::resolver) fn spark_interval_metadata_for_expression(
@@ -986,20 +1119,6 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
         Ok(TreeNodeRecursion::Jump)
     })?;
     Ok(combined)
-}
-
-fn localize_timestamp_for_string(
-    expression: expr::Expr,
-    data_type: &DataType,
-    session_timezone: &Arc<str>,
-) -> expr::Expr {
-    match data_type {
-        DataType::Timestamp(unit, Some(_)) => cast(
-            expression,
-            DataType::Timestamp(*unit, Some(Arc::clone(session_timezone))),
-        ),
-        _ => expression,
-    }
 }
 
 fn non_ansi_in_string_promotable(data_type: &DataType) -> bool {
@@ -1064,6 +1183,24 @@ pub(super) fn coerce_in_subquery_pair(
         config.ansi_mode,
         config.case_sensitive,
     ) else {
+        if data_type_contains_time(&left_type) || data_type_contains_time(&right_type) {
+            let tz_label = config.session_timezone_label();
+            let (left, right, left_time, right_time) =
+                coerce_time_comparison_operands_with_schemas(
+                    left,
+                    left_schema.as_ref(),
+                    right,
+                    right_schema.as_ref(),
+                    config.ansi_mode,
+                    Some(tz_label.as_ref()),
+                )?;
+            return Ok((
+                left,
+                right,
+                left_numeric || left_renamed || left_time,
+                right_numeric || right_renamed || right_time,
+            ));
+        }
         return Ok((
             left,
             right,
@@ -1463,15 +1600,18 @@ mod tests {
                 let Some(common_type) = case_result_type(std::slice::from_ref(first), Some(second))
                 else {
                     // The analyzer reports the error for values without a common type.
-                    assert_eq!(coerce_conditional_values(case.clone(), &schema)?, case);
+                    assert_eq!(
+                        coerce_conditional_values(case.clone(), &schema, true)?,
+                        case
+                    );
                     continue;
                 };
                 if !can_cast_types(first, &common_type) || !can_cast_types(second, &common_type) {
                     // The analyzer reports the same error for values that cannot be cast.
-                    assert!(coerce_conditional_values(case, &schema).is_err());
+                    assert!(coerce_conditional_values(case, &schema, true).is_err());
                     continue;
                 }
-                let case = coerce_conditional_values(case, &schema)?;
+                let case = coerce_conditional_values(case, &schema, true)?;
                 assert_eq!(
                     case.get_type(schema.as_ref())?,
                     common_type,
@@ -1482,7 +1622,10 @@ mod tests {
                     let cast = *data_type != common_type || common_type.is_nested();
                     assert_eq!(matches!(value, Expr::Cast(_)), cast, "{value}");
                 }
-                assert_eq!(coerce_conditional_values(case.clone(), &schema)?, case);
+                assert_eq!(
+                    coerce_conditional_values(case.clone(), &schema, true)?,
+                    case
+                );
             }
         }
         Ok(())
@@ -1516,8 +1659,11 @@ mod tests {
                 true,
             ),
         ])?;
-        let case =
-            coerce_conditional_values(when(col("c"), col("a")).otherwise(col("b"))?, &schema)?;
+        let case = coerce_conditional_values(
+            when(col("c"), col("a")).otherwise(col("b"))?,
+            &schema,
+            true,
+        )?;
         let DataType::List(item) = case.get_type(schema.as_ref())? else {
             return internal_err!("not a list");
         };
@@ -1529,7 +1675,7 @@ mod tests {
         assert_eq!(fields[1].data_type(), &DataType::Int64);
         // NULL values are cast to the common type by the analyzer.
         let case = when(col("c"), lit(ScalarValue::Null)).otherwise(col("b"))?;
-        let case = coerce_conditional_values(case, &schema)?;
+        let case = coerce_conditional_values(case, &schema, true)?;
         assert_eq!(values(&case)?[0], &lit(ScalarValue::Null));
         Ok(())
     }
@@ -1548,15 +1694,21 @@ mod tests {
             _ => internal_err!("not a function: {expr}"),
         };
         let expr = ScalarUDF::from(CoalesceFunc::new()).call(vec![col("a"), col("b"), col("c2")]);
-        let expr = coerce_conditional_values(expr, &schema)?;
+        let expr = coerce_conditional_values(expr, &schema, true)?;
         let args = arguments(&expr)?;
         // The analyzer casts the argument whose type differs from the coerced type.
         assert!(matches!(args[0], Expr::Cast(_)));
         assert!(matches!(args[1], Expr::Cast(_)));
         assert_eq!(args[2], col("c2"));
-        assert_eq!(coerce_conditional_values(expr.clone(), &schema)?, expr);
+        assert_eq!(
+            coerce_conditional_values(expr.clone(), &schema, true)?,
+            expr
+        );
         let expr = ScalarUDF::from(CoalesceFunc::new()).call(vec![col("d"), lit(1)]);
-        assert_eq!(coerce_conditional_values(expr.clone(), &schema)?, expr);
+        assert_eq!(
+            coerce_conditional_values(expr.clone(), &schema, true)?,
+            expr
+        );
         Ok(())
     }
 }

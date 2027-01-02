@@ -13,7 +13,7 @@ use datafusion_expr::expr::{FieldMetadata, Sort};
 use datafusion_expr::expr_rewriter::unnormalize_col;
 use datafusion_expr::{
     BinaryExpr, Expr, ExprSchemable, Extension, LogicalPlan, LogicalPlanBuilder, Operator,
-    Projection, ScalarUDF, col, lit, when,
+    Projection, ScalarUDF, SubqueryAlias, col, lit, when,
 };
 use sail_catalog::command::{CatalogCommand, staged_lake_source_create_table_info};
 use sail_catalog::error::{CatalogError, CatalogObject};
@@ -46,10 +46,15 @@ use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceCreateTableColumn, apply_lake_source_metadata_to_table_status,
 };
 use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_output_nullable, cast_with_type_metadata, explicit_cast_target_field,
+    fields_have_same_logical_type, sync_top_level_type_metadata, type_metadata,
+};
 use sail_common_datafusion::rename::logical_plan::rename_logical_plan;
 use sail_common_datafusion::rename::schema::rename_schema;
 use sail_common_datafusion::schema::nullable_query_field;
 use sail_common_datafusion::session::job::AccessCleanupNode;
+use sail_common_datafusion::time_truncate::truncate_time_expr_if_needed;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_data_source::listing::catalog_commit::same_catalog_write_location;
@@ -58,13 +63,17 @@ use sail_data_source::options::parsers::parse_bool;
 use sail_data_source::{parse_absolute_directory_url, resolve_catalog_writer_url};
 use sail_function::scalar::datetime::timestamp_cast::session_wall_clock;
 use sail_function::scalar::misc::raise_error::RaiseError;
+use sail_function::scalar::r#struct::struct_rename::{
+    can_cast_struct_for_coercion, can_cast_struct_positionally, cast_struct_positionally,
+    cast_struct_positionally_to_field,
+};
+use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 use sail_logical_plan::barrier::BarrierNode;
 
 use super::delta::parse_delta_generation_expr;
 use crate::config::StoreAssignmentPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::cast::cast_struct_positionally;
 use crate::resolver::query::visit_expression_with_lambda_scope;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
@@ -265,7 +274,20 @@ pub(super) enum WriteTarget {
 pub(super) enum WriteColumnMatch {
     ByPosition,
     ByName,
-    ByColumns { columns: Vec<spec::Identifier> },
+    ByColumns {
+        columns: Vec<spec::Identifier>,
+        by_name: bool,
+    },
+}
+
+impl WriteColumnMatch {
+    pub(super) fn allows_positional_struct_cast(&self) -> bool {
+        match self {
+            Self::ByPosition => true,
+            Self::ByName => false,
+            Self::ByColumns { by_name, .. } => !by_name,
+        }
+    }
 }
 
 /// A unified logical plan builder for all write or insert operations.
@@ -2912,6 +2934,16 @@ impl PlanResolver<'_> {
         field: &datafusion::arrow::datatypes::Field,
         schema: &DFSchema,
     ) -> PlanResult<Expr> {
+        self.cast_to_column_with_mode(expr, field, schema, false)
+    }
+
+    fn cast_to_column_with_mode(
+        &self,
+        expr: Expr,
+        field: &datafusion::arrow::datatypes::Field,
+        schema: &DFSchema,
+        allow_positional_struct_cast: bool,
+    ) -> PlanResult<Expr> {
         let data_type = field.data_type();
         let expr = if sail_common_datafusion::uuid::contains_uuid(field) {
             datafusion_expr::ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(
@@ -2922,12 +2954,50 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(match (expr.get_type(schema)?, data_type) {
+        let (_, source_field) = expr.to_field(schema)?;
+        if fields_have_same_logical_type(source_field.as_ref(), field) {
+            return Ok(expr);
+        }
+        let expr = match (source_field.data_type(), data_type) {
             (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
-                session_wall_clock(expr, data_type, &self.config.session_timezone_label())
+                session_wall_clock(expr, data_type, &self.config.session_timezone)
             }
-            _ => expr.cast_to(data_type, schema)?,
-        })
+            (DataType::Timestamp(_, Some(_)), DataType::Time32(_) | DataType::Time64(_)) => {
+                sail_function::scalar::datetime::timestamp_cast::cast_timestamp_ltz_to_time(
+                    expr,
+                    data_type.clone(),
+                    &self.config.session_timezone,
+                    false,
+                )
+            }
+            _ => expr,
+        };
+        let (_, current_field) = expr.to_field(schema)?;
+        if allow_positional_struct_cast
+            && can_cast_struct_positionally(current_field.data_type(), field.data_type())
+            && !can_cast_struct_for_coercion(current_field.data_type(), field.data_type())
+        {
+            let expected_meta =
+                sync_top_level_type_metadata(current_field.metadata(), field.metadata());
+            let target = explicit_cast_target_field(
+                field.data_type().clone(),
+                cast_output_nullable(current_field.as_ref(), field.data_type()),
+                expected_meta,
+            );
+            let casted =
+                cast_struct_positionally_to_field(expr, current_field.data_type(), target, false);
+            return Ok(truncate_time_expr_if_needed(
+                casted,
+                Some(current_field.as_ref()),
+                field,
+            ));
+        }
+        Ok(coerce_expr_to_target_field(
+            expr,
+            current_field.as_ref(),
+            field,
+            schema,
+        )?)
     }
 
     fn delta_write_widening(
@@ -3361,11 +3431,54 @@ impl PlanResolver<'_> {
             let Ok((index, column)) = matches.one() else {
                 return false;
             };
-            if !supplied.insert(index) || field.data_type() != column.field().data_type() {
+            if !supplied.insert(index)
+                || !fields_have_same_logical_type(field.as_ref(), &column.field())
+            {
                 return false;
             }
         }
         true
+    }
+
+    fn rewrite_standard_write_input_by_name(
+        &self,
+        input: LogicalPlan,
+        table_schema: &Schema,
+        allow_positional_struct_cast: bool,
+    ) -> PlanResult<LogicalPlan> {
+        let expr = table_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let name = field.name();
+                let matches = input
+                    .schema()
+                    .fields()
+                    .iter()
+                    .filter(|f| f.name().eq_ignore_ascii_case(name))
+                    .map(|f| {
+                        let expr = self.cast_to_column_with_mode(
+                            col(Column::from_name(f.name())),
+                            field,
+                            input.schema(),
+                            allow_positional_struct_cast,
+                        )?;
+                        Self::make_nullable_if_needed(expr, field, input.schema())
+                    })
+                    .collect::<PlanResult<Vec<_>>>()?;
+                if matches.is_empty() {
+                    Err(PlanError::invalid(format!(
+                        "column not found for INSERT: {name}"
+                    )))
+                } else {
+                    matches
+                        .one()
+                        .map_err(|_| PlanError::invalid(format!("ambiguous column: {name}")))
+                        .map(|expr| expr.alias(name))
+                }
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
     }
 
     /// Fast path for tables without column-level expressions (no generated columns,
@@ -3392,7 +3505,12 @@ impl PlanResolver<'_> {
                     .into_iter()
                     .zip(table_schema.fields().iter())
                     .map(|(column, field)| {
-                        let expr = self.cast_to_column(col(column), field, input.schema())?;
+                        let expr = self.cast_to_column_with_mode(
+                            col(column),
+                            field,
+                            input.schema(),
+                            true,
+                        )?;
                         Ok(Self::make_nullable_if_needed(expr, field, input.schema())?
                             .alias(field.name()))
                     })
@@ -3400,42 +3518,9 @@ impl PlanResolver<'_> {
                 Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
             }
             WriteColumnMatch::ByName => {
-                let expr = table_schema
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        let name = field.name();
-                        let matches = input
-                            .schema()
-                            .fields()
-                            .iter()
-                            .filter(|f| f.name().eq_ignore_ascii_case(name))
-                            .map(|f| {
-                                let expr = self.cast_to_column(
-                                    col(Column::from_name(f.name())),
-                                    field,
-                                    input.schema(),
-                                )?;
-                                Self::make_nullable_if_needed(expr, field, input.schema())
-                            })
-                            .collect::<PlanResult<Vec<_>>>()?;
-                        if matches.is_empty() {
-                            Err(PlanError::invalid(format!(
-                                "column not found for INSERT: {name}"
-                            )))
-                        } else {
-                            matches
-                                .one()
-                                .map_err(|_| {
-                                    PlanError::invalid(format!("ambiguous column: {name}"))
-                                })
-                                .map(|expr| expr.alias(name))
-                        }
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
-                Ok(LogicalPlanBuilder::new(input).project(expr)?.build()?)
+                self.rewrite_standard_write_input_by_name(input, &table_schema, false)
             }
-            WriteColumnMatch::ByColumns { columns } => {
+            WriteColumnMatch::ByColumns { columns, by_name } => {
                 if input.schema().fields().len() != columns.len() {
                     return Err(PlanError::invalid(format!(
                         "input schema for INSERT has {} fields, but {} columns are specified",
@@ -3451,7 +3536,7 @@ impl PlanResolver<'_> {
                     .map(|(column, name)| col(column).alias(name))
                     .collect::<Vec<_>>();
                 let plan = LogicalPlanBuilder::new(input).project(expr)?.build()?;
-                self.rewrite_standard_write_input(plan, WriteColumnMatch::ByName, info)
+                self.rewrite_standard_write_input_by_name(plan, &table_schema, !by_name)
             }
         }
     }
@@ -3510,14 +3595,19 @@ impl PlanResolver<'_> {
         // Cast each expression to the target column type so that generation expressions
         // are resolved against correctly-typed values (e.g. INT -> BIGINT, string ->
         // timestamp) and the mismatch check compares type-compatible values.
+        let allow_positional_struct_cast = column_match.allows_positional_struct_cast();
         let mut intermediate_aliases: Vec<Expr> = Vec::new();
         for (idx, provided) in provided_by_input.iter().enumerate() {
             let col = &info.columns[idx];
             if col.generated_always_as.is_some() {
                 if let Some(user_expr) = provided {
                     let check_id = state.register_hidden_field_name(format!("{}__user", col.name));
-                    let cast_expr =
-                        self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
+                    let cast_expr = self.cast_to_column_with_mode(
+                        user_expr.clone(),
+                        &col.field(),
+                        input.schema(),
+                        allow_positional_struct_cast,
+                    )?;
                     intermediate_aliases.push(cast_expr.alias(check_id.clone()));
                     gen_check_field_ids[idx] = Some(check_id);
                 }
@@ -3531,8 +3621,12 @@ impl PlanResolver<'_> {
                             col.name
                         )));
                     }
-                    let cast_expr =
-                        self.cast_to_column(user_expr.clone(), &col.field(), input.schema())?;
+                    let cast_expr = self.cast_to_column_with_mode(
+                        user_expr.clone(),
+                        &col.field(),
+                        input.schema(),
+                        allow_positional_struct_cast,
+                    )?;
                     intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
                 }
                 continue;
@@ -3547,7 +3641,12 @@ impl PlanResolver<'_> {
                     col.name
                 )));
             };
-            let cast_expr = self.cast_to_column(input_expr, &col.field(), input.schema())?;
+            let cast_expr = self.cast_to_column_with_mode(
+                input_expr,
+                &col.field(),
+                input.schema(),
+                provided.is_some() && allow_positional_struct_cast,
+            )?;
             intermediate_aliases.push(cast_expr.alias(field_ids[idx].clone()));
         }
         let intermediate = LogicalPlanBuilder::new(input)
@@ -3818,7 +3917,7 @@ impl PlanResolver<'_> {
                     }
                 }
             }
-            WriteColumnMatch::ByColumns { columns } => {
+            WriteColumnMatch::ByColumns { columns, .. } => {
                 if columns.len() != input_field_count {
                     return Err(PlanError::invalid(format!(
                         "input schema for INSERT has {input_field_count} fields, but {} columns are specified",
@@ -3874,6 +3973,14 @@ impl PlanResolver<'_> {
         Ok(out)
     }
 
+    pub(super) fn typed_null_literal(field: &Field) -> PlanResult<Expr> {
+        let meta = type_metadata(&FieldMetadata::new_from_field(field));
+        Ok(Expr::Literal(
+            ScalarValue::try_from(field.data_type())?,
+            (!meta.is_empty()).then_some(meta),
+        ))
+    }
+
     pub(super) async fn resolve_default_input_expressions(
         &self,
         info: &TableInfo,
@@ -3882,14 +3989,17 @@ impl PlanResolver<'_> {
         let empty_schema = Arc::new(DFSchema::empty());
         let mut out = Vec::with_capacity(info.columns.len());
         for column in &info.columns {
+            let target_field = column.field();
             let expr = if let Some(value) = info.default_values.get(&column.name) {
-                lit(value.clone())
+                let meta = type_metadata(&FieldMetadata::new_from_field(&target_field));
+                Expr::Literal(value.clone(), (!meta.is_empty()).then_some(meta))
             } else if let Some(default) = column.default.as_deref() {
                 self.resolve_column_default_expression(default, &empty_schema, state)
                     .await?
             } else {
-                lit(ScalarValue::try_from(column.field().data_type())?)
+                Self::typed_null_literal(&target_field)?
             };
+            let expr = self.cast_to_column(expr, &target_field, &empty_schema)?;
             out.push(expr);
         }
         Ok(out)
@@ -3935,20 +4045,19 @@ impl PlanResolver<'_> {
             return Ok(input);
         }
 
-        let input_cols = input.schema().columns();
-        let mut target_by_input = vec![None; input_cols.len()];
+        let input_schema = input.schema();
+        let mut target_by_input = vec![None; input_schema.fields().len()];
         for (target_idx, provided) in provided_by_input.iter().enumerate() {
             let Some(Expr::Column(column)) = provided else {
                 continue;
             };
-            let Some(input_idx) = input_cols.iter().position(|input_col| input_col == column)
-            else {
+            let Ok(input_idx) = input_schema.index_of_column(column) else {
                 continue;
             };
             target_by_input[input_idx] = Some(target_idx);
         }
 
-        let input = Self::rewrite_values_default_column_values(
+        let input = self.rewrite_values_default_column_values(
             input,
             &target_by_input,
             default_input_exprs,
@@ -3962,6 +4071,7 @@ impl PlanResolver<'_> {
     }
 
     fn rewrite_values_default_column_values(
+        &self,
         input: LogicalPlan,
         target_by_input: &[Option<usize>],
         default_input_exprs: &[Expr],
@@ -3975,19 +4085,17 @@ impl PlanResolver<'_> {
                         row.into_iter()
                             .enumerate()
                             .map(|(idx, expr)| {
-                                if Self::is_standalone_default_column_value_expr(&expr) {
-                                    let Some(target_idx) =
-                                        target_by_input.get(idx).and_then(|x| *x)
+                                if Self::expr_contains_default_column_value(&expr)? {
+                                    let Some(default_expr) = target_by_input
+                                        .get(idx)
+                                        .and_then(|x| *x)
+                                        .and_then(|target_idx| default_input_exprs.get(target_idx))
                                     else {
                                         return Err(PlanError::invalid(
                                             "DEFAULT could not be matched to a target column",
                                         ));
                                     };
-                                    Ok(default_input_exprs[target_idx].clone())
-                                } else if Self::expr_contains_default_column_value(&expr)? {
-                                    Err(PlanError::invalid(
-                                        "DEFAULT must be a standalone INSERT value",
-                                    ))
+                                    Ok(default_expr.clone())
                                 } else {
                                     Ok(expr)
                                 }
@@ -3995,11 +4103,11 @@ impl PlanResolver<'_> {
                             .collect::<PlanResult<Vec<_>>>()
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
-                Ok(LogicalPlanBuilder::values(rows)?.build()?)
+                self.build_coerced_values_plan(rows)
             }
             LogicalPlan::Projection(projection) => {
-                let mut child_targets = vec![None; projection.input.schema().fields().len()];
-                let child_cols = projection.input.schema().columns();
+                let child_schema = projection.input.schema();
+                let mut child_targets = vec![None; child_schema.fields().len()];
                 for (output_idx, target_idx) in target_by_input.iter().enumerate() {
                     let Some(target_idx) = target_idx else {
                         continue;
@@ -4018,15 +4126,13 @@ impl PlanResolver<'_> {
                     let Some(child_column) = child_column else {
                         continue;
                     };
-                    let Some(child_idx) =
-                        child_cols.iter().position(|column| column == child_column)
-                    else {
+                    let Ok(child_idx) = child_schema.index_of_column(child_column) else {
                         continue;
                     };
                     child_targets[child_idx] = Some(*target_idx);
                 }
-                let input = Self::rewrite_values_default_column_values(
-                    projection.input.as_ref().clone(),
+                let input = self.rewrite_values_default_column_values(
+                    Arc::unwrap_or_clone(projection.input),
                     &child_targets,
                     default_input_exprs,
                 )?;
@@ -4035,29 +4141,74 @@ impl PlanResolver<'_> {
                     Arc::new(input),
                 )?))
             }
+            LogicalPlan::SubqueryAlias(alias) => {
+                let input = self.rewrite_values_default_column_values(
+                    Arc::unwrap_or_clone(alias.input),
+                    target_by_input,
+                    default_input_exprs,
+                )?;
+                Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                    Arc::new(input),
+                    alias.alias,
+                )?))
+            }
             other => Ok(other),
         }
     }
 
     pub(super) fn plan_has_default_column_value(plan: &LogicalPlan) -> PlanResult<bool> {
-        Ok(exists_in_plan_or_cte_definitions(plan, &mut |node| {
+        Ok(Self::plan_has_default_column_value_inner(plan)?)
+    }
+
+    fn plan_has_default_column_value_inner(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
+        exists_in_plan_or_cte_definitions(plan, &mut |node| {
             let mut found = false;
             node.apply_expressions(|expr| {
-                if Self::expr_contains_default_column_value(expr)? {
-                    found = true;
+                expr.apply(|sub| {
+                    let has_default = match sub {
+                        Expr::ScalarSubquery(sq) => {
+                            Self::plan_has_default_column_value_inner(&sq.subquery)?
+                        }
+                        Expr::Exists(exists) => {
+                            Self::plan_has_default_column_value_inner(&exists.subquery.subquery)?
+                        }
+                        Expr::InSubquery(in_sq) => {
+                            Self::plan_has_default_column_value_inner(&in_sq.subquery.subquery)?
+                        }
+                        Expr::SetComparison(set_cmp) => {
+                            Self::plan_has_default_column_value_inner(&set_cmp.subquery.subquery)?
+                        }
+                        _ => Self::is_default_column_value_expr(sub),
+                    };
+                    if has_default {
+                        found = true;
+                        Ok(TreeNodeRecursion::Stop)
+                    } else {
+                        Ok(TreeNodeRecursion::Continue)
+                    }
+                })?;
+                if found {
                     Ok(TreeNodeRecursion::Stop)
                 } else {
                     Ok(TreeNodeRecursion::Continue)
                 }
             })?;
             Ok(found)
-        })?)
+        })
     }
 
     fn make_nullable_if_needed(expr: Expr, field: &Field, schema: &DFSchema) -> PlanResult<Expr> {
         if field.is_nullable() && !expr.nullable(schema)? {
-            let null = lit(ScalarValue::try_from(field.data_type())?);
-            Ok(when(lit(true), expr).otherwise(null)?)
+            let has_top_type_meta = TYPE_METADATA_KEYS
+                .iter()
+                .any(|&key| field.metadata().contains_key(key));
+            let null = Self::typed_null_literal(field)?;
+            let widened = when(lit(true), expr).otherwise(null)?;
+            Ok(if has_top_type_meta {
+                cast_with_type_metadata(widened, field)
+            } else {
+                widened
+            })
         } else {
             Ok(expr)
         }
@@ -4076,17 +4227,6 @@ impl PlanResolver<'_> {
             }
         })?;
         Ok(found)
-    }
-
-    pub(super) fn is_standalone_default_column_value_expr(expr: &Expr) -> bool {
-        if Self::is_default_column_value_expr(expr) {
-            return true;
-        }
-        match expr {
-            Expr::Cast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
-            Expr::TryCast(cast) => Self::is_default_column_value_expr(cast.expr.as_ref()),
-            _ => false,
-        }
     }
 
     pub(super) fn is_default_column_value_expr(expr: &Expr) -> bool {

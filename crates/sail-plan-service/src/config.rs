@@ -96,12 +96,10 @@ impl ServicePlanConfig {
     pub fn from_session(context: &SessionContext) -> Self {
         let state = context.state();
         let options = state.config_options();
-        let session_timezone = options
-            .execution
-            .time_zone
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "UTC".to_string());
+        let session_timezone =
+            sail_common_datafusion::session::time_zone::session_time_zone(options)
+                .unwrap_or("UTC")
+                .to_string();
         Self {
             case_sensitive: !options.sql_parser.enable_ident_normalization,
             session_timezone,

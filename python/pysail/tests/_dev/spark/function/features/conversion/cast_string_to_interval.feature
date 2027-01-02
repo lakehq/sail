@@ -109,6 +109,12 @@ Feature: Interval strings use the target qualifiers in casts and CSV
       | minute excess fractional digits  | '61:04.1234567890'               | MINUTE TO SECOND |
       | literal trailing decimal point   | "INTERVAL '1.' SECOND"           | SECOND           |
       | literal excess fractional digits | "INTERVAL '0.1234567890' SECOND" | SECOND           |
+      | double space day separator       | '1  02:03:04'                    | DAY TO SECOND    |
+      | three digit sub-leading hour     | '1 002:03:04'                    | DAY TO SECOND    |
+      | three digit sub-leading second   | '61:004'                         | MINUTE TO SECOND |
+      | plural unit in literal           | "INTERVAL '1' HOURS"             | HOUR             |
+      | non-qualified week unit          | "INTERVAL '1' WEEK"              | DAY              |
+      | embedded SQL comment             | "INTERVAL /* c */ '1' SECOND"    | SECOND           |
 
   Scenario Outline: Invalid qualified interval strings fail in strict modes: <case>
     When query
@@ -153,6 +159,12 @@ Feature: Interval strings use the target qualifiers in casts and CSV
       | minute excess fractional digits  | '61:04.1234567890'               | MINUTE TO SECOND |
       | literal trailing decimal point   | "INTERVAL '1.' SECOND"           | SECOND           |
       | literal excess fractional digits | "INTERVAL '0.1234567890' SECOND" | SECOND           |
+      | double space day separator       | '1  02:03:04'                    | DAY TO SECOND    |
+      | three digit sub-leading hour     | '1 002:03:04'                    | DAY TO SECOND    |
+      | three digit sub-leading second   | '61:004'                         | MINUTE TO SECOND |
+      | plural unit in literal           | "INTERVAL '1' HOURS"             | HOUR             |
+      | non-qualified week unit          | "INTERVAL '1' WEEK"              | DAY              |
+      | embedded SQL comment             | "INTERVAL /* c */ '1' SECOND"    | SECOND           |
 
   Scenario Outline: Non-ANSI interval casts retain strict parsing for <qualifier>
     Given config spark.sql.ansi.enabled = false
@@ -184,6 +196,19 @@ Feature: Interval strings use the target qualifiers in casts and CSV
     Then query result
       | matches |
       | true    |
+
+  Scenario Outline: Compound SQL interval literals reject malformed day-time syntax: <case>
+    When query
+      """
+      SELECT <literal> AS result
+      """
+    Then query error (?i)interval|invalid argument
+
+    Examples:
+      | case                         | literal                                 |
+      | trailing decimal point       | INTERVAL '1 02:03:04.' DAY TO SECOND    |
+      | double space day separator   | INTERVAL '1  02:03:04' DAY TO SECOND    |
+      | three digit sub-leading hour | INTERVAL '1 002:03:04' DAY TO SECOND    |
 
   Scenario: Interval casts of the same input keep distinct qualifiers
     When query

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::datasource::TableProvider;
 use datafusion_common::{Result, plan_err};
@@ -19,7 +18,6 @@ use crate::catalog::{
 use crate::column_change::alter_schema;
 use crate::column_features::{ColumnFeatureKey, ColumnFeaturesBuilder};
 use crate::session::plan::PlanFormatter;
-use crate::uuid::UUID_EXTENSION_NAME;
 
 /// Metadata key used by Spark Connect's column protocol for generation
 /// expressions. This is an input/output boundary value translated to the
@@ -467,7 +465,7 @@ impl TableStatus {
         output.push_str("Schema: root\n");
         for column in self.kind.columns() {
             let data_type = formatter
-                .data_type_to_simple_string(&column.data_type)
+                .field_to_simple_string(&column.field())
                 .unwrap_or_else(|_| "invalid".to_string());
             let nullable = if column.nullable { "true" } else { "false" };
             output.push_str(&format!(
@@ -578,17 +576,8 @@ pub fn alter_column_type(
     };
     if nested_path.is_empty() {
         column.data_type = data_type;
-        if column
-            .metadata
-            .get(EXTENSION_TYPE_NAME_KEY)
-            .map(String::as_str)
-            == Some(UUID_EXTENSION_NAME)
-            || metadata
-                .iter()
-                .any(|(key, value)| key == EXTENSION_TYPE_NAME_KEY && value == UUID_EXTENSION_NAME)
-        {
-            column.metadata.remove(EXTENSION_TYPE_NAME_KEY);
-            column.metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+        for key in crate::metadata::TYPE_METADATA_KEYS {
+            column.metadata.remove(key);
         }
         column.metadata.extend(metadata);
     } else {
@@ -630,13 +619,8 @@ fn alter_type_field(
     let mut field = field.clone().with_data_type(data_type);
     if path.is_empty() {
         // Type markers come from the target, not the old storage-compatible type.
-        if field.extension_type_name() == Some(UUID_EXTENSION_NAME)
-            || metadata
-                .iter()
-                .any(|(key, value)| key == EXTENSION_TYPE_NAME_KEY && value == UUID_EXTENSION_NAME)
-        {
-            field.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
-            field.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
+        for key in crate::metadata::TYPE_METADATA_KEYS {
+            field.metadata_mut().remove(key);
         }
         field.metadata_mut().extend(metadata.iter().cloned());
     }
@@ -793,6 +777,7 @@ pub fn replace_columns(columns: &mut Vec<TableColumnStatus>, schema: &Schema) {
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
     use datafusion::arrow::datatypes::Schema;
     use datafusion_common::ScalarValue;
     use sail_common::table::ColumnChange;
@@ -800,6 +785,7 @@ mod tests {
     use super::*;
     use crate::column_features::ColumnFeatures;
     use crate::schema_evolution::encode_field_default;
+    use crate::uuid::UUID_EXTENSION_NAME;
 
     #[test]
     fn alter_type_replaces_uuid_marker_and_preserves_column_metadata() -> Result<()> {
@@ -897,19 +883,17 @@ mod tests {
     }
 
     #[test]
-    fn alter_type_only_removes_uuid_extension_metadata() -> Result<()> {
+    fn alter_type_removes_stale_type_metadata() -> Result<()> {
         for name in [UUID_EXTENSION_NAME, "parquet.variant", "other.extension"] {
             let metadata = arrow_schema::Metadata::new()
                 .with(EXTENSION_TYPE_NAME_KEY, name)
                 .with(EXTENSION_TYPE_METADATA_KEY, "")
+                .with(crate::metadata::SPARK_TIME_PRECISION_METADATA_KEY, "3")
                 .with("custom", "retained");
             let field =
                 Field::new("u", DataType::FixedSizeBinary(16), true).with_metadata(metadata);
-            let mut expected = field.clone();
-            if name == UUID_EXTENSION_NAME {
-                expected.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
-                expected.metadata_mut().remove(EXTENSION_TYPE_METADATA_KEY);
-            }
+            let expected = Field::new("u", DataType::FixedSizeBinary(16), true)
+                .with_metadata([("custom".to_owned(), "retained".to_owned())]);
             let mut columns = vec![];
             replace_columns(&mut columns, &Schema::new(vec![field.clone()]));
             alter_column_type(

@@ -15,7 +15,9 @@ use datafusion_functions_nested::extract::ArrayElement;
 use sail_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
-use sail_common_datafusion::metadata::TYPE_METADATA_KEYS;
+use sail_common_datafusion::metadata::{
+    TYPE_METADATA_KEYS, cast_with_type_metadata, field_with_type_metadata,
+};
 use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::collection::element::{CollectionElement, array_element, map_element};
@@ -26,6 +28,7 @@ use sail_function::scalar::r#struct::update_struct_field::UpdateStructField;
 use sail_function::scalar::table_input::TableInput;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::coerce_map_lookup_key;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::attribute::find_struct_field;
@@ -73,9 +76,13 @@ impl PlanResolver<'_> {
         state: &PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let name = placeholder.clone();
-        let field = state
-            .placeholder_value(&placeholder)
-            .map(|value| Arc::new(Field::new("", value.data_type(), true)));
+        let field = state.placeholder_value(&placeholder).map(|param| {
+            let field = Field::new("", param.value.data_type(), true);
+            Arc::new(match &param.metadata {
+                Some(meta) => field.with_metadata(meta.to_hashmap()),
+                None => field,
+            })
+        });
         let expr = expr::Expr::Placeholder(expr::Placeholder::new_with_field(placeholder, field));
         Ok(NamedExpr::new(vec![name], expr))
     }
@@ -344,7 +351,18 @@ impl PlanResolver<'_> {
                 .resolve_named_expression(extraction, schema, state)
                 .await?;
 
-            let result_name = format!("{}[{}]", name.one()?, extraction_name.one()?);
+            let key_display = extraction_name.one()?;
+            let result_name = format!("{}[{}]", name.one()?, key_display);
+            let service = self.ctx.extension::<PlanService>()?;
+            let extraction_expr = coerce_map_lookup_key(
+                &data_type,
+                extraction_expr,
+                &result_name,
+                &key_display,
+                schema,
+                &self.config,
+                service.plan_formatter(),
+            )?;
             let result_expr = map_element(expr, extraction_expr);
             return Ok(NamedExpr::new(vec![result_name], result_expr));
         }
@@ -422,16 +440,27 @@ impl PlanResolver<'_> {
                             " elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead.",
                         ),
                     ]);
-                    let error = cast(
-                        ScalarUDF::from(RaiseError::new()).call(vec![message]),
-                        field.data_type().clone(),
-                    );
+                    let target_field = field_with_type_metadata("cast", field.as_ref(), true);
+                    let has_top_level_meta = TYPE_METADATA_KEYS
+                        .iter()
+                        .any(|&key| target_field.metadata().contains_key(key));
+                    let raise_expr = ScalarUDF::from(RaiseError::new()).call(vec![message]);
+                    let error = if has_top_level_meta {
+                        cast_with_type_metadata(raise_expr, &target_field)
+                    } else {
+                        cast(raise_expr, field.data_type().clone())
+                    };
                     let out_of_bounds = match index {
                         Some(index) if index < 0 => expr.is_not_null(),
                         Some(index) => expr.is_not_null().and(length.lt_eq(lit(index))),
                         None => lit(false),
                     };
-                    when(out_of_bounds, error).otherwise(element)?
+                    let case_expr = when(out_of_bounds, error).otherwise(element)?;
+                    if has_top_level_meta {
+                        cast_with_type_metadata(case_expr, &target_field)
+                    } else {
+                        case_expr
+                    }
                 } else {
                     element
                 }

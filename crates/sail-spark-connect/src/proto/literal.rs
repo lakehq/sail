@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use sail_common::datetime::calendar::{NANOS_PER_DAY, NANOS_PER_MICRO, truncate_nanos};
 use sail_common::spec;
 use sail_common::spec::data_type_to_null_literal;
 use sail_sql_analyzer::literal::numeric::parse_decimal_string;
@@ -224,22 +225,35 @@ impl TryFrom<Literal> for spec::Literal {
                 return Err(SparkError::unsupported("nanosecond timestamp literal"));
             }
             LiteralType::Time(Time { nano, precision }) => {
-                // Spark TIME literals carry nanoseconds since midnight.
-                // Precision values: 0 = seconds, 3 = milliseconds, 6 = microseconds (default), 9 = nanoseconds.
+                // Spark TIME literals carry nanoseconds since midnight (`0..NANOS_PER_DAY`,
+                // `precision` in `0..=9`, default `6`).
+                if !(0..NANOS_PER_DAY).contains(&nano) {
+                    return Err(SparkError::invalid(format!(
+                        "invalid time literal nanoseconds: {nano}"
+                    )));
+                }
                 match precision.unwrap_or(6) {
-                    0 => spec::Literal::Time32Second {
-                        seconds: Some((nano / 1_000_000_000) as i32),
-                    },
-                    3 => spec::Literal::Time32Millisecond {
-                        milliseconds: Some((nano / 1_000_000) as i32),
-                    },
-                    6 => spec::Literal::Time64Microsecond {
-                        microseconds: Some(nano / 1_000),
-                    },
-                    9 => spec::Literal::Time64Nanosecond {
-                        nanoseconds: Some(nano),
-                    },
-                    p => return Err(SparkError::invalid(format!("invalid TIME precision: {p}"))),
+                    p @ 0..=6 => {
+                        let p = p as u8;
+                        let micros = truncate_nanos(nano, p) / NANOS_PER_MICRO;
+                        spec::Literal::Time64Microsecond {
+                            microseconds: Some(micros),
+                            precision: (p != 6).then_some(p),
+                        }
+                    }
+                    p @ 7..=9 => {
+                        let p = p as u8;
+                        let nanos = truncate_nanos(nano, p);
+                        spec::Literal::Time64Nanosecond {
+                            nanoseconds: Some(nanos),
+                            precision: (p != 9).then_some(p),
+                        }
+                    }
+                    p => {
+                        return Err(SparkError::invalid(format!(
+                            "[UNSUPPORTED_TIME_PRECISION] The seconds precision {p} of the TIME data type is out of the supported range [0, 9]."
+                        )));
+                    }
                 }
             }
         };

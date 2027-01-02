@@ -7,7 +7,6 @@ use datafusion_common::{ScalarValue, TableReference};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::{Expr, ExprSchemable, Extension, LogicalPlan, Projection};
 use sail_common::spec;
-use sail_common_datafusion::literal::LiteralEvaluator;
 use sail_common_datafusion::udf::StreamUDF;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::table_input::TableInput;
@@ -131,28 +130,47 @@ impl PlanResolver<'_> {
             .collect::<PlanResult<Vec<_>>>()?;
         let (plan, projections) =
             self.rewrite_projection::<TableInputRewriter>(plan, projections, state)?;
-        let input_names = projections
+        let input_names: Vec<String> = projections
             .iter()
             .map(|e| e.name.clone().one())
             .collect::<datafusion_common::Result<_>>()?;
         let projections = self.rewrite_named_expressions(projections, state)?;
-        let input_types = projections
+        let input_fields = projections
             .iter()
-            .map(|e| e.get_type(plan.schema()))
+            .zip(input_names)
+            .map(|(e, name)| {
+                let (_, field) = e.to_field(plan.schema())?;
+                Ok(Arc::new(field.as_ref().clone().with_name(name)))
+            })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
+        let input_types = input_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect::<Vec<_>>();
 
         // Resolve the UDTF return type: use the static type if provided, otherwise call the
         // `analyze` static method on the UDTF to determine the return type dynamically.
         let return_type = match function.return_type {
             Some(rt) => rt,
             None => {
-                // Get the argument types (excluding passthrough columns).
-                let arg_types = &input_types[passthrough_columns..];
-                // Extract literal values from argument expressions.
-                // Each projection is wrapped in an Alias after `rewrite_named_expressions`,
-                // so we need to unwrap the alias to get the inner expression.
-                let literal_evaluator = LiteralEvaluator::new();
-                let arg_literals: Vec<Option<ScalarValue>> = projections[passthrough_columns..]
+                // Get the argument fields (excluding passthrough columns).
+                let arg_fields = input_fields.get(passthrough_columns..).ok_or_else(|| {
+                    PlanError::internal(format!(
+                        "passthrough columns ({passthrough_columns}) exceed input columns ({})",
+                        input_fields.len()
+                    ))
+                })?;
+                let arg_exprs = projections.get(passthrough_columns..).ok_or_else(|| {
+                    PlanError::internal(format!(
+                        "passthrough columns ({passthrough_columns}) exceed projection columns ({})",
+                        projections.len()
+                    ))
+                })?;
+                // Extract literal values from argument expressions using the session-aware
+                // constant evaluator so session time zone casts and TIME(p) truncation match
+                // query evaluation.
+                let session = self.ctx.state();
+                let arg_literals: Vec<Option<ScalarValue>> = arg_exprs
                     .iter()
                     .map(|e| {
                         let inner = match e {
@@ -162,14 +180,16 @@ impl PlanResolver<'_> {
                         if inner.is_volatile() {
                             return None;
                         }
-                        literal_evaluator.evaluate(inner).ok()
+                        self.evaluate_constant_expression(inner.clone(), vec![], &session)
+                            .ok()
+                            .map(|s| s.value)
                     })
                     .collect();
                 PySparkUdtfPayload::analyze(
                     &function.python_version,
                     &function.command,
                     function.eval_type,
-                    arg_types,
+                    arg_fields,
                     &arg_literals,
                     kwargs,
                     &argument_is_tables,
@@ -193,8 +213,7 @@ impl PlanResolver<'_> {
             kind,
             get_udf_name(name, &payload),
             payload,
-            input_names,
-            input_types,
+            input_fields,
             passthrough_columns,
             return_type,
             function_output_names,

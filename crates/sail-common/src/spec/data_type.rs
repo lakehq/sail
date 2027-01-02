@@ -7,7 +7,7 @@ use std::sync::Arc;
 use num_enum::TryFromPrimitive;
 use serde::{Deserialize, Serialize};
 
-use crate::error::CommonError;
+use crate::error::{CommonError, CommonResult};
 
 pub const ARROW_DECIMAL128_MAX_PRECISION: u8 = arrow_schema::DECIMAL128_MAX_PRECISION;
 pub const ARROW_DECIMAL128_MAX_SCALE: i8 = arrow_schema::DECIMAL128_MAX_SCALE;
@@ -18,7 +18,8 @@ pub use crate::metadata::{
     DayTimeIntervalField, IntervalFieldType, IntervalUnit, SAIL_LIST_FIELD_NAME,
     SAIL_MAP_FIELD_NAME, SAIL_MAP_KEY_FIELD_NAME, SAIL_MAP_VALUE_FIELD_NAME,
     SAIL_SPARK_INTERVAL_METADATA_KEY, SAIL_SPARK_UDT_METADATA_KEY, SPARK_METADATA_JSON_KEY,
-    SparkIntervalMetadata, SparkUdtMetadata, YearMonthIntervalField,
+    SPARK_TIME_PRECISION_METADATA_KEY, SparkIntervalMetadata, SparkUdtMetadata,
+    YearMonthIntervalField,
 };
 
 /// Default SRID for Geometry and Geography types (Spark 4.1 default: 4326 / WGS84).
@@ -143,6 +144,8 @@ pub enum DataType {
     /// Corresponds to [`arrow_schema::DataType::Time64`].
     Time64 {
         time_unit: TimeUnit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        precision: Option<u8>,
     },
     /// Measure of elapsed time in either seconds, milliseconds, microseconds or nanoseconds.
     /// Corresponds to [`arrow_schema::DataType::Duration`].
@@ -297,6 +300,24 @@ pub enum TimestampType {
 }
 
 impl DataType {
+    /// Builds a 2-tier Spark `TIME(p)` specification (`0..=6` -> microsecond `Time64`,
+    /// `7..=9` -> nanosecond `Time64`), defaulting `None` to `TIME(6)`.
+    pub fn try_spark_time(precision: Option<i64>) -> CommonResult<Self> {
+        match precision.unwrap_or(6) {
+            p @ 0..=6 => Ok(Self::Time64 {
+                time_unit: TimeUnit::Microsecond,
+                precision: (p != 6).then_some(p as u8),
+            }),
+            p @ 7..=9 => Ok(Self::Time64 {
+                time_unit: TimeUnit::Nanosecond,
+                precision: (p != 9).then_some(p as u8),
+            }),
+            p => Err(CommonError::invalid(format!(
+                "[UNSUPPORTED_TIME_PRECISION] The seconds precision {p} of the TIME data type is out of the supported range [0, 9]."
+            ))),
+        }
+    }
+
     pub fn into_schema(self, default_field_name: &str, nullable: bool) -> Schema {
         let fields = match self {
             DataType::Struct { fields } => fields,

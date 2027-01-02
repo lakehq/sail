@@ -261,27 +261,7 @@ impl TryFrom<DataType> for spec::DataType {
             Kind::Time(sdt::Time {
                 precision,
                 type_variation_reference: _,
-            }) => {
-                let precision = precision.unwrap_or(6); // Default to microsecond if not specified
-                match precision {
-                    0 => Ok(spec::DataType::Time32 {
-                        time_unit: spec::TimeUnit::Second,
-                    }),
-                    3 => Ok(spec::DataType::Time32 {
-                        time_unit: spec::TimeUnit::Millisecond,
-                    }),
-                    6 => Ok(spec::DataType::Time64 {
-                        time_unit: spec::TimeUnit::Microsecond,
-                    }),
-                    9 => Ok(spec::DataType::Time64 {
-                        time_unit: spec::TimeUnit::Nanosecond,
-                    }),
-                    _ => Err(SparkError::invalid(format!(
-                        "unsupported TIME precision: {}. Only 0, 3, 6, and 9 are supported",
-                        precision
-                    ))),
-                }
-            }
+            }) => Ok(spec::DataType::try_spark_time(precision.map(i64::from))?),
         }
     }
 }
@@ -413,61 +393,37 @@ mod tests {
     fn test_time_proto_to_spec() -> SparkResult<()> {
         use crate::spark::connect::data_type::{Kind, Time};
 
-        // TIME(0) -> Time32 Second
-        let proto = crate::spark::connect::DataType {
-            kind: Some(Kind::Time(Time {
-                precision: Some(0),
-                type_variation_reference: 0,
-            })),
-        };
-        assert_eq!(
-            spec::DataType::try_from(proto)?,
-            spec::DataType::Time32 {
-                time_unit: spec::TimeUnit::Second
-            }
-        );
+        for p in 0..=6_i32 {
+            let proto = crate::spark::connect::DataType {
+                kind: Some(Kind::Time(Time {
+                    precision: Some(p),
+                    type_variation_reference: 0,
+                })),
+            };
+            assert_eq!(
+                spec::DataType::try_from(proto)?,
+                spec::DataType::Time64 {
+                    time_unit: spec::TimeUnit::Microsecond,
+                    precision: (p != 6).then_some(p as u8),
+                }
+            );
+        }
 
-        // TIME(3) -> Time32 Millisecond
-        let proto = crate::spark::connect::DataType {
-            kind: Some(Kind::Time(Time {
-                precision: Some(3),
-                type_variation_reference: 0,
-            })),
-        };
-        assert_eq!(
-            spec::DataType::try_from(proto)?,
-            spec::DataType::Time32 {
-                time_unit: spec::TimeUnit::Millisecond
-            }
-        );
-
-        // TIME(6) -> Time64 Microsecond
-        let proto = crate::spark::connect::DataType {
-            kind: Some(Kind::Time(Time {
-                precision: Some(6),
-                type_variation_reference: 0,
-            })),
-        };
-        assert_eq!(
-            spec::DataType::try_from(proto)?,
-            spec::DataType::Time64 {
-                time_unit: spec::TimeUnit::Microsecond
-            }
-        );
-
-        // TIME(9) -> Time64 Nanosecond
-        let proto = crate::spark::connect::DataType {
-            kind: Some(Kind::Time(Time {
-                precision: Some(9),
-                type_variation_reference: 0,
-            })),
-        };
-        assert_eq!(
-            spec::DataType::try_from(proto)?,
-            spec::DataType::Time64 {
-                time_unit: spec::TimeUnit::Nanosecond
-            }
-        );
+        for p in 7..=9_i32 {
+            let proto = crate::spark::connect::DataType {
+                kind: Some(Kind::Time(Time {
+                    precision: Some(p),
+                    type_variation_reference: 0,
+                })),
+            };
+            assert_eq!(
+                spec::DataType::try_from(proto)?,
+                spec::DataType::Time64 {
+                    time_unit: spec::TimeUnit::Nanosecond,
+                    precision: (p != 9).then_some(p as u8),
+                }
+            );
+        }
 
         // TIME (no precision) defaults to TIME(6)
         let proto = crate::spark::connect::DataType {
@@ -479,7 +435,8 @@ mod tests {
         assert_eq!(
             spec::DataType::try_from(proto)?,
             spec::DataType::Time64 {
-                time_unit: spec::TimeUnit::Microsecond
+                time_unit: spec::TimeUnit::Microsecond,
+                precision: None,
             }
         );
 
@@ -490,8 +447,7 @@ mod tests {
     fn test_time_proto_invalid_precision() {
         use crate::spark::connect::data_type::{Kind, Time};
 
-        // Invalid precisions: 1, 2, 4, 5, 7, 8, 10+
-        for precision in [1, 2, 4, 5, 7, 8, 10] {
+        for precision in [-1, 10, 11] {
             let proto = crate::spark::connect::DataType {
                 kind: Some(Kind::Time(Time {
                     precision: Some(precision),

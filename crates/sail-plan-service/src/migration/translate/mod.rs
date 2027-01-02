@@ -16,7 +16,9 @@ use sail_plan_core::graph::{
 use crate::diagnostics::OriginMap;
 use crate::error::{PlanServiceError, PlanServiceResult};
 use crate::migration::translate::data_type::data_type_resolver_for_context;
-pub(crate) use crate::migration::translate::data_type::spec_data_type_to_arrow;
+pub(crate) use crate::migration::translate::data_type::{
+    spec_data_type_to_arrow, spec_field_to_arrow,
+};
 pub(crate) use crate::migration::translate::helpers::{
     convert_host_inline_udf, convert_host_table_udf,
 };

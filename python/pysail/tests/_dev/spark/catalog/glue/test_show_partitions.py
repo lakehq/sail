@@ -525,3 +525,70 @@ def test_unregistered_partition_read_logs_warning(moto_endpoint: str, tmp_path: 
     assert "WARN" in warn_lines[0]
     assert f"{db}.events" in warn_lines[0]
     assert "SHOW PARTITIONS" in warn_lines[0]
+
+
+def test_show_partitions_timestamp_with_session_time_zone(spark: SparkSession, tmp_path: Path) -> None:
+    table = _table_name("show_part_ts_tz")
+    est_table = _table_name("show_part_ts_sysv")
+    submin_table = _table_name("show_part_ts_submin")
+    prev_tz = spark.conf.get("spark.sql.session.timeZone")
+    try:
+        spark.sql("SET TIME ZONE 'America/New_York'")
+        spark.sql(
+            f"CREATE TABLE {table} (id INT, ts TIMESTAMP) USING parquet "
+            f"PARTITIONED BY (ts) LOCATION '{escape_sql_string_literal(str(tmp_path / 'ny'))}'"
+        )
+        spark.sql(
+            f"INSERT INTO {table} VALUES "  # noqa: S608
+            "(1, TIMESTAMP '2024-07-15 12:30:00'), "
+            "(2, TIMESTAMP '2024-11-03 08:00:00')"
+        )
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (ts = '2024-07-15 12:30:00')").collect() == [
+            Row(partition="ts=2024-07-15 12%3A30%3A00"),
+        ]
+        assert spark.sql(f"SHOW PARTITIONS {table} PARTITION (ts = TIMESTAMP '2024-11-03 08:00:00')").collect() == [
+            Row(partition="ts=2024-11-03 08%3A00%3A00"),
+        ]
+
+        spark.sql("SET TIME ZONE 'SystemV/EST5EDT'")
+        spark.sql(
+            f"CREATE TABLE {est_table} (id INT, ts TIMESTAMP) USING parquet "
+            f"PARTITIONED BY (ts) LOCATION '{escape_sql_string_literal(str(tmp_path / 'sysv'))}'"
+        )
+        spark.sql(
+            f"INSERT INTO {est_table} VALUES (1, TIMESTAMP '2024-07-15 12:30:45.123456')"  # noqa: S608
+        )
+        assert spark.sql(
+            f"SHOW PARTITIONS {est_table} PARTITION (ts = TIMESTAMP '2024-07-15 12:30:45.123456')"
+        ).collect() == [Row(partition="ts=2024-07-15 12%3A30%3A45.123456")]
+
+        spark.sql("SET TIME ZONE '+05:30:45'")
+        spark.sql(
+            f"CREATE TABLE {submin_table} (id INT, ts TIMESTAMP) USING parquet "
+            f"PARTITIONED BY (ts) LOCATION '{escape_sql_string_literal(str(tmp_path / 'submin'))}'"
+        )
+        spark.sql(
+            f"INSERT INTO {submin_table} VALUES (1, TIMESTAMP '2024-07-15 22:00:45.123456')"  # noqa: S608
+        )
+        assert spark.sql(
+            f"SHOW PARTITIONS {submin_table} PARTITION (ts = TIMESTAMP '2024-07-15 22:00:45.123456')"
+        ).collect() == [Row(partition="ts=2024-07-15 22%3A00%3A45.123456")]
+
+        delta_path = tmp_path / "delta"
+        delta_loc = str(delta_path).replace("`", "``")
+        spark.sql("SELECT 1 AS id, TIMESTAMP '2024-07-15 22:00:45' AS ts").write.format("delta").partitionBy("ts").save(
+            str(delta_path)
+        )
+        assert (
+            len(
+                spark.sql(
+                    f"SHOW PARTITIONS delta.`{delta_loc}` PARTITION (ts = TIMESTAMP '2024-07-15 22:00:45')"
+                ).collect()
+            )
+            == 1
+        )
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", prev_tz)
+        for tbl in (table, est_table, submin_table):
+            with contextlib.suppress(Exception):
+                spark.sql(f"DROP TABLE IF EXISTS {tbl}")

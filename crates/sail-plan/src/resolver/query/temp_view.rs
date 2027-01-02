@@ -289,10 +289,10 @@ impl ViewTableReference {
 
 /// Adapts a reloaded column to `stored`'s exact name, data type, and field metadata.
 ///
-/// [`StructRename`] resets top-level metadata to `{}` (so `alias_qualified_with_metadata`
-/// replaces metadata verbatim instead of extending `current.metadata()`), passes matching
-/// types through in O(1), rewrites nested container fields positionally, and normalizes
-/// compatible string/binary leaf storage.
+/// [`StructRename`] carries `stored.metadata()` directly on the expression (replacing
+/// `current.metadata()` verbatim even when `OptimizeProjections` inlines the expression),
+/// passes matching types through in O(1), rewrites nested container fields positionally,
+/// and normalizes compatible string/binary leaf storage.
 fn adapt_view_column(
     expr: Expr,
     current: &Field,
@@ -306,10 +306,11 @@ fn adapt_view_column(
     {
         return expr.alias_qualified(qualifier, stored.name());
     }
-    let metadata = (!stored.metadata().is_empty()).then(|| stored.metadata().into());
-    ScalarUDF::new_from_impl(StructRename::new(stored.data_type().clone()))
-        .call(vec![expr])
-        .alias_qualified_with_metadata(qualifier, stored.name(), metadata)
+    ScalarUDF::new_from_impl(
+        StructRename::new(stored.data_type().clone()).with_target_metadata(stored.metadata()),
+    )
+    .call(vec![expr])
+    .alias_qualified(qualifier, stored.name())
 }
 
 fn transform_view_plan_up(

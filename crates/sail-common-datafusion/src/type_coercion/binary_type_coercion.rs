@@ -28,8 +28,7 @@ use arrow::datatypes::{
     DataType, Field, FieldRef, Fields, TimeUnit,
 };
 use datafusion_common::{
-    Diagnostic, Result, Span, Spans, exec_err, internal_err, not_impl_err, plan_datafusion_err,
-    plan_err,
+    Diagnostic, Result, Span, Spans, exec_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::Operator;
 use itertools::Itertools;
@@ -627,7 +626,11 @@ impl From<&DataType> for TypeCategory {
 
                 if matches!(
                     data_type,
-                    DataType::List(_) | DataType::FixedSizeList(_, _) | DataType::LargeList(_)
+                    DataType::List(_)
+                        | DataType::FixedSizeList(_, _)
+                        | DataType::LargeList(_)
+                        | DataType::ListView(_)
+                        | DataType::LargeListView(_)
                 ) {
                     return TypeCategory::Array;
                 }
@@ -679,13 +682,15 @@ impl From<&DataType> for TypeCategory {
 ///
 /// Returns Option because we might want to continue on the code even if the data types are not coercible to the common type
 pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
-    if data_types.is_empty() {
-        return None;
-    }
+    let first = data_types.first()?;
 
     // If all the data_types is the same return first one
-    if data_types.iter().all(|t| t == &data_types[0]) {
-        return Some(data_types[0].clone());
+    if data_types.iter().all(|t| t == first) {
+        return Some(if crate::metadata::data_type_contains_ree_time(first) {
+            crate::metadata::unwrap_time_encodings(first)
+        } else {
+            first.clone()
+        });
     }
 
     // If all the data_types are null, return string
@@ -738,13 +743,19 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
         }
     }
 
-    candidate_type
+    candidate_type.map(|dt| {
+        if crate::metadata::data_type_contains_ree_time(&dt) {
+            crate::metadata::unwrap_time_encodings(&dt)
+        } else {
+            dt
+        }
+    })
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for [type_union_resolution]
 /// See [type_union_resolution] for more information.
 fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type == rhs_type {
+    if lhs_type == rhs_type && !crate::metadata::data_type_contains_ree_time(lhs_type) {
         return Some(lhs_type.clone());
     }
 
@@ -770,6 +781,13 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
                 // Dict with View type is redundant, use value type instead
                 // TODO: Add binary view, list view with tests
                 Some(DataType::Utf8View) => Some(DataType::Utf8View),
+                Some(new_value_type)
+                    if crate::metadata::data_type_contains_unpackable_time(&new_value_type)
+                        && (value_type.as_ref() != &new_value_type
+                            || other_type != &new_value_type) =>
+                {
+                    Some(crate::metadata::unwrap_time_encodings(&new_value_type))
+                }
                 Some(new_value_type) => Some(DataType::Dictionary(
                     index_type.clone(),
                     Box::new(new_value_type),
@@ -778,8 +796,11 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
             }
         }
         (DataType::RunEndEncoded(lhs_run, lhs_val), DataType::RunEndEncoded(rhs_run, rhs_val)) => {
-            let new_run = type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
             let new_val = type_union_resolution_coercion(lhs_val.data_type(), rhs_val.data_type())?;
+            if crate::metadata::data_type_contains_unpackable_time(&new_val) {
+                return Some(new_val);
+            }
+            let new_run = type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
             Some(DataType::RunEndEncoded(
                 Arc::new(lhs_run.as_ref().clone().with_data_type(new_run)),
                 Arc::new(lhs_val.as_ref().clone().with_data_type(new_val)),
@@ -787,52 +808,20 @@ fn type_union_resolution_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
         }
         (DataType::RunEndEncoded(run, val), other) | (other, DataType::RunEndEncoded(run, val)) => {
             let new_val = type_union_resolution_coercion(val.data_type(), other)?;
+            if crate::metadata::data_type_contains_unpackable_time(&new_val) {
+                return Some(new_val);
+            }
             Some(DataType::RunEndEncoded(
                 Arc::clone(run),
                 Arc::new(val.as_ref().clone().with_data_type(new_val)),
             ))
         }
-        (DataType::Struct(lhs), DataType::Struct(rhs)) => {
-            if lhs.len() != rhs.len() {
-                return None;
-            }
-
-            // Search the field in the right hand side with the SAME field name
-            fn search_corresponding_coerced_type(
-                lhs_field: &FieldRef,
-                rhs: &Fields,
-            ) -> Option<DataType> {
-                for rhs_field in rhs.iter() {
-                    if lhs_field.name() == rhs_field.name() {
-                        let t = type_union_resolution_coercion(
-                            lhs_field.data_type(),
-                            rhs_field.data_type(),
-                        )?;
-                        return Some(t);
-                    }
-                }
-
-                None
-            }
-
-            let coerced_types = lhs
-                .iter()
-                .map(|lhs_field| search_corresponding_coerced_type(lhs_field, rhs))
-                .collect::<Option<Vec<_>>>()?;
-
-            // preserve the field name and nullability
-            let orig_fields = std::iter::zip(lhs.iter(), rhs.iter());
-
-            let fields: Vec<FieldRef> = coerced_types
-                .into_iter()
-                .zip(orig_fields)
-                .map(|(datatype, (lhs, rhs))| coerce_fields(datatype, lhs, rhs))
-                .collect();
-            Some(DataType::Struct(fields.into()))
+        (DataType::Struct(_), DataType::Struct(_)) => {
+            struct_coercion(lhs_type, rhs_type, type_union_resolution_coercion)
         }
         _ => binary_numeric_coercion(lhs_type, rhs_type)
             .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
-            .or_else(|| map_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
+            .or_else(|| map_coercion(lhs_type, rhs_type, false, type_union_resolution_coercion))
             .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
             .or_else(|| string_coercion(lhs_type, rhs_type))
             .or_else(|| null_coercion(lhs_type, rhs_type))
@@ -878,12 +867,9 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
         }
     }
 
-    let mut struct_types: Vec<DataType> = if let DataType::Struct(fields) = &data_types[0] {
-        fields.iter().map(|f| f.data_type().to_owned()).collect()
-    } else {
-        return internal_err!(
-            "Struct type is checked is the previous function, so this should be unreachable"
-        );
+    let mut struct_types: Vec<DataType> = match data_types.first() {
+        Some(DataType::Struct(fields)) => fields.iter().map(|f| f.data_type().to_owned()).collect(),
+        _ => return exec_err!("Expect at least one struct data type"),
     };
 
     for data_type in data_types.iter().skip(1) {
@@ -908,17 +894,37 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
         }
     }
 
+    for dt in &mut struct_types {
+        if crate::metadata::data_type_contains_ree_time(dt) {
+            *dt = crate::metadata::unwrap_time_encodings(dt);
+        }
+    }
+
     let mut final_struct_types = Vec::with_capacity(data_types.len());
     for s in data_types {
         let mut new_fields = Vec::with_capacity(struct_types.len());
         if let DataType::Struct(fields) = s {
-            for (i, f) in fields.iter().enumerate() {
-                let field =
-                    Arc::unwrap_or_clone(Arc::clone(f)).with_data_type(struct_types[i].to_owned());
+            for (f, target_dt) in fields.iter().zip(&struct_types) {
+                let had_ree_time = crate::metadata::data_type_contains_ree_time(f.data_type());
+                let src_p = had_ree_time
+                    .then(|| crate::metadata::field_time_precision(f.as_ref()))
+                    .flatten();
+                let nullable = if had_ree_time {
+                    crate::metadata::cast_output_nullable(f.as_ref(), target_dt)
+                } else {
+                    f.is_nullable()
+                };
+                let field = Arc::unwrap_or_clone(Arc::clone(f))
+                    .with_data_type(target_dt.to_owned())
+                    .with_nullable(nullable);
+                let field = match src_p {
+                    Some(p) => crate::metadata::field_with_time_precision(field, p),
+                    None => field,
+                };
                 new_fields.push(Arc::new(field));
             }
         }
-        final_struct_types.push(DataType::Struct(new_fields.into()))
+        final_struct_types.push(DataType::Struct(new_fields.into()));
     }
 
     Ok(final_struct_types)
@@ -937,7 +943,42 @@ pub fn try_type_union_resolution_with_struct(data_types: &[DataType]) -> Result<
 /// [`comparison_coercion`], which prefers numeric types so that ordering and
 /// equality follow numeric semantics.
 pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    type_union_coercion_inner(lhs_type, rhs_type, type_union_coercion)
+    type_union_coercion_inner(lhs_type, rhs_type, false, type_union_coercion)
+}
+
+/// ANSI-aware variant of [`type_union_coercion`]: in non-ANSI mode, temporal types (`DATE`,
+/// `TIME(0..9)`, `TIMESTAMP`, `TIMESTAMP_NTZ`) mixed with `STRING` (top-level or nested inside
+/// containers) promote to `STRING` per Spark's `TypeCoercion.stringPromotion`, whereas in ANSI
+/// mode they promote to the temporal type and reject nullable `STRING` map-key promotions.
+pub fn type_union_coercion_with_ansi(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    ansi_mode: bool,
+) -> Option<DataType> {
+    if !ansi_mode {
+        match (lhs_type, rhs_type) {
+            (
+                string @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _),
+            )
+            | (
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _),
+                string @ (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
+            ) => return Some(string.clone()),
+            _ => {}
+        }
+    }
+    type_union_coercion_inner(lhs_type, rhs_type, ansi_mode, |left, right| {
+        type_union_coercion_with_ansi(left, right, ansi_mode)
+    })
 }
 
 /// Spark set operations unify numeric/string pairs numerically in ANSI mode and
@@ -958,10 +999,14 @@ pub fn set_operation_coercion(
     };
     if let Some((string, other)) = string_other {
         match other {
+            UInt64 if ansi_mode => return Some(UInt64),
             _ if ansi_mode && other.is_integer() => return Some(Int64),
             _ if ansi_mode && other.is_numeric() => return Some(Float64),
             Boolean if ansi_mode => return Some(Boolean),
-            Date32 | Date64 | Timestamp(_, _) if !ansi_mode => return Some(string.clone()),
+            Binary | LargeBinary | BinaryView | FixedSizeBinary(_) if !ansi_mode => return None,
+            Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(_, _) if !ansi_mode => {
+                return Some(string.clone());
+            }
             Date32 | Date64 => return Some(Date32),
             Timestamp(_, timezone) => {
                 return Some(Timestamp(
@@ -979,21 +1024,115 @@ pub fn set_operation_coercion(
                 timezone.as_ref().map(|_| session_timezone.into()),
             ))
         }
-        _ => type_union_coercion_inner(lhs_type, rhs_type, |left, right| {
+        (Timestamp(_, Some(_)), Timestamp(_, None))
+        | (Timestamp(_, None), Timestamp(_, Some(_))) => {
+            Some(Timestamp(Microsecond, Some(session_timezone.into())))
+        }
+        _ => type_union_coercion_inner(lhs_type, rhs_type, ansi_mode, |left, right| {
             set_operation_coercion(left, right, ansi_mode, session_timezone)
         }),
+    }
+}
+
+/// Spark inline-table (`VALUES`) and `UNPIVOT` column type unification
+/// (`TypeCoercion.findWiderTypeWithoutStringPromotion`).
+/// Widens compatible temporal, interval, numeric, string, binary, and container types
+/// (`DATE` + `TIMESTAMP_NTZ` / `TIMESTAMP`, `TIME(p1)` + `TIME(p2)`, `NULL` + any type,
+/// empty `map()` + `MAP<...>`) without cross-category promotions (`DATE` + `INT`, `DATE` + `TIME`,
+/// `INTERVAL YEAR` + `INTERVAL DAY`, `STRING` + non-`STRING`, or `BINARY` + `STRING`).
+pub fn values_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    session_timezone: &str,
+) -> Option<DataType> {
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+        && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    {
+        return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
+    }
+    let recurse =
+        |left: &DataType, right: &DataType| values_coercion(left, right, session_timezone);
+    dictionary_coercion(lhs_type, rhs_type, true, recurse)
+        .or_else(|| ree_coercion(lhs_type, rhs_type, true, recurse))
+        .or_else(|| null_coercion(lhs_type, rhs_type))
+        .or_else(|| binary_numeric_coercion(lhs_type, rhs_type))
+        .or_else(|| values_temporal_coercion(lhs_type, rhs_type, Some(session_timezone)))
+        .or_else(|| string_coercion(lhs_type, rhs_type))
+        .or_else(|| pure_binary_coercion(lhs_type, rhs_type))
+        .or_else(|| list_coercion(lhs_type, rhs_type, recurse))
+        .or_else(|| struct_coercion(lhs_type, rhs_type, recurse))
+        .or_else(|| map_coercion(lhs_type, rhs_type, true, recurse))
+        .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
+}
+
+pub fn values_temporal_coercion(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    session_timezone: Option<&str>,
+) -> Option<DataType> {
+    use DataType::*;
+
+    match (lhs_type, rhs_type) {
+        (Date32, Date32) => Some(Date32),
+        (Date64, Date64) => Some(Date64),
+        (Date32, Date64) | (Date64, Date32) => Some(Date64),
+        (Timestamp(u1, tz1), Timestamp(u2, tz2)) => {
+            let unit = timeunit_coercion(u1, u2);
+            let tz = match (tz1, tz2) {
+                (Some(l), Some(r)) if l == r => Some(Arc::clone(l)),
+                (Some(l), Some(_)) => {
+                    Some(session_timezone.map_or_else(|| Arc::clone(l), Arc::from))
+                }
+                (Some(existing), None) | (None, Some(existing)) => {
+                    Some(session_timezone.map_or_else(|| Arc::clone(existing), Arc::from))
+                }
+                (None, None) => None,
+            };
+            Some(Timestamp(unit, tz))
+        }
+        (Date32 | Date64, Timestamp(u, tz)) | (Timestamp(u, tz), Date32 | Date64) => {
+            Some(Timestamp(
+                timeunit_coercion(&TimeUnit::Microsecond, u),
+                tz.as_ref().map(|existing| {
+                    session_timezone.map_or_else(|| Arc::clone(existing), Arc::from)
+                }),
+            ))
+        }
+        (Time32(_) | Time64(_), Time32(_) | Time64(_)) => time_coercion(lhs_type, rhs_type),
+        (Duration(u1), Duration(u2)) => Some(Duration(timeunit_coercion(u1, u2))),
+        (Interval(u1), Interval(u2)) if u1 == u2 => Some(Interval(*u1)),
+        _ => None,
+    }
+}
+
+pub fn pure_binary_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use DataType::*;
+
+    match (lhs_type, rhs_type) {
+        (BinaryView, Binary | LargeBinary | BinaryView | FixedSizeBinary(_))
+        | (Binary | LargeBinary | FixedSizeBinary(_), BinaryView) => Some(BinaryView),
+        (LargeBinary, Binary | LargeBinary | FixedSizeBinary(_))
+        | (Binary | FixedSizeBinary(_), LargeBinary) => Some(LargeBinary),
+        (FixedSizeBinary(l), FixedSizeBinary(r)) if l == r => Some(FixedSizeBinary(*l)),
+        (Binary | FixedSizeBinary(_), Binary | FixedSizeBinary(_)) => Some(Binary),
+        _ => None,
     }
 }
 
 fn type_union_coercion_inner<F>(
     lhs_type: &DataType,
     rhs_type: &DataType,
+    reject_nullable_string_map_keys: bool,
     coerce_fn: F,
 ) -> Option<DataType>
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) {
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+        && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    {
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
     binary_numeric_coercion(lhs_type, rhs_type)
@@ -1007,15 +1146,29 @@ where
         .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| binary_coercion(lhs_type, rhs_type))
         .or_else(|| struct_coercion(lhs_type, rhs_type, coerce_fn))
-        .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
+        .or_else(|| {
+            map_coercion(
+                lhs_type,
+                rhs_type,
+                reject_nullable_string_map_keys,
+                coerce_fn,
+            )
+        })
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
 
 /// Retain physical coercion while resolving nested logical identity from both inputs.
 fn coerced_nested_type(target: DataType, lhs: &DataType, rhs: &DataType) -> Option<DataType> {
+    if lhs == rhs && target == *lhs {
+        return Some(target);
+    }
     let lhs = Field::new("", lhs.clone(), true);
     let rhs = Field::new("", rhs.clone(), true);
-    if !crate::uuid::contains_uuid(&lhs) && !crate::uuid::contains_uuid(&rhs) {
+    if !crate::uuid::contains_uuid(&lhs)
+        && !crate::uuid::contains_uuid(&rhs)
+        && !crate::metadata::contains_time_precision_metadata(&lhs)
+        && !crate::metadata::contains_time_precision_metadata(&rhs)
+    {
         return Some(target);
     }
     crate::metadata::coerced_type_field(&Field::new("", target, true), &[&lhs, &rhs])
@@ -1055,7 +1208,10 @@ fn comparison_coercion_inner<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
-    if lhs_type.equals_datatype(rhs_type) {
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+        && !crate::metadata::data_type_contains_ree_time(lhs_type)
+    {
         // Physical equality does not imply agreement on nested logical types.
         return coerced_nested_type(lhs_type.clone(), lhs_type, rhs_type);
     }
@@ -1070,7 +1226,7 @@ where
         .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| binary_coercion(lhs_type, rhs_type))
         .or_else(|| struct_coercion(lhs_type, rhs_type, coerce_fn))
-        .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
+        .or_else(|| map_coercion(lhs_type, rhs_type, false, coerce_fn))
         .or_else(|| union_coercion(lhs_type, rhs_type))
         .and_then(|target| coerced_nested_type(target, lhs_type, rhs_type))
 }
@@ -1457,56 +1613,34 @@ where
             // 6. Aggregate functions: collecting structs with reordered fields
             //
             // See docs/source/user-guide/sql/struct_coercion.md for detailed examples.
-            if fields_have_same_names(lhs_fields, rhs_fields) {
+            if crate::data_type::struct_names_same_unique_set(lhs_fields, rhs_fields) {
                 return coerce_struct_by_name(lhs_fields, rhs_fields, coerce_fn);
             }
+            if crate::data_type::has_aligned_field_names(lhs_fields, rhs_fields) {
+                return coerce_struct_by_position(lhs_fields, rhs_fields, coerce_fn);
+            }
 
-            coerce_struct_by_position(lhs_fields, rhs_fields, coerce_fn)
+            None
         }
         _ => None,
     }
 }
 
-/// Return true if every left-field name exists in the right fields (and lengths are equal).
-///
-/// # Assumptions
-/// **This function assumes field names within each struct are unique.** This assumption is safe
-/// because field name uniqueness is enforced at multiple levels:
-/// - **Arrow level:** `StructType` construction enforces unique field names at the schema level
-/// - **DataFusion level:** SQL parser rejects duplicate field names in `CREATE TABLE` and struct type definitions
-/// - **Runtime level:** `StructArray::try_new()` validates field uniqueness
-///
-/// Therefore, we don't need to handle degenerate cases like:
-/// - `struct<c1 int> -> struct<c1 int, c1 int>` (target has duplicate field names)
-/// - `struct<c1 int, c1 int> -> struct<c1 int>` (source has duplicate field names)
-fn fields_have_same_names(lhs_fields: &Fields, rhs_fields: &Fields) -> bool {
-    // Debug assertions: field names should be unique within each struct
-    #[cfg(debug_assertions)]
+/// Returns `true` when casting a non-null leaf value from `from` to `to` can yield `NULL`
+/// (matching Spark's `Cast.forceNullable` for `StringType -> non-string/non-binary` inside
+/// complex types, and accounting for inner nulls exposed when unpacking `Dictionary` or
+/// `RunEndEncoded` fields).
+pub(crate) fn cast_may_produce_null(from: &DataType, to: &DataType) -> bool {
+    if !matches!(to, DataType::Dictionary(..) | DataType::RunEndEncoded(..))
+        && crate::data_type::unpacked_values_nullable(from)
     {
-        let lhs_names: HashSet<_> = lhs_fields.iter().map(|f| f.name()).collect();
-        assert_eq!(
-            lhs_names.len(),
-            lhs_fields.len(),
-            "Struct has duplicate field names (should be caught by Arrow schema validation)"
-        );
-
-        let rhs_names_check: HashSet<_> = rhs_fields.iter().map(|f| f.name()).collect();
-        assert_eq!(
-            rhs_names_check.len(),
-            rhs_fields.len(),
-            "Struct has duplicate field names (should be caught by Arrow schema validation)"
-        );
+        return true;
     }
-
-    let rhs_names: HashSet<&str> = rhs_fields.iter().map(|f| f.name().as_str()).collect();
-    lhs_fields
-        .iter()
-        .all(|lf| rhs_names.contains(lf.name().as_str()))
+    crate::data_type::is_nullable_string_cast(from, to)
 }
 
 /// Coerce two structs by matching fields by name using `coerce_fn`.
-/// Assumes the name-sets match.
-#[expect(clippy::unwrap_used)]
+/// Assumes both structs have unique field names with matching name sets.
 fn coerce_struct_by_name<F>(
     lhs_fields: &Fields,
     rhs_fields: &Fields,
@@ -1523,9 +1657,12 @@ where
     let mut coerced: Vec<FieldRef> = Vec::with_capacity(lhs_fields.len());
 
     for lhs in lhs_fields.iter() {
-        let rhs = rhs_by_name.get(lhs.name().as_str()).unwrap(); // safe: caller ensured names match
+        let rhs = rhs_by_name.get(lhs.name().as_str())?;
         let coerced_type = coerce_fn(lhs.data_type(), rhs.data_type())?;
-        let is_nullable = lhs.is_nullable() || rhs.is_nullable();
+        let is_nullable = lhs.is_nullable()
+            || rhs.is_nullable()
+            || cast_may_produce_null(lhs.data_type(), &coerced_type)
+            || cast_may_produce_null(rhs.data_type(), &coerced_type);
         coerced.push(Arc::new(Field::new(
             lhs.name().clone(),
             coerced_type,
@@ -1568,28 +1705,72 @@ where
 
 /// returns the result of coercing two fields to a common type
 fn coerce_fields(common_type: DataType, lhs: &FieldRef, rhs: &FieldRef) -> FieldRef {
-    let is_nullable = lhs.is_nullable() || rhs.is_nullable();
+    let is_nullable = lhs.is_nullable()
+        || rhs.is_nullable()
+        || cast_may_produce_null(lhs.data_type(), &common_type)
+        || cast_may_produce_null(rhs.data_type(), &common_type);
     let name = lhs.name(); // pick the name from the left field
     Arc::new(Field::new(name, common_type, is_nullable))
 }
 
 /// Coerce two Map types by coercing their inner entry fields using
 /// `coerce_fn` (either [`comparison_coercion`] or [`type_union_coercion`]).
-fn map_coercion<F>(lhs_type: &DataType, rhs_type: &DataType, coerce_fn: F) -> Option<DataType>
+fn map_coercion<F>(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    reject_nullable_string_keys: bool,
+    coerce_fn: F,
+) -> Option<DataType>
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         (Map(lhs_field, lhs_ordered), Map(rhs_field, rhs_ordered)) => {
-            struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn).map(
-                |key_value_type| {
-                    Map(
-                        Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
-                        *lhs_ordered && *rhs_ordered,
-                    )
-                },
-            )
+            let preserve_identical_key = *lhs_ordered
+                || *rhs_ordered
+                || datafusion_common::nested_struct::requires_nested_struct_cast(
+                    lhs_type, rhs_type,
+                );
+            let (key_value_type, key_nullable) = if let (Struct(lhs_kv), Struct(rhs_kv)) =
+                (lhs_field.data_type(), rhs_field.data_type())
+                && let ([lk, lv], [rk, rv]) = (lhs_kv.as_ref(), rhs_kv.as_ref())
+            {
+                let key_nullable = lk.is_nullable() || rk.is_nullable();
+                if preserve_identical_key && lk.data_type() == rk.data_type() {
+                    let coerced_val_dt = coerce_fn(lv.data_type(), rv.data_type())?;
+                    let coerced_val = coerce_fields(coerced_val_dt, lv, rv);
+                    let fixed_key = Arc::new(lk.as_ref().clone().with_nullable(key_nullable));
+                    (Struct(vec![fixed_key, coerced_val].into()), key_nullable)
+                } else {
+                    let coerced_key_dt = coerce_fn(lk.data_type(), rk.data_type())?;
+                    if reject_nullable_string_keys
+                        && (crate::data_type::is_nullable_string_cast(
+                            lk.data_type(),
+                            &coerced_key_dt,
+                        ) || crate::data_type::is_nullable_string_cast(
+                            rk.data_type(),
+                            &coerced_key_dt,
+                        ))
+                    {
+                        return None;
+                    }
+                    let coerced_val_dt = coerce_fn(lv.data_type(), rv.data_type())?;
+                    let coerced_key = coerce_fields(coerced_key_dt, lk, rk);
+                    let coerced_val = coerce_fields(coerced_val_dt, lv, rv);
+                    (Struct(vec![coerced_key, coerced_val].into()), key_nullable)
+                }
+            } else {
+                (
+                    struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn)?,
+                    false,
+                )
+            };
+            let entries = crate::data_type::normalize_map_entries_nullability(
+                (**lhs_field).clone().with_data_type(key_value_type),
+                key_nullable,
+            );
+            Some(Map(Arc::new(entries), *lhs_ordered && *rhs_ordered))
         }
         _ => None,
     }
@@ -1775,7 +1956,9 @@ where
         }
         (ree @ RunEndEncoded(_, values_field), other_type)
         | (other_type, ree @ RunEndEncoded(_, values_field))
-            if preserve_ree && values_field.data_type() == other_type =>
+            if preserve_ree
+                && values_field.data_type() == other_type
+                && !crate::metadata::data_type_contains_time(other_type) =>
         {
             Some(ree.clone())
         }
@@ -1840,7 +2023,9 @@ fn string_concat_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<Si
 }
 
 fn array_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) {
+    if lhs_type.equals_datatype(rhs_type)
+        && crate::data_type::data_types_have_aligned_struct_names(lhs_type, rhs_type)
+    {
         Some(lhs_type.to_owned())
     } else {
         None
@@ -1885,11 +2070,16 @@ fn coerce_list_children<F>(
 where
     F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
 {
+    let coerced_type = coerce_fn(lhs_field.data_type(), rhs_field.data_type())?;
+    let is_nullable = lhs_field.is_nullable()
+        || rhs_field.is_nullable()
+        || cast_may_produce_null(lhs_field.data_type(), &coerced_type)
+        || cast_may_produce_null(rhs_field.data_type(), &coerced_type);
     Some(Arc::new(
         (**lhs_field)
             .clone()
-            .with_data_type(coerce_fn(lhs_field.data_type(), rhs_field.data_type())?)
-            .with_nullable(lhs_field.is_nullable() || rhs_field.is_nullable()),
+            .with_data_type(coerced_type)
+            .with_nullable(is_nullable),
     ))
 }
 
@@ -2201,6 +2391,26 @@ fn temporal_math_coercion(
     }
 }
 
+fn time_type_for_unit(unit: TimeUnit) -> DataType {
+    match unit {
+        TimeUnit::Second | TimeUnit::Millisecond => DataType::Time32(unit),
+        TimeUnit::Microsecond | TimeUnit::Nanosecond => DataType::Time64(unit),
+    }
+}
+
+pub fn time_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use arrow::datatypes::DataType::{Time32, Time64};
+
+    match (lhs_type, rhs_type) {
+        (Time32(lhs_unit) | Time64(lhs_unit), Time32(rhs_unit) | Time64(rhs_unit))
+            if is_time_with_valid_unit(lhs_type) && is_time_with_valid_unit(rhs_type) =>
+        {
+            Some(time_type_for_unit(timeunit_coercion(lhs_unit, rhs_unit)))
+        }
+        _ => None,
+    }
+}
+
 fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
     use arrow::datatypes::IntervalUnit::*;
@@ -2213,6 +2423,7 @@ fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataTyp
         (Date64, Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64)
         | (Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64, Date64) => Some(Date64),
         (Date64, Date32) | (Date32, Date64) => Some(Date64),
+        (Time32(_) | Time64(_), Time32(_) | Time64(_)) => time_coercion(lhs_type, rhs_type),
         (Date32, Time32(_)) | (Time32(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date32, Time64(_)) | (Time64(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time32(_)) | (Time32(_), Date64) => Some(Timestamp(Nanosecond, None)),
@@ -2248,6 +2459,10 @@ fn timeunit_coercion(lhs_unit: &TimeUnit, rhs_unit: &TimeUnit) -> TimeUnit {
 fn null_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     match (lhs_type, rhs_type) {
         (DataType::Null, other_type) | (other_type, DataType::Null) => {
+            if crate::metadata::data_type_contains_ree_time(other_type) {
+                let unwrapped = crate::metadata::unwrap_time_encodings(other_type);
+                return can_cast_types(&DataType::Null, &unwrapped).then_some(unwrapped);
+            }
             if can_cast_types(&DataType::Null, other_type) {
                 Some(other_type.clone())
             } else {

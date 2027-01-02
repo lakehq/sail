@@ -47,7 +47,7 @@ use sail_function::scalar::map::map_from::MapFromEntries;
 use sail_function::scalar::math::unhex::UnHex;
 use sail_function::scalar::misc::raise_error::RaiseError;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{StructRename, cast_struct_positionally};
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
 use sail_logical_plan::barrier::BarrierNode;
@@ -61,7 +61,6 @@ use super::write::{TableInfo, WriteColumnMatch, WriteMode};
 use crate::config::{MapKeyDedupPolicy, StoreAssignmentPolicy};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::cast::cast_struct_positionally;
 use crate::resolver::state::PlanResolverState;
 
 mod checks;
@@ -169,9 +168,11 @@ impl PlanResolver<'_> {
     }
 
     fn delta_partition_filter(&self, field: &Field, value: ScalarValue) -> PlanResult<Expr> {
+        use std::borrow::Cow;
+
         use datafusion_expr::{Operator, binary_expr};
         use sail_common::utils::hive_partition::DEFAULT_PARTITION_NAME;
-        use sail_data_source::listing::cast_catalog_partition_value;
+        use sail_data_source::listing::cast_catalog_partition_value_for_field;
 
         // ShowDeltaPartitionsCommand compares the column to a string literal with <=>.
         // Unlike assignment, Spark's string promotion widens both comparison operands.
@@ -211,8 +212,22 @@ impl PlanResolver<'_> {
                 "[CAST_INVALID_INPUT] Cannot cast '{text}' to {comparison_type}"
             )));
         } else {
-            cast_catalog_partition_value(text, comparison_type, ansi, &self.config.session_timezone)
-                .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?
+            let comparison_field = if comparison_type != ty {
+                Cow::Owned(Field::new(
+                    field.name(),
+                    comparison_type.clone(),
+                    field.is_nullable(),
+                ))
+            } else {
+                Cow::Borrowed(field)
+            };
+            cast_catalog_partition_value_for_field(
+                text,
+                comparison_field.as_ref(),
+                ansi,
+                &self.config.session_timezone,
+            )
+            .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?
         };
         Ok(binary_expr(
             column,
@@ -1627,7 +1642,7 @@ impl PlanResolver<'_> {
             }
             let service = self.ctx.extension::<PlanService>()?;
             let data_type_string = service.plan_formatter().data_type_to_simple_string(to)?;
-            let session_timezone = self.config.session_timezone_label();
+            let session_timezone = Arc::clone(zone);
             return Ok(Some(
                 ScalarUDF::new_from_impl(VariantGet::new(legacy, session_timezone)).call(vec![
                     value,

@@ -3,20 +3,35 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion::functions_aggregate::count::count_udaf;
+use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{AggregateFunctionParams, NullTreatment};
 use datafusion_expr::{
     ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, ScalarUDF, col, expr, lit, when,
 };
-use datafusion_functions_nested::expr_fn as nested_fn;
 use sail_common::spec;
+use sail_common_datafusion::array::container_walk::StructMatchMode;
 use sail_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use sail_common_datafusion::literal::LiteralEvaluator;
+use sail_common_datafusion::metadata::{
+    coerce_nested_type, coerced_type_field, field_with_type_metadata, type_metadata,
+};
+use sail_common_datafusion::string_to_time::{
+    field_has_string_to_time_leaf, string_to_time_expr_if_needed,
+};
+use sail_common_datafusion::time_truncate::{
+    field_needs_time_truncation, truncate_array_time_to_field,
+};
+use sail_common_datafusion::type_coercion::binary_type_coercion::values_coercion;
+use sail_common_datafusion::utils::scalar::scalar_from_array;
+use sail_function::scalar::array::array_from_values::ArrayFromValues;
 use sail_function::scalar::explode;
 use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
+use sail_function::scalar::r#struct::struct_rename::cast_struct_for_coercion_to_field;
+use sail_logical_optimizer::type_coercion::coerce_expr_to_target_field;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -95,7 +110,7 @@ impl PlanResolver<'_> {
             // `DATE'...'`, or cast). Resolve it against an empty schema and fold it to a scalar
             // with `LiteralEvaluator`, mirroring how SHOW PARTITIONS resolves partition values.
             let empty_schema = Arc::new(DFSchema::empty());
-            let evaluator = LiteralEvaluator::new();
+            let evaluator = LiteralEvaluator::new().with_ansi_mode(self.config.ansi_mode);
             let mut resolved = Vec::with_capacity(values.len());
             for value in values {
                 let spec::PivotValue {
@@ -130,7 +145,11 @@ impl PlanResolver<'_> {
         // a struct value matches the struct column's field types. The output name still uses the
         // raw value (Spark casts the original value to string), so it is taken from `scalar` below
         // before the cast.
-        let column_type = pivot_column.get_type(&schema)?;
+        let (_, column_field) = pivot_column.to_field(&schema)?;
+        let column_type = column_field.data_type();
+        let column_type_metadata = type_metadata(&FieldMetadata::from(column_field.as_ref()));
+        let column_lit_metadata =
+            (!column_type_metadata.is_empty()).then_some(column_type_metadata);
         let spark_uses_pivot_first = aggregates
             .iter()
             .map(|agg| agg.expr.get_type(&schema))
@@ -153,14 +172,48 @@ impl PlanResolver<'_> {
             let predicate = if is_null {
                 pivot_column.clone().is_null()
             } else {
-                let scalar = scalar
-                    .cast_to(&column_type)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
+                let src_field = Field::new("value", scalar.data_type(), scalar.is_null());
+                let scalar = if field_has_string_to_time_leaf(
+                    &src_field,
+                    column_field.as_ref(),
+                    StructMatchMode::Positional,
+                ) {
+                    let converted = string_to_time_expr_if_needed(
+                        lit(scalar),
+                        &src_field,
+                        column_field.as_ref(),
+                        !self.config.ansi_mode,
+                        StructMatchMode::Positional,
+                    );
+                    LiteralEvaluator::new()
+                        .with_ansi_mode(self.config.ansi_mode)
+                        .evaluate(&converted)?
+                } else {
+                    scalar
+                };
+                let mut scalar = if scalar.data_type() == *column_type {
+                    scalar
+                } else {
+                    scalar
+                        .cast_to(column_type)
+                        .map_err(|e| PlanError::invalid(e.to_string()))?
+                };
+                if field_needs_time_truncation(None, column_field.as_ref()) {
+                    let array = scalar
+                        .to_array_of_size(1)
+                        .map_err(|e| PlanError::invalid(e.to_string()))?;
+                    let truncated = truncate_array_time_to_field(&array, column_field.as_ref())
+                        .map_err(|e| PlanError::invalid(e.to_string()))?;
+                    scalar = scalar_from_array(&truncated, 0)
+                        .map_err(|e| PlanError::invalid(e.to_string()))?;
+                }
                 // Spark's PivotFirst fast path creates a NaN column but does not match NaN rows into it.
                 if spark_uses_pivot_first && scalar_is_nan(&scalar) {
                     lit(false)
                 } else {
-                    pivot_column.clone().eq(lit(scalar))
+                    pivot_column
+                        .clone()
+                        .eq(expr::Expr::Literal(scalar, column_lit_metadata.clone()))
                 }
             };
             // On the PivotFirst path, an absent (group, pivot-value) combination is NULL even
@@ -388,35 +441,95 @@ impl PlanResolver<'_> {
             }
         }?;
 
-        let values_types = values
+        let value_fields = values
             .iter()
-            .map(|(value, _name)| value.get_type(input.schema()))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if !types_are_coercible(&values_types) {
-            let type_names: Vec<String> =
-                values_types.iter().map(|dt| format!("{:?}", dt)).collect();
+            .map(|(value, _name)| Ok(value.to_field(input.schema())?.1))
+            .collect::<PlanResult<Vec<_>>>()?;
+        let session_timezone = self.config.session_timezone_label();
+        let contributing_fields: Vec<&arrow::datatypes::Field> = value_fields
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|f| !f.data_type().is_null())
+            .collect();
+        let common_dt = match contributing_fields.split_first() {
+            None => Some(DataType::Null),
+            Some((first, rest)) => rest
+                .iter()
+                .try_fold(first.data_type().clone(), |acc, next| {
+                    values_coercion(&acc, next.data_type(), &session_timezone)
+                }),
+        };
+        let Some(common_dt) = common_dt else {
+            let type_names: Vec<String> = value_fields
+                .iter()
+                .map(|f| format!("{:?}", f.data_type()))
+                .collect();
             return Err(PlanError::AnalysisError(format!(
                 "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: {}",
                 type_names.join(", ")
             )));
-        }
+        };
 
         let variable_column_name = unpivot.variable_column_name.as_ref();
-        let value_column_name = unpivot.value_column_names[0].as_ref();
+        let value_column_name = unpivot
+            .value_column_names
+            .first()
+            .ok_or_else(|| PlanError::invalid("unpivot requires a value column name"))?
+            .as_ref();
+        let nullable = value_fields.iter().any(|f| f.is_nullable());
+        let target_field = if contributing_fields.is_empty() {
+            Arc::new(arrow::datatypes::Field::new("cast", DataType::Null, true))
+        } else {
+            let contributing_types: Vec<&DataType> =
+                contributing_fields.iter().map(|f| f.data_type()).collect();
+            let common_dt = coerce_nested_type(common_dt, &contributing_types)?;
+            let unified_field = coerced_type_field(
+                &arrow::datatypes::Field::new("cast", common_dt, nullable),
+                &contributing_fields,
+            )?;
+            Arc::new(field_with_type_metadata(
+                "cast",
+                &unified_field,
+                unified_field.is_nullable(),
+            ))
+        };
 
         let structs = values
             .into_iter()
-            .map(|(value, name)| {
-                ScalarUDF::from(StructFromFields::new(vec![
+            .zip(value_fields)
+            .map(|((value, name), src_field)| {
+                let coerced = coerce_expr_to_target_field(
+                    value,
+                    src_field.as_ref(),
+                    target_field.as_ref(),
+                    input.schema(),
+                )?;
+                let (_, cur_field) = coerced.to_field(input.schema())?;
+                let normalized = if cur_field.metadata() == target_field.metadata() {
+                    coerced
+                } else {
+                    let cast_target = Arc::new(
+                        target_field
+                            .as_ref()
+                            .clone()
+                            .with_nullable(cur_field.is_nullable()),
+                    );
+                    cast_struct_for_coercion_to_field(
+                        coerced,
+                        cur_field.data_type(),
+                        cast_target,
+                        false,
+                    )
+                };
+                Ok(ScalarUDF::from(StructFromFields::new(vec![
                     variable_column_name.to_string(),
                     value_column_name.to_string(),
                 ]))
-                .call(vec![lit(name), value])
+                .call(vec![lit(name), normalized]))
             })
-            .collect::<Vec<_>>();
+            .collect::<PlanResult<Vec<_>>>()?;
 
-        let structs_arr = nested_fn::make_array(structs);
+        let structs_arr = ScalarUDF::from(ArrayFromValues::new()).call(structs);
         let inline_expr = ScalarUDF::from(explode::Explode::new(explode::ExplodeKind::Inline))
             .call(vec![structs_arr]);
         let inline_name = state.register_field_name("");
@@ -576,25 +689,4 @@ fn inject_pivot_filter(
             other => Ok(Transformed::no(other)),
         })?
         .data)
-}
-
-fn types_are_coercible(data_types: &[DataType]) -> bool {
-    if data_types.is_empty() {
-        return true;
-    }
-    data_types
-        .iter()
-        .skip(1)
-        .try_fold(data_types[0].clone(), |acc, dt| match (&acc, dt) {
-            (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8 | DataType::LargeUtf8)
-            | (DataType::Null, _)
-            | (_, DataType::Null)
-            | (_, _)
-                if (&acc == dt) || (acc.is_numeric() && dt.is_numeric()) =>
-            {
-                Some(acc)
-            }
-            _ => None,
-        })
-        .is_some()
 }

@@ -74,12 +74,13 @@ impl ServerSessionMutator for SparkSessionMutator {
         let mut config = config;
         let bytes =
             spark_broadcast_threshold(&spark).map_err(|e| internal_datafusion_err!("{e}"))?;
-        let optimizer = &mut config.options_mut().optimizer;
-        optimizer.hash_join_single_partition_threshold = bytes;
+        let options = config.options_mut();
+        options.optimizer.hash_join_single_partition_threshold = bytes;
         if bytes == 0 {
-            optimizer.hash_join_single_partition_threshold_rows = 0;
+            options.optimizer.hash_join_single_partition_threshold_rows = 0;
         }
-        set_spark_session_time_zone(config.options_mut(), &plan_config.session_timezone)?;
+        options.execution.enable_ansi_mode = plan_config.ansi_mode;
+        set_spark_session_time_zone(options, &plan_config.session_timezone_id)?;
         Ok(config
             .with_extension(Arc::new(plan_service))
             .with_extension(spark)

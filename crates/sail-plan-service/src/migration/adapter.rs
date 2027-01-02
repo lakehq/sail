@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
@@ -31,7 +31,8 @@ use crate::execute::{
 use crate::explain::{explain_graph_with_operation_and_metrics, format_graph_tree};
 use crate::migration::command::translate_explain_mode;
 use crate::migration::translate::{
-    spec_data_type_to_arrow, translate_expression_into_graph, translate_plan_for_operation,
+    spec_data_type_to_arrow, spec_field_to_arrow, translate_expression_into_graph,
+    translate_plan_for_operation,
 };
 use crate::operation::{CatalogLookupState, PlanningOperation, SqlFrontend};
 use crate::services::command::write::has_expression_subquery;
@@ -344,6 +345,13 @@ pub fn resolve_data_type(
 ) -> PlanServiceResult<DataType> {
     let plan_context = config.next_plan_context();
     spec_data_type_to_arrow(data_type, &plan_context)
+}
+
+/// Resolves a standalone `spec::Field` into an Arrow `Field` using the unified planner
+/// type translator, preserving field-level metadata.
+pub fn resolve_field(config: &ServicePlanConfig, field: &spec::Field) -> PlanServiceResult<Field> {
+    let plan_context = config.next_plan_context();
+    spec_field_to_arrow(field, &plan_context)
 }
 
 fn ensure_sql_frontend(op: &mut PlanningOperation) {

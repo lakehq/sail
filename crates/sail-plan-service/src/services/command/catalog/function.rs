@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
@@ -320,7 +320,8 @@ impl ExecutionPlan for RegisterPythonFunctionExec {
                 desc.python_version,
                 desc.eval_type,
                 desc.command,
-                desc.output_type,
+                desc.output_type
+                    .map(|dt| Arc::new(Field::new("", dt, true))),
                 desc.deterministic,
             );
             let tracked = manager

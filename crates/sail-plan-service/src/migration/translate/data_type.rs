@@ -9,7 +9,7 @@ use arrow_schema::{
 use sail_common::spec;
 use sail_common_datafusion::data_type::DataTypeResolver;
 use sail_common_datafusion::utils::datetime::resolve_spark_timezone;
-use sail_plan_backend::arrow::data_type_to_arrow;
+use sail_plan_backend::arrow::{data_type_to_arrow, field_to_arrow};
 use sail_plan_core::graph::{
     DataType, DataTypeId, Field, IntervalUnit, Metadata, Origin, PlanContext, PlanGraph, Schema,
     TimeUnit, TimestampZone,
@@ -38,6 +38,27 @@ pub(crate) fn spec_data_type_to_arrow(
         translator.graph.symbols(),
         translator.graph.data_types(),
         dt_id,
+    )?)
+}
+
+/// Translates a standalone `spec::Field` into an Arrow `Field` using the unified IR type
+/// translator under `plan_context`, preserving field-level metadata such as `TIME(p)` precision.
+pub(crate) fn spec_field_to_arrow(
+    field: &spec::Field,
+    plan_context: &PlanContext,
+) -> PlanServiceResult<ArrowField> {
+    let mut catalog_state = CatalogLookupState::new();
+    let mut translator = SpecTranslator {
+        graph: PlanGraph::from_empty(plan_context.clone(), true, Origin::none()),
+        origins: OriginMap::new(),
+        catalog_state: &mut catalog_state,
+        next_lambda_id: 0,
+    };
+    let core_field = translator.translate_field(field)?;
+    Ok(field_to_arrow(
+        translator.graph.symbols(),
+        translator.graph.data_types(),
+        &core_field,
     )?)
 }
 

@@ -3,11 +3,6 @@
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
-use chrono::{
-    DateTime, Datelike, Days, LocalResult, Months, NaiveDate, NaiveDateTime, Offset, TimeDelta,
-    TimeZone, Utc,
-};
-use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, Date32Array, Int8Array, Int16Array, Int32Array, Int64Array,
     ListArray, NullBufferBuilder, TimestampMicrosecondArray, new_null_array,
@@ -18,18 +13,16 @@ use datafusion::arrow::datatypes::{
     Int64Type, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType,
     TimeUnit, TimestampMicrosecondType,
 };
-use datafusion::arrow::temporal_conversions::as_datetime;
 use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err};
 use datafusion_expr::{
     ColumnarValue, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature,
     HigherOrderUDFImpl, LambdaParametersProgress, ReturnFieldArgs, ScalarFunctionArgs,
     ScalarUDFImpl, Signature, ValueOrLambda, Volatility,
 };
-use sail_common::utils::datetime::{
-    MICROS_PER_DAY, civil_from_days, is_fixed_zero_offset_timezone,
-};
+use sail_common::datetime::calendar::{IntervalDelta, MICROS_PER_DAY};
+use sail_common::datetime::timezone::{LocalSafeSpan, SparkTimeZone, UtcSpan};
 use sail_common_datafusion::formatter::IntervalMonthDayNanoFormatter;
-use sail_common_datafusion::utils::datetime::localize_with_fallback;
+use sail_common_datafusion::utils::datetime::arrow_timezone_label;
 
 use crate::scalar::utils::lambda::{
     evaluate_lambda_rows, evaluate_lambdas_until_null, scatter_active_rows,
@@ -63,13 +56,8 @@ impl Sequence {
         self.ansi_mode
     }
 
-    fn parse_session_timezone(&self) -> Result<Tz> {
-        let timezone = match self.session_timezone.as_ref() {
-            "Z" | "UT" => "UTC",
-            "PST" => "America/Los_Angeles",
-            timezone => timezone,
-        };
-        timezone.parse().map_err(|error| {
+    fn parse_session_timezone(&self) -> Result<SparkTimeZone> {
+        SparkTimeZone::parse(&self.session_timezone).map_err(|error| {
             exec_datafusion_err!(
                 "Spark `sequence` function: failed to parse timezone {}: {error}",
                 self.session_timezone
@@ -284,27 +272,16 @@ impl ScalarUDFImpl for Sequence {
             Some(DataType::Int64) => make_scalar_function(gen_sequence_i64)(&args),
             Some(DataType::Date32) => {
                 let timezone = self.parse_session_timezone()?;
-                let use_wide_utc_arithmetic =
-                    is_fixed_zero_offset_timezone(self.session_timezone.as_ref());
-                make_scalar_function(move |arrays| {
-                    gen_sequence_date(arrays, timezone, use_wide_utc_arithmetic)
-                })(&args)
+                make_scalar_function(move |arrays| gen_sequence_date(arrays, timezone))(&args)
             }
             Some(DataType::Timestamp(TimeUnit::Microsecond, output_timezone)) => {
                 let arithmetic_timezone = match output_timezone {
                     Some(_) => self.parse_session_timezone()?,
-                    None => "UTC".parse()?,
+                    None => SparkTimeZone::UTC,
                 };
-                let use_wide_utc_arithmetic =
-                    is_fixed_zero_offset_timezone(self.session_timezone.as_ref());
                 let output_timezone = output_timezone.clone();
                 make_scalar_function(move |arrays| {
-                    gen_sequence_timestamp(
-                        arrays,
-                        arithmetic_timezone,
-                        output_timezone.clone(),
-                        use_wide_utc_arithmetic,
-                    )
+                    gen_sequence_timestamp(arrays, arithmetic_timezone, output_timezone.clone())
                 })(&args)
             }
             Some(other) => wrong_sequence_input_types(&[other]),
@@ -372,7 +349,7 @@ fn normalize_sequence_type(data_type: &DataType, session_timezone: &Arc<str>) ->
         DataType::Timestamp(_, None) => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
         DataType::Timestamp(_, Some(_)) => Ok(DataType::Timestamp(
             TimeUnit::Microsecond,
-            Some(Arc::clone(session_timezone)),
+            Some(Arc::from(arrow_timezone_label(session_timezone).as_ref())),
         )),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(DataType::Utf8),
         DataType::Duration(_) => Ok(DataType::Duration(TimeUnit::Microsecond)),
@@ -520,22 +497,10 @@ fn sequence_length_with_display_step(
         return Ok(1);
     }
 
-    let (length, overflowed) = match stop.checked_sub(start) {
-        Some(delta) if !(delta == i64::MIN && step == -1) => {
-            (1_i128 + i128::from(delta / step), false)
-        }
-        _ => (
-            1_i128 + (i128::from(stop) - i128::from(start)) / i128::from(step),
-            true,
-        ),
-    };
+    let length = 1_i128 + (i128::from(stop) - i128::from(start)) / i128::from(step);
 
     if length > i128::from(MAX_ROUNDED_ARRAY_LENGTH) {
         return collection_size_limit_error(length);
-    }
-
-    if overflowed {
-        return exec_err!("[INTERNAL_ERROR] Unreachable code reached.");
     }
 
     usize::try_from(length)
@@ -641,7 +606,12 @@ where
     let start = start.into();
     let step = step.into();
     for index in 0..length {
-        let value = start + step * index as i128;
+        let offset = step
+            .checked_mul(index as i128)
+            .ok_or_else(|| exec_datafusion_err!("sequence step offset overflow"))?;
+        let value = start
+            .checked_add(offset)
+            .ok_or_else(|| exec_datafusion_err!("sequence element is out of range"))?;
         values.push(
             T::try_from(value)
                 .map_err(|_| exec_datafusion_err!("sequence element is out of range"))?,
@@ -869,178 +839,43 @@ fn scaled_i64(value: i64, index: usize) -> Result<i64> {
     Ok(value.wrapping_mul(index))
 }
 
-fn checked_add_months(datetime: NaiveDateTime, months: i32) -> Option<NaiveDateTime> {
-    if months >= 0 {
-        datetime.checked_add_months(Months::new(months as u32))
-    } else {
-        datetime.checked_sub_months(Months::new(months.unsigned_abs()))
-    }
-}
-
-fn checked_add_days(datetime: NaiveDateTime, days: i32) -> Option<NaiveDateTime> {
-    if days >= 0 {
-        datetime.checked_add_days(Days::new(days as u64))
-    } else {
-        datetime.checked_sub_days(Days::new(u64::from(days.unsigned_abs())))
-    }
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if year.rem_euclid(4) == 0
-            && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) =>
-        {
-            29
-        }
-        2 => 28,
-        _ => unreachable!("month is normalized to 1..=12"),
-    }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = year - if month <= 2 { 1 } else { 0 };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let shifted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-fn add_wide_calendar_interval(start: i128, months: i32, days: i32, micros: i64) -> Result<i128> {
-    let epoch_day = i64::try_from(start.div_euclid(i128::from(MICROS_PER_DAY)))
-        .map_err(|_| exec_datafusion_err!("cannot convert sequence timestamp {start}"))?;
-    let micros_of_day = start.rem_euclid(i128::from(MICROS_PER_DAY));
-    let (year, month, day) = civil_from_days(epoch_day);
-
-    let month_index = year
-        .checked_mul(12)
-        .and_then(|value| value.checked_add(i64::from(month - 1)))
-        .and_then(|value| value.checked_add(i64::from(months)))
-        .ok_or_else(|| exec_datafusion_err!("cannot add {months} months to {start}"))?;
-    let year = month_index.div_euclid(12);
-    let month = u32::try_from(month_index.rem_euclid(12) + 1)
-        .map_err(|_| exec_datafusion_err!("cannot add {months} months to {start}"))?;
-    let day = day.min(days_in_month(year, month));
-    let epoch_day = days_from_civil(year, month, day)
-        .checked_add(i64::from(days))
-        .ok_or_else(|| exec_datafusion_err!("cannot add {days} days to {start}"))?;
-
-    Ok(i128::from(epoch_day) * i128::from(MICROS_PER_DAY) + micros_of_day + i128::from(micros))
-}
-
-fn add_calendar_interval_wide(
-    datetime: NaiveDateTime,
-    months: i32,
-    days: i32,
-) -> Option<NaiveDateTime> {
-    let date = datetime.date();
-    let month_index = i64::from(date.year())
-        .checked_mul(12)?
-        .checked_add(i64::from(date.month0()))?
-        .checked_add(i64::from(months))?;
-    let year = month_index.div_euclid(12);
-    let month = u32::try_from(month_index.rem_euclid(12) + 1).ok()?;
-    let day = date.day().min(days_in_month(year, month));
-    let epoch_day = days_from_civil(year, month, day).checked_add(i64::from(days))?;
-    let (year, month, day) = civil_from_days(epoch_day);
-    let year = i32::try_from(year).ok()?;
-
-    NaiveDate::from_ymd_opt(year, month, day).map(|date| date.and_time(datetime.time()))
-}
-
-fn localize_with_preferred_offset(
-    timezone: Tz,
-    datetime: NaiveDateTime,
-    preferred_offset: i32,
-) -> Result<DateTime<Tz>> {
-    match timezone.from_local_datetime(&datetime) {
-        LocalResult::Single(value) => Ok(value),
-        LocalResult::Ambiguous(first, second) => {
-            if first.offset().fix().local_minus_utc() == preferred_offset {
-                Ok(first)
-            } else if second.offset().fix().local_minus_utc() == preferred_offset {
-                Ok(second)
-            } else {
-                Ok(first)
-            }
-        }
-        LocalResult::None => {
-            Ok(localize_with_fallback(&timezone, &datetime)?.with_timezone(&timezone))
-        }
-    }
-}
-
-fn add_ltz_interval(start: i64, months: i32, days: i32, micros: i64, timezone: Tz) -> Result<i64> {
-    let mut datetime = as_datetime::<TimestampMicrosecondType>(start)
-        .map(|value| Utc.from_utc_datetime(&value).with_timezone(&timezone))
-        .ok_or_else(|| exec_datafusion_err!("cannot convert sequence timestamp {start}"))?;
-
-    let calendar_fits = checked_add_months(datetime.naive_local(), months)
-        .and_then(|value| checked_add_days(value, days))
-        .is_some();
-
-    if calendar_fits {
-        if months != 0 {
-            let preferred_offset = datetime.offset().fix().local_minus_utc();
-            let local = checked_add_months(datetime.naive_local(), months)
-                .ok_or_else(|| exec_datafusion_err!("cannot add {months} months to {start}"))?;
-            datetime = localize_with_preferred_offset(timezone, local, preferred_offset)?;
-        }
-        if days != 0 {
-            let preferred_offset = datetime.offset().fix().local_minus_utc();
-            let local = checked_add_days(datetime.naive_local(), days)
-                .ok_or_else(|| exec_datafusion_err!("cannot add {days} days to {start}"))?;
-            datetime = localize_with_preferred_offset(timezone, local, preferred_offset)?;
-        }
-    } else {
-        let preferred_offset = datetime.offset().fix().local_minus_utc();
-        let local =
-            add_calendar_interval_wide(datetime.naive_local(), months, days).ok_or_else(|| {
-                exec_datafusion_err!("cannot add {months} months and {days} days to {start}")
-            })?;
-        datetime = localize_with_preferred_offset(timezone, local, preferred_offset)?;
-    }
-
-    datetime
-        .with_timezone(&Utc)
-        .checked_add_signed(TimeDelta::microseconds(micros))
-        .map(|value| value.timestamp_micros())
-        .ok_or_else(|| exec_datafusion_err!("cannot add {micros} microseconds to {start}"))
-}
-
-fn add_ntz_interval(start: i64, months: i32, days: i32, micros: i64) -> Result<i64> {
-    let result = add_wide_calendar_interval(i128::from(start), months, days, micros)?;
-    i64::try_from(result).map_err(|_| exec_datafusion_err!("long overflow"))
-}
-
 fn add_temporal_interval(
     start: i64,
     index: usize,
     months: i32,
     days: i32,
     micros: i64,
-    timezone: Tz,
-    timestamp_ntz: bool,
+    timezone: SparkTimeZone,
+    utc_span: &mut Option<UtcSpan>,
+    local_span: &mut Option<LocalSafeSpan>,
 ) -> Result<i64> {
     let months = scaled_i32(months, index)?;
     let days = scaled_i32(days, index)?;
     let micros = scaled_i64(micros, index)?;
-    if timestamp_ntz {
-        add_ntz_interval(start, months, days, micros)
-    } else {
-        add_ltz_interval(start, months, days, micros, timezone)
-    }
+    timezone
+        .add_interval_delta_with_spans(
+            start,
+            TimeUnit::Microsecond,
+            IntervalDelta::new(
+                i64::from(months),
+                i64::from(days),
+                i128::from(micros) * 1_000,
+            ),
+            utc_span,
+            local_span,
+        )
+        .ok_or_else(|| {
+            exec_datafusion_err!(
+                "[DATETIME_OVERFLOW] cannot add {months} months, {days} days, and {micros} microseconds to {start}; long overflow."
+            )
+        })
 }
 
 fn temporal_timestamp_row(
     start: i64,
     stop: i64,
     step: TemporalStep,
-    timezone: Tz,
-    timestamp_ntz: bool,
+    timezone: SparkTimeZone,
     max_values: usize,
 ) -> Result<Vec<i64>> {
     let (months, days, micros) = step.parts()?;
@@ -1054,10 +889,19 @@ fn temporal_timestamp_row(
     reserve(&mut values, estimated_length.min(max_values))?;
     let step_sign = if estimated_step > 0 { 1 } else { -1 };
     let exclusive_item = stop.wrapping_add(step_sign);
+    let (mut utc_span, mut local_span) = (None, None);
     let mut index = 0_usize;
     loop {
-        let value =
-            add_temporal_interval(start, index, months, days, micros, timezone, timestamp_ntz)?;
+        let value = add_temporal_interval(
+            start,
+            index,
+            months,
+            days,
+            micros,
+            timezone,
+            &mut utc_span,
+            &mut local_span,
+        )?;
         if !((value < exclusive_item) ^ (step_sign < 0)) {
             break;
         }
@@ -1078,41 +922,27 @@ fn temporal_timestamp_row(
     Ok(values)
 }
 
-fn date_to_micros(date: i32, timezone: Tz, use_wide_utc_arithmetic: bool) -> Result<i64> {
-    if use_wide_utc_arithmetic {
-        return i64::from(date)
-            .checked_mul(MICROS_PER_DAY)
-            .ok_or_else(|| exec_datafusion_err!("cannot convert sequence date {date}"));
-    }
-
-    let datetime = Date32Type::to_naive_date_opt(date)
-        .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .ok_or_else(|| exec_datafusion_err!("cannot convert sequence date {date}"))?;
-    Ok(localize_with_fallback(&timezone, &datetime)?.timestamp_micros())
+fn date_to_micros(date: i32, timezone: SparkTimeZone) -> Result<i64> {
+    timezone
+        .days_to_utc_micros(date)
+        .ok_or_else(|| exec_datafusion_err!("cannot convert sequence date {date}"))
 }
 
-fn micros_to_date(micros: i64, timezone: Tz, use_wide_utc_arithmetic: bool) -> Result<i32> {
-    if use_wide_utc_arithmetic {
-        return i32::try_from(micros.div_euclid(MICROS_PER_DAY))
-            .map_err(|_| exec_datafusion_err!("cannot convert sequence timestamp {micros}"));
-    }
-
-    let date = as_datetime::<TimestampMicrosecondType>(micros)
-        .map(|value| {
-            Utc.from_utc_datetime(&value)
-                .with_timezone(&timezone)
-                .date_naive()
-        })
-        .ok_or_else(|| exec_datafusion_err!("cannot convert sequence timestamp {micros}"))?;
-    Ok(Date32Type::from_naive_date(date))
+fn micros_to_date(
+    micros: i64,
+    timezone: SparkTimeZone,
+    utc_span: &mut Option<UtcSpan>,
+) -> Result<i32> {
+    timezone
+        .utc_ticks_to_days_with_span(micros, TimeUnit::Microsecond, utc_span)
+        .ok_or_else(|| exec_datafusion_err!("cannot convert sequence timestamp {micros}"))
 }
 
 fn temporal_date_row(
     start: i32,
     stop: i32,
     step: TemporalStep,
-    timezone: Tz,
-    use_wide_utc_arithmetic: bool,
+    timezone: SparkTimeZone,
     max_values: usize,
 ) -> Result<Vec<i32>> {
     let (months, days, micros) = step.parts()?;
@@ -1126,8 +956,8 @@ fn temporal_date_row(
         return integral_row(start, stop, days, max_values);
     }
 
-    let start_micros = date_to_micros(start, timezone, use_wide_utc_arithmetic)?;
-    let stop_micros = date_to_micros(stop, timezone, use_wide_utc_arithmetic)?;
+    let start_micros = date_to_micros(start, timezone)?;
+    let stop_micros = date_to_micros(stop, timezone)?;
     let estimated_step = estimated_temporal_step(months, days, micros);
     let estimated_length =
         sequence_length_with_display_step(start_micros, stop_micros, estimated_step, step)?;
@@ -1135,6 +965,7 @@ fn temporal_date_row(
     reserve(&mut values, estimated_length.min(max_values))?;
     let step_sign = if estimated_step > 0 { 1 } else { -1 };
     let exclusive_item = stop_micros.wrapping_add(step_sign);
+    let (mut utc_span, mut local_span, mut out_utc_span) = (None, None, None);
     let mut index = 0_usize;
     loop {
         let value = add_temporal_interval(
@@ -1144,7 +975,8 @@ fn temporal_date_row(
             days,
             micros,
             timezone,
-            use_wide_utc_arithmetic,
+            &mut utc_span,
+            &mut local_span,
         )?;
         if !((value < exclusive_item) ^ (step_sign < 0)) {
             break;
@@ -1158,7 +990,7 @@ fn temporal_date_row(
         if values.len() == values.capacity() {
             reserve(&mut values, 1)?;
         }
-        values.push(micros_to_date(value, timezone, use_wide_utc_arithmetic)?);
+        values.push(micros_to_date(value, timezone, &mut out_utc_span)?);
         index = index
             .checked_add(1)
             .ok_or_else(|| exec_datafusion_err!("sequence index overflow"))?;
@@ -1166,11 +998,7 @@ fn temporal_date_row(
     Ok(values)
 }
 
-fn gen_sequence_date(
-    args: &[ArrayRef],
-    timezone: Tz,
-    use_wide_utc_arithmetic: bool,
-) -> Result<ArrayRef> {
+fn gen_sequence_date(args: &[ArrayRef], timezone: SparkTimeZone) -> Result<ArrayRef> {
     let (start_array, stop_array, step_array) = match args {
         [start, stop] => (
             start.as_primitive::<Date32Type>(),
@@ -1207,15 +1035,8 @@ fn gen_sequence_date(
             },
             None => TemporalStep::default_for(i64::from(start), i64::from(stop)),
         };
-        let remaining = i32::MAX as usize - values.len();
-        let row = temporal_date_row(
-            start,
-            stop,
-            step,
-            timezone,
-            use_wide_utc_arithmetic,
-            remaining,
-        )?;
+        let remaining = (i32::MAX as usize).saturating_sub(values.len());
+        let row = temporal_date_row(start, stop, step, timezone, remaining)?;
         append_row(&mut values, row, &mut offsets, &mut validity)?;
     }
 
@@ -1229,9 +1050,8 @@ fn gen_sequence_date(
 
 fn gen_sequence_timestamp(
     args: &[ArrayRef],
-    timezone: Tz,
+    timezone: SparkTimeZone,
     output_timezone: Option<Arc<str>>,
-    use_wide_utc_arithmetic: bool,
 ) -> Result<ArrayRef> {
     let (start_array, stop_array, step_array) = match args {
         [start, stop] => (
@@ -1247,7 +1067,6 @@ fn gen_sequence_timestamp(
         _ => return invalid_sequence_arity(args.len()),
     };
 
-    let timestamp_ntz = output_timezone.is_none() || use_wide_utc_arithmetic;
     let mut values = Vec::new();
     let mut offsets = Vec::with_capacity(start_array.len() + 1);
     offsets.push(0);
@@ -1270,8 +1089,8 @@ fn gen_sequence_timestamp(
             },
             None => TemporalStep::default_for(start, stop),
         };
-        let remaining = i32::MAX as usize - values.len();
-        let row = temporal_timestamp_row(start, stop, step, timezone, timestamp_ntz, remaining)?;
+        let remaining = (i32::MAX as usize).saturating_sub(values.len());
+        let row = temporal_timestamp_row(start, stop, step, timezone, remaining)?;
         append_row(&mut values, row, &mut offsets, &mut validity)?;
     }
 
@@ -1286,16 +1105,22 @@ fn gen_sequence_timestamp(
 
 #[cfg(test)]
 mod tests {
+    use sail_common::utils::datetime::is_fixed_zero_offset_timezone;
+
     use super::*;
 
     #[test]
     fn fixed_zero_offset_timezone_matches_sequence_supported_aliases() {
-        for timezone in ["+00", "-00", "+0000", "-0000", "+00:00", "-00:00"] {
-            assert!(timezone.parse::<Tz>().is_ok(), "{timezone}");
-            assert!(is_fixed_zero_offset_timezone(timezone), "{timezone}");
-        }
-
-        for name in [
+        for timezone in [
+            "+00",
+            "-00",
+            "+0000",
+            "-0000",
+            "+00:00",
+            "-00:00",
+            "Z",
+            "UT",
+            "UTC+00:00",
             "GMT",
             "GMT+0",
             "GMT-0",
@@ -1305,25 +1130,23 @@ mod tests {
             "UTC",
             "Universal",
             "Zulu",
+            "Etc/GMT",
+            "Etc/UTC",
         ] {
-            assert!(name.parse::<Tz>().is_ok(), "{name}");
-            assert!(is_fixed_zero_offset_timezone(name), "{name}");
-
-            let timezone = format!("Etc/{name}");
-            assert!(timezone.parse::<Tz>().is_ok(), "{timezone}");
-            assert!(is_fixed_zero_offset_timezone(&timezone), "{timezone}");
-        }
-
-        for timezone in ["Z", "UT"] {
             let sequence = Sequence::new(timezone.into(), true);
             assert!(sequence.parse_session_timezone().is_ok(), "{timezone}");
             assert!(is_fixed_zero_offset_timezone(timezone), "{timezone}");
         }
 
+        for timezone in ["SystemV/EST5EDT", "+05:30:45", "IST", "GMT+8"] {
+            let sequence = Sequence::new(timezone.into(), true);
+            assert!(sequence.parse_session_timezone().is_ok(), "{timezone}");
+            assert!(!is_fixed_zero_offset_timezone(timezone), "{timezone}");
+        }
+
         for timezone in [
             "Etc/Z",
             "Etc/UT",
-            "UTC+00:00",
             "+01:00",
             "Etc/GMT+1",
             "Africa/Abidjan",
@@ -1335,8 +1158,11 @@ mod tests {
 
     #[test]
     fn sequence_length_matches_spark_overflow_and_checked_limits() -> Result<()> {
-        assert!(sequence_length(i64::MIN, i64::MAX, i64::MAX).is_err());
-        assert!(integral_row(i64::MIN, i64::MAX, i64::MAX, usize::MAX).is_err());
+        assert_eq!(sequence_length(i64::MIN, i64::MAX, i64::MAX)?, 3);
+        assert_eq!(
+            integral_row(i64::MIN, i64::MAX, i64::MAX, usize::MAX)?,
+            vec![i64::MIN, -1, i64::MAX - 1]
+        );
         assert_eq!(
             sequence_length(0, MAX_ROUNDED_ARRAY_LENGTH - 1, 1)?,
             MAX_ROUNDED_ARRAY_LENGTH as usize

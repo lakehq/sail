@@ -14,7 +14,7 @@ use sail_plan::resolver::PlanResolver;
 use sail_plan::resolver::plan::NamedPlan;
 use sail_plan::shared_cte::analyze_shared_ctes;
 use sail_plan_service::migration::{
-    self, build_physical_plan_with_placement, explain_plan, resolve_data_type,
+    self, build_physical_plan_with_placement, explain_plan, resolve_field,
 };
 use sail_session::unified_planner::Planner;
 
@@ -221,19 +221,24 @@ pub(crate) async fn handle_analyze_ddl_parse(
 ) -> SparkResult<DdlParseResponse> {
     let data_type = parse_spark_data_type(request.ddl_string.as_str())?;
     let spark = ctx.extension::<SparkSession>()?;
-    let data_type = match Planner::from_context(ctx).as_ref() {
+    let spec_field = spec::Field {
+        name: String::new(),
+        data_type,
+        nullable: true,
+        metadata: vec![],
+    };
+    let field = match Planner::from_context(ctx).as_ref() {
         Planner::Legacy => {
             let resolver = PlanResolver::new(ctx, spark.plan_config()?);
-            resolver.resolve_data_type_for_plan(&data_type)?
+            resolver.resolve_field_for_plan(&spec_field)?
         }
         Planner::Unified(_) => {
             let service_config = spark.service_plan_config(ctx)?;
-            resolve_data_type(&service_config, &data_type)?
+            resolve_field(&service_config, &spec_field)?
         }
     };
-    Ok(DdlParseResponse {
-        parsed: Some(data_type.try_into()?),
-    })
+    let parsed = sc::data_type::StructField::try_from(field)?.data_type;
+    Ok(DdlParseResponse { parsed })
 }
 
 pub(crate) async fn handle_analyze_same_semantics(

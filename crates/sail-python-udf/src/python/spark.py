@@ -14,7 +14,21 @@ import pandas as pd
 import pyarrow as pa
 import pyspark
 from pyspark.sql.pandas.types import from_arrow_type
-from pyspark.sql.types import DataType, Row, StructField, StructType
+from pyspark.sql.types import ArrayType, DataType, MapType, Row, StructField, StructType
+
+try:
+    from pyspark.sql.types import TimeType as _SparkTimeType
+except ImportError:
+    _SparkTimeType = None
+
+try:
+    from pyspark.sql.pandas.types import from_arrow_metadata as _from_arrow_metadata
+except ImportError:
+    _from_arrow_metadata = None
+
+_SPARK_TIME_PRECISION_METADATA_KEY = b"SPARK::time::precision"
+_MAX_TIME_PRECISION = 9
+_TIME_UNIT_DEFAULT_PRECISION = {"s": 0, "ms": 3, "us": 6, "ns": 9}
 
 _PYARROW_HAS_VIEW_TYPES = all(hasattr(pa, x) for x in ("list_view", "large_list_view", "string_view", "binary_view"))
 
@@ -248,13 +262,22 @@ class DecimalConverter(PrimitiveConverter):
 
 
 class DateTimeConverter(ScalarConverter):
-    # No conversion is performed since pyarrow already handles conversion for
-    # types in the `datetime` module.
+    # No conversion is performed for `datetime` objects since pyarrow handles them directly;
+    # PySpark's `TimeType.toInternal` produces integer nanoseconds for batched Python UDFs.
+
+    def __init__(self, data_type: pa.DataType):
+        super().__init__(data_type)
+        if pa.types.is_time(data_type):
+            self._time_ns_divisor = {"s": 1_000_000_000, "ms": 1_000_000, "us": 1_000, "ns": 1}.get(data_type.unit, 1)
+        else:
+            self._time_ns_divisor = None
 
     def _to_pyspark_value(self, data: Any) -> Any:
         return data
 
     def _from_pyspark_value(self, data: Any) -> Any:
+        if self._time_ns_divisor is not None and isinstance(data, int) and not isinstance(data, bool):
+            return data // self._time_ns_divisor
         return data
 
 
@@ -619,8 +642,10 @@ def _wrap_struct(batch: pa.RecordBatch) -> pa.RecordBatch:
 
 
 def _flatten_struct(batch: pa.RecordBatch) -> pa.RecordBatch:
-    struct = batch.column(0)
-    return pa.RecordBatch.from_arrays(struct.flatten(), schema=pa.schema(struct.type))
+    col = batch.column(0)
+    if pa.types.is_null(col.type):
+        return _record_batch([], num_rows=batch.num_rows)
+    return pa.RecordBatch.from_struct_array(col)
 
 
 def _arrow_columns_to_python(args: list[pa.Array], *, binary_as_bytes: bool = True) -> tuple:
@@ -1237,43 +1262,60 @@ class PySparkTableUdf:
             msg = f"invalid batch size: {self._batch_size}"
             raise ValueError(msg)
         self._output_schema = output_schema
-        self._input_converters = [_get_converter(t) for t in input_types]
-        self._output_converter = StructConverter(
-            pa.struct([output_schema.field(i) for i in range(len(output_schema.names))])
-        )
+        self._passthrough_fields = [output_schema.field(i) for i in range(passthrough_columns)]
+        self._return_fields = [output_schema.field(i) for i in range(passthrough_columns, len(output_schema.names))]
+        self._arg_converters = [_get_converter(t) for t in input_types[passthrough_columns:]]
+        self._return_converter = StructConverter(pa.struct(self._return_fields))
 
     def __call__(self, args: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
-        for output in batched(self._iter_output_rows(args), self._batch_size):
-            yield pa.RecordBatch.from_struct_array(self._output_converter.from_pyspark(output))
-
-    def _iter_input_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple]:
-        for batch in args:
-            arrays = batch.to_struct_array().flatten()
-            if len(arrays) > 0:
-                inputs = tuple(c.to_pyspark(a) for a, c in zip(arrays, self._input_converters, strict=True))
-                yield from zip(*inputs, strict=True)
+        for chunk in batched(self._iter_output_rows(args), self._batch_size):
+            passthrough_rows = [p for p, _ in chunk]
+            return_rows = [r for _, r in chunk]
+            passthrough_arrays = [
+                pa.concat_arrays([pa.nulls(1, type=field.type) if p is None else p[i] for p in passthrough_rows])
+                for i, field in enumerate(self._passthrough_fields)
+            ]
+            return_batch = pa.RecordBatch.from_struct_array(self._return_converter.from_pyspark(return_rows))
+            if not self._passthrough_fields and not self._return_fields:
+                yield return_batch
             else:
-                yield ()
+                yield pa.RecordBatch.from_arrays(
+                    passthrough_arrays + list(return_batch.columns),
+                    schema=self._output_schema,
+                )
 
-    def _iter_output_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[list]:
+    def _iter_input_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple[tuple[pa.Array, ...], tuple]]:
+        for batch in args:
+            passthrough_cols = [batch.column(i) for i in range(self._passthrough_columns)]
+            arg_cols = [batch.column(i) for i in range(self._passthrough_columns, batch.num_columns)]
+            if len(arg_cols) > 0:
+                converted_args = tuple(c.to_pyspark(a) for a, c in zip(arg_cols, self._arg_converters, strict=True))
+                for row_idx, arg_row in enumerate(zip(*converted_args, strict=True)):
+                    yield tuple(col.slice(row_idx, 1) for col in passthrough_cols), arg_row
+            else:
+                for row_idx in range(batch.num_rows):
+                    yield tuple(col.slice(row_idx, 1) for col in passthrough_cols), ()
+
+    def _iter_output_rows(self, args: Iterator[pa.RecordBatch]) -> Iterator[tuple[tuple[pa.Array, ...] | None, tuple]]:
         args1, args2 = itertools.tee(args)
         if sum(1 for _ in args2) == 0:
             return
         (rows1, rows2) = itertools.tee(self._iter_input_rows(args1))
-        inputs = (x[self._passthrough_columns :] for x in rows2)
+        inputs = (arg_row for _, arg_row in rows2)
         outputs = self._udf(None, inputs)
-        empty = tuple([None] * len(self._output_schema.names))
-        last = tuple([None] * len(self._input_converters))
+        empty = tuple([None] * len(self._return_fields))
+        last_passthrough: tuple[pa.Array, ...] | None = None
         for row, it in itertools.zip_longest(rows1, outputs):
             if row is None:
-                row = last  # noqa: PLW2901
-            passthrough = row[: self._passthrough_columns]
+                passthrough = last_passthrough
+            else:
+                passthrough, _ = row
+                last_passthrough = passthrough
             for out in it:
                 if out is None:
-                    yield passthrough + empty
+                    yield passthrough, empty
                 else:
-                    yield passthrough + tuple(out)
-            last = row
+                    yield passthrough, tuple(out)
 
 
 class PySparkArrowTableUdf:
@@ -1346,10 +1388,17 @@ class PySparkArrowTableUdf:
 
             batches_for_mapper = (strip_passthrough(batch) for batch in batches_for_mapper)
         outputs = self._udf(None, batches_for_mapper)
-        # Extract passthrough values from raw arrow batches (no pandas)
-        columns = (tuple(batch.column(i) for i in range(batch.num_columns)) for batch in batches_for_passthrough)
-        last = None
-        for passthrough, result in itertools.zip_longest(self._iter_passthrough(columns), outputs):
+
+        # Extract 1-row Arrow slices for passthrough columns so sub-microsecond TIME(7..9)
+        # and Arrow-native nested types are preserved without Python round-tripping.
+        def iter_passthrough_slices() -> Iterator[tuple[pa.Array, ...]]:
+            for batch in batches_for_passthrough:
+                cols = [batch.column(i) for i in range(self._passthrough_columns)]
+                for row_idx in range(batch.num_rows):
+                    yield tuple(col.slice(row_idx, 1) for col in cols)
+
+        last: tuple[pa.Array, ...] | None = None
+        for passthrough, result in itertools.zip_longest(iter_passthrough_slices(), outputs):
             # terminate() inherits the last input row even when eval() emitted no rows.
             if passthrough is None:
                 passthrough = last  # noqa: PLW2901
@@ -1362,16 +1411,18 @@ class PySparkArrowTableUdf:
             if out is None or out.num_rows == 0:
                 continue
             out_batch = out.combine_chunks().to_batches()[0] if isinstance(out, pa.Table) else out
+            if self._passthrough_columns == 0:
+                yield out_batch
+                continue
             num_rows = out_batch.num_rows
             passthrough_arrays = []
             passthrough_fields = []
-            for i, name in enumerate(self._input_names[: self._passthrough_columns]):
-                field = self._output_schema.field(self._output_schema.get_field_index(name))
+            for i in range(self._passthrough_columns):
+                field = self._output_schema.field(i)
                 if passthrough is not None:
-                    val = passthrough[i].as_py() if isinstance(passthrough[i], pa.Scalar) else passthrough[i]
-                    passthrough_arrays.append(pa.array([val] * num_rows, type=field.type))
+                    passthrough_arrays.append(pa.concat_arrays([passthrough[i]] * num_rows))
                 else:
-                    passthrough_arrays.append(pa.nulls(num_rows).cast(field.type))
+                    passthrough_arrays.append(pa.nulls(num_rows, type=field.type))
                 passthrough_fields.append(field)
             yield pa.RecordBatch.from_arrays(
                 passthrough_arrays + [out_batch.column(i) for i in range(out_batch.num_columns)],
@@ -1442,6 +1493,105 @@ class PySparkArrowTableUdf:
                     yield ()
 
 
+def _is_geo_struct_type(data_type: pa.DataType) -> bool:
+    if not isinstance(data_type, pa.StructType):
+        return False
+    return any(field.name == "wkb" and field.metadata is not None and b"srid" in field.metadata for field in data_type)
+
+
+def _spark_type_from_arrow_field(field: pa.Field) -> DataType:
+    t = field.type
+    metadata = field.metadata
+    while isinstance(t, pa.DictionaryType):
+        t = t.value_type
+    if _SparkTimeType is not None and pa.types.is_time(t):
+        precision = _TIME_UNIT_DEFAULT_PRECISION.get(t.unit, 6)
+        if metadata and _SPARK_TIME_PRECISION_METADATA_KEY in metadata:
+            try:
+                parsed = int(metadata[_SPARK_TIME_PRECISION_METADATA_KEY].decode())
+            except (ValueError, UnicodeDecodeError):
+                pass
+            else:
+                if 0 <= parsed <= _MAX_TIME_PRECISION:
+                    precision = parsed
+        return _SparkTimeType(precision)
+    if isinstance(t, pa.StructType):
+        if _is_variant_struct_type(t) or _is_geo_struct_type(t):
+            return from_arrow_type(t)
+        return StructType(
+            [
+                StructField(
+                    child.name,
+                    _spark_type_from_arrow_field(child),
+                    nullable=child.nullable,
+                    metadata=_from_arrow_metadata(child.metadata) if _from_arrow_metadata is not None else None,
+                )
+                for child in t
+            ]
+        )
+    if isinstance(t, _PYARROW_LIST_TYPES):
+        return ArrayType(
+            _spark_type_from_arrow_field(t.value_field),
+            containsNull=t.value_field.nullable,
+        )
+    if isinstance(t, pa.MapType):
+        return MapType(
+            _spark_type_from_arrow_field(t.key_field),
+            _spark_type_from_arrow_field(t.item_field),
+            valueContainsNull=t.item_field.nullable,
+        )
+    return from_arrow_type(t)
+
+
+def _annotate_arrow_field_from_spark_type(arrow_field: pa.Field, spark_type: DataType) -> pa.Field:
+    if _SparkTimeType is None:
+        return arrow_field
+    if isinstance(spark_type, _SparkTimeType):
+        meta = dict(arrow_field.metadata) if arrow_field.metadata else {}
+        meta[_SPARK_TIME_PRECISION_METADATA_KEY] = str(spark_type.precision).encode()
+        return arrow_field.with_metadata(meta)
+    if isinstance(spark_type, StructType) and isinstance(arrow_field.type, pa.StructType):
+        if len(spark_type.fields) == len(arrow_field.type):
+            children = [
+                _annotate_arrow_field_from_spark_type(af, sf.dataType)
+                for af, sf in zip(arrow_field.type, spark_type.fields, strict=True)
+            ]
+            return pa.field(
+                arrow_field.name,
+                pa.struct(children),
+                nullable=arrow_field.nullable,
+                metadata=arrow_field.metadata,
+            )
+    elif isinstance(spark_type, ArrayType) and isinstance(arrow_field.type, _PYARROW_LIST_TYPES):
+        elem = _annotate_arrow_field_from_spark_type(arrow_field.type.value_field, spark_type.elementType)
+        if isinstance(arrow_field.type, pa.LargeListType):
+            list_type = pa.large_list(elem)
+        elif isinstance(arrow_field.type, pa.FixedSizeListType):
+            list_type = pa.list_(elem, arrow_field.type.list_size)
+        elif _PYARROW_HAS_VIEW_TYPES and isinstance(arrow_field.type, pa.ListViewType):
+            list_type = pa.list_view(elem)
+        elif _PYARROW_HAS_VIEW_TYPES and isinstance(arrow_field.type, pa.LargeListViewType):
+            list_type = pa.large_list_view(elem)
+        else:
+            list_type = pa.list_(elem)
+        return pa.field(
+            arrow_field.name,
+            list_type,
+            nullable=arrow_field.nullable,
+            metadata=arrow_field.metadata,
+        )
+    elif isinstance(spark_type, MapType) and isinstance(arrow_field.type, pa.MapType):
+        key_field = _annotate_arrow_field_from_spark_type(arrow_field.type.key_field, spark_type.keyType)
+        item_field = _annotate_arrow_field_from_spark_type(arrow_field.type.item_field, spark_type.valueType)
+        return pa.field(
+            arrow_field.name,
+            pa.map_(key_field, item_field),
+            nullable=arrow_field.nullable,
+            metadata=arrow_field.metadata,
+        )
+    return arrow_field
+
+
 def analyze_udtf(handler, arguments):
     """
     Call the Python UDTF's ``analyze`` static method to determine the return type.
@@ -1450,8 +1600,8 @@ def analyze_udtf(handler, arguments):
     ----------
     handler : type
         The UDTF class (already loaded and unpickled).
-    arguments : list of tuples (arrow_type, is_constant, value_array, kwarg_name, is_table)
-        - arrow_type: a PyArrow data type for this argument
+    arguments : list of tuples (arrow_field, is_constant, value_array, kwarg_name, is_table)
+        - arrow_field: a PyArrow field (with metadata) for this argument
         - is_constant: bool, whether the argument is a constant expression
         - value_array: a single-element PyArrow array with the literal value, or None
         - kwarg_name: str or None, the keyword argument name if applicable
@@ -1465,14 +1615,14 @@ def analyze_udtf(handler, arguments):
     import inspect
     from textwrap import dedent
 
-    from pyspark.sql.pandas.types import from_arrow_type, to_arrow_schema
+    from pyspark.sql.pandas.types import to_arrow_schema
     from pyspark.sql.udtf import AnalyzeArgument, AnalyzeResult
 
     args = []
     kwargs = {}
 
-    for arrow_type, is_constant, value_array, kwarg_name, is_table in arguments:
-        spark_type = from_arrow_type(arrow_type)
+    for arrow_field, is_constant, value_array, kwarg_name, is_table in arguments:
+        spark_type = _spark_type_from_arrow_field(arrow_field)
         value = value_array.to_pylist()[0] if value_array is not None else None
         arg = AnalyzeArgument(
             dataType=spark_type,
@@ -1518,4 +1668,11 @@ def analyze_udtf(handler, arguments):
             )
         )
 
-    return to_arrow_schema(result.schema)
+    arrow_schema = to_arrow_schema(result.schema)
+    if _SparkTimeType is not None and len(arrow_schema) == len(result.schema.fields):
+        annotated_fields = [
+            _annotate_arrow_field_from_spark_type(af, sf.dataType)
+            for af, sf in zip(arrow_schema, result.schema.fields, strict=True)
+        ]
+        arrow_schema = pa.schema(annotated_fields, metadata=arrow_schema.metadata)
+    return arrow_schema

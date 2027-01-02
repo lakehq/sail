@@ -9,7 +9,6 @@ use datafusion::arrow::array::{
     OffsetSizeTrait, make_array, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
-use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::{Result, internal_err, plan_datafusion_err, plan_err};
@@ -17,7 +16,9 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
-use sail_common_datafusion::metadata::{coerce_nested_type, coerced_type_field};
+use sail_common_datafusion::metadata::{
+    coerce_nested_type, coerced_type_field, data_type_contains_ree_time, unwrap_time_encodings,
+};
 use sail_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
@@ -160,6 +161,8 @@ impl ScalarUDFImpl for ArrayFromValues {
             && arg_types.iter().any(|dt| dt.is_floating())
         {
             DataType::Float64
+        } else if data_type_contains_ree_time(&new_type) {
+            unwrap_time_encodings(&new_type)
         } else {
             new_type
         };
@@ -174,10 +177,12 @@ impl ScalarUDFImpl for ArrayFromValues {
             .map(|source| {
                 if source.is_null()
                     && matches!(
-                        new_type,
+                        sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&new_type),
                         DataType::FixedSizeBinary(16)
                             | DataType::Interval(arrow::datatypes::IntervalUnit::YearMonth)
                             | DataType::Duration(arrow::datatypes::TimeUnit::Microsecond)
+                            | DataType::Time32(_)
+                            | DataType::Time64(_)
                     )
                 {
                     DataType::Null
@@ -286,7 +291,11 @@ fn array_array<O: OffsetSizeTrait>(args: &[ArrayRef], field: FieldRef) -> Result
         } else if arg.data_type() == field.data_type() {
             arg.to_data()
         } else {
-            cast(arg, field.data_type())?.to_data()
+            sail_common_datafusion::array::record_batch::cast_array_positionally_recursively(
+                arg,
+                field.data_type(),
+            )?
+            .to_data()
         };
         total_len += arg_data.len();
         data.push(arg_data);

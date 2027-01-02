@@ -318,6 +318,28 @@ fn make_formatter<'a>(
         }
         DataType::List(_) => array_format(as_generic_list_array::<i32>(array), options),
         DataType::LargeList(_) => array_format(as_generic_list_array::<i64>(array), options),
+        DataType::ListView(_) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<GenericListViewArray<i32>>()
+                .ok_or_else(|| {
+                    ArrowError::CastError(
+                        "expected ListViewArray in make_formatter".to_string(),
+                    )
+                })?;
+            array_format(a, options)
+        }
+        DataType::LargeListView(_) => {
+            let a = array
+                .as_any()
+                .downcast_ref::<GenericListViewArray<i64>>()
+                .ok_or_else(|| {
+                    ArrowError::CastError(
+                        "expected LargeListViewArray in make_formatter".to_string(),
+                    )
+                })?;
+            array_format(a, options)
+        }
         DataType::FixedSizeList(_, _) => {
             let a = array.as_any().downcast_ref::<FixedSizeListArray>().ok_or_else(|| {
                 ArrowError::CastError(
@@ -882,6 +904,21 @@ impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListArray<O> {
         let offsets = self.value_offsets();
         let end = offsets[idx + 1].as_usize();
         let start = offsets[idx].as_usize();
+        write_list(f, start..end, s.as_ref())
+    }
+}
+
+impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListViewArray<O> {
+    type State = Box<dyn DisplayIndex + 'a>;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        make_formatter(self.values().as_ref(), options)
+    }
+
+    fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        let start = self.value_offsets().get(idx).map_or(0, |o| o.as_usize());
+        let size = self.value_sizes().get(idx).map_or(0, |sz| sz.as_usize());
+        let end = start.saturating_add(size);
         write_list(f, start..end, s.as_ref())
     }
 }

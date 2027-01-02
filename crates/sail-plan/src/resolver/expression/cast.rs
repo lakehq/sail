@@ -3,27 +3,36 @@
 use std::ops::{Div, Mul};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
+use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use sail_common::spec;
 use sail_common::utils::datetime::time_unit_to_multiplier;
+use sail_common_datafusion::array::container_walk::{
+    StructMatchMode, validate_nested_cast_nullability,
+};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::plan::PlanService;
+use sail_common_datafusion::string_to_time::StringToTimeCast;
+use sail_common_datafusion::time_truncate::{TimeTruncate, truncate_time_expr_if_needed};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
 use sail_function::scalar::conversion::cast_string_to_int32::CastStringToInt32;
 use sail_function::scalar::conversion::float_to_decimal::FloatToDecimal;
 use sail_function::scalar::conversion::to_string::{ToLargeUtf8, ToUtf8, ToUtf8View};
+use sail_function::scalar::datetime::convert_tz::{ConvertTz, ConvertTzMode};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::interval::{
     CalendarInterval, DayTimeInterval, YearMonthInterval, YearMonthIntervalMonths,
 };
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_cast::{
-    cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
+    TimestampToTime, cast_timestamp_ltz_to_time, cast_timestamp_ntz_to_ltz_with_unit,
 };
-use sail_function::scalar::r#struct::struct_rename::StructRename;
+use sail_function::scalar::r#struct::struct_rename::{
+    StructRename, all_nested_structs_aligned_and_unique, build_rename_target_type,
+    cast_struct_positionally, unique_struct_field_names,
+};
 use sail_function::scalar::variant::cast_to_variant::CastToVariant;
 use sail_function::scalar::variant::variant_get::VariantGet;
 
@@ -108,7 +117,8 @@ impl PlanResolver<'_> {
             let data_type = target.data_type().clone();
             // UUID conversion matches fields by name, just like Arrow casts. Apply
             // the ordinary Spark positional rename before either conversion.
-            let source_type = expr.get_type(schema)?;
+            let source_field = expr.to_field(schema)?.1;
+            let source_type = source_field.data_type().clone();
             let renamed_type = build_rename_target_type(&source_type, &data_type);
             let expr = if renamed_type != source_type {
                 ScalarUDF::new_from_impl(StructRename::new(renamed_type)).call(vec![expr])
@@ -116,9 +126,20 @@ impl PlanResolver<'_> {
                 expr
             };
             let target = Arc::new(target);
-            let uuid_cast =
-                ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(target, is_try));
+            let uuid_cast = ScalarUDF::from(sail_common_datafusion::uuid::UuidCast::new(
+                Arc::clone(&target),
+                is_try,
+            ));
             let expr = uuid_cast.call(vec![expr]);
+            let post_uuid_field = expr.to_field(schema)?.1;
+            if target.data_type().is_nested() {
+                validate_nested_cast_nullability(
+                    source_field.as_ref(),
+                    target.as_ref(),
+                    is_try || !self.config.ansi_mode,
+                    StructMatchMode::Positional,
+                )?;
+            }
             let expr = if expr.get_type(schema)? != data_type {
                 let source_type = expr.get_type(schema)?;
                 let expr = cast_struct_positionally(expr, &source_type, &data_type, is_try);
@@ -128,6 +149,8 @@ impl PlanResolver<'_> {
             } else {
                 expr
             };
+            let expr =
+                truncate_time_expr_if_needed(expr, Some(post_uuid_field.as_ref()), target.as_ref());
             return Ok(NamedExpr::new(name, expr).with_metadata(metadata));
         }
 
@@ -167,17 +190,23 @@ impl PlanResolver<'_> {
             } => spec::SparkIntervalMetadata::try_new(*interval_unit, *start_field, *end_field)?,
             _ => None,
         };
-        let cast_to_type = self.resolve_data_type(&cast_to_type, state)?;
+        let cast_to_type = target.data_type().clone();
         let NamedExpr { expr, name, .. } =
             self.resolve_named_expression(expr, schema, state).await?;
         let expr_field = expr.to_field(schema)?.1;
         let expr_type = expr_field.data_type().clone();
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
+        if !expr_is_variant && target.data_type().is_nested() {
+            validate_nested_cast_nullability(
+                expr_field.as_ref(),
+                &target,
+                is_try || !self.config.ansi_mode,
+                StructMatchMode::Positional,
+            )?;
+        }
         let name = if need_rename_cast(naming, &expr) {
             let service = self.ctx.extension::<PlanService>()?;
-            let data_type_string = service
-                .plan_formatter()
-                .data_type_to_simple_string(&cast_to_type)?;
+            let data_type_string = service.plan_formatter().field_to_simple_string(&target)?;
             vec![format!(
                 "{}CAST({} AS {})",
                 if is_try { "TRY_" } else { "" },
@@ -187,8 +216,37 @@ impl PlanResolver<'_> {
         } else {
             name
         };
-        let override_string_cast = matches!(
+        let (expr, expr_field, expr_type) = if matches!(
             expr_type,
+            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+        )
+            && !sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type).is_nested()
+        {
+            let unpacked_dt =
+                sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type).clone();
+            let unpacked_target = sail_common_datafusion::metadata::coerced_type_field(
+                &Field::new(
+                    "cast",
+                    unpacked_dt.clone(),
+                    sail_common_datafusion::metadata::cast_output_nullable(
+                        expr_field.as_ref(),
+                        &unpacked_dt,
+                    ),
+                ),
+                &[expr_field.as_ref()],
+            )?;
+            let unpacked_expr = sail_common_datafusion::metadata::cast_expr_to_field(
+                expr,
+                expr_field.as_ref(),
+                &unpacked_target,
+            );
+            let unpacked_field = unpacked_expr.to_field(schema)?.1;
+            (unpacked_expr, unpacked_field, unpacked_dt)
+        } else {
+            (expr, expr_field, expr_type)
+        };
+        let override_string_cast = matches!(
+            sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&expr_type),
             DataType::Date32
                 | DataType::Date64
                 | DataType::Time32(_)
@@ -208,44 +266,79 @@ impl PlanResolver<'_> {
         let session_timezone = self.config.session_timezone_label();
         let expr = match (expr_type, cast_to_type.clone(), is_try) {
             (
-                DataType::Timestamp(_, None),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
+                DataType::Timestamp(src_unit, None),
+                DataType::Timestamp(unit, Some(timezone)),
                 is_try,
-            ) => cast_timestamp_ntz_to_ltz(
-                expr,
-                if timezone == session_timezone {
+            ) => {
+                let tz = if timezone == session_timezone {
                     &self.config.session_timezone
                 } else {
                     &timezone
-                },
-                is_try,
-            ),
-            (DataType::Timestamp(_, Some(_)), DataType::Timestamp(unit, None), is_try) => {
-                let local = cast_timestamp_ltz_to_ntz(expr, &self.config.session_timezone, is_try);
-                if unit == TimeUnit::Microsecond {
-                    local
+                };
+                if sail_common::datetime::calendar::unit_rank(src_unit)
+                    > sail_common::datetime::calendar::unit_rank(unit)
+                {
+                    let label = Arc::from(
+                        sail_common_datafusion::utils::datetime::arrow_timezone_label(tz).as_ref(),
+                    );
+                    let target_field = Arc::new(Field::new(
+                        "cast",
+                        DataType::Timestamp(unit, Some(Arc::clone(&label))),
+                        true,
+                    ));
+                    ScalarUDF::from(
+                        ConvertTz::cast(is_try)
+                            .with_output_timezone(Some(label))
+                            .with_target_field(Some(target_field)),
+                    )
+                    .call(vec![lit(tz.to_string()), lit("UTC"), expr])
                 } else {
-                    cast(local, cast_to_type)
+                    cast_timestamp_ntz_to_ltz_with_unit(expr, tz, unit, is_try)
                 }
             }
-            // Spark takes the date in the session time zone, whatever zone labels the values. The
-            // analyzer converts a cast, and unwraps it in a comparison with a DATE constant, but
-            // not a `try_cast`.
-            (DataType::Timestamp(unit, Some(_)), DataType::Date32, true) => try_cast(
-                cast(
-                    expr,
-                    DataType::Timestamp(unit, Some(Arc::clone(&session_timezone))),
-                ),
-                DataType::Date32,
-            ),
+            (
+                DataType::Date32 | DataType::Date64,
+                DataType::Timestamp(unit, Some(timezone)),
+                is_try,
+            ) => {
+                let tz = if timezone == session_timezone {
+                    &self.config.session_timezone
+                } else {
+                    &timezone
+                };
+                cast_timestamp_ntz_to_ltz_with_unit(expr, tz, unit, is_try)
+            }
+            (DataType::Timestamp(src_unit, Some(_)), DataType::Timestamp(unit, None), is_try) => {
+                let tz = &self.config.session_timezone;
+                if sail_common::utils::datetime::is_fixed_zero_offset_timezone(tz)
+                    && sail_common::datetime::calendar::unit_rank(src_unit)
+                        <= sail_common::datetime::calendar::unit_rank(unit)
+                {
+                    if is_try {
+                        try_cast(expr, DataType::Timestamp(unit, None))
+                    } else {
+                        cast(expr, DataType::Timestamp(unit, None))
+                    }
+                } else {
+                    let target_field =
+                        Arc::new(Field::new("cast", DataType::Timestamp(unit, None), true));
+                    ScalarUDF::from(ConvertTz::cast(is_try).with_target_field(Some(target_field)))
+                        .call(vec![lit("UTC"), lit(tz.to_string()), expr])
+                }
+            }
+            (
+                DataType::Timestamp(_, Some(_)),
+                to @ (DataType::Time32(_) | DataType::Time64(_)),
+                is_try,
+            ) => cast_timestamp_ltz_to_time(expr, to, &self.config.session_timezone, is_try),
             (_, to, is_try) if expr_is_variant => {
                 let service = self.ctx.extension::<PlanService>()?;
                 let data_type_string = service.plan_formatter().data_type_to_simple_string(&to)?;
-                ScalarUDF::new_from_impl(VariantGet::new(is_try, session_timezone)).call(vec![
-                    expr,
-                    lit("$"),
-                    lit(data_type_string),
-                ])
+                ScalarUDF::new_from_impl(VariantGet::new(
+                    is_try,
+                    Arc::clone(&self.config.session_timezone),
+                ))
+                .call(vec![expr, lit("$"), lit(data_type_string)])
             }
             (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Int32, false)
                 if !self.config.ansi_mode =>
@@ -320,13 +413,25 @@ impl PlanResolver<'_> {
                 .call(vec![expr]),
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Timestamp(TimeUnit::Microsecond, tz),
+                DataType::Timestamp(unit, tz),
                 is_try,
-            ) => Arc::new(ScalarUDF::new_from_impl(Timestamp::try_new(
-                tz.map(|_| Arc::clone(&self.config.session_timezone)),
-                self.config.ansi_mode,
+            ) => Arc::new(ScalarUDF::new_from_impl(
+                Timestamp::try_new(
+                    tz.map(|_| Arc::clone(&self.config.session_timezone)),
+                    self.config.ansi_mode,
+                    is_try,
+                )?
+                .with_time_unit(unit),
+            ))
+            .call(vec![expr]),
+            (
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+                DataType::Time32(_) | DataType::Time64(_),
                 is_try,
-            )?))
+            ) => ScalarUDF::from(StringToTimeCast::new(
+                Arc::new(target.clone()),
+                is_try || !self.config.ansi_mode,
+            ))
             .call(vec![expr]),
             (_, DataType::Utf8, _) if override_string_cast => ScalarUDF::new_from_impl(
                 ToUtf8::new().with_timezone(Some(Arc::clone(&self.config.session_timezone))),
@@ -341,8 +446,11 @@ impl PlanResolver<'_> {
             )
             .call(spark_string_cast_arguments(expr, schema)?),
             (from, to, _)
-                if needs_struct_field_rename(&from, &to)
-                    || unique_struct_field_names(&to) != to =>
+                if !all_nested_structs_aligned_and_unique(&from, &to)
+                    && !matches!(
+                        sail_common_datafusion::data_type::unwrap_dictionary_and_ree(&from),
+                        DataType::Union(_, _)
+                    ) =>
             {
                 cast_struct_positionally(expr, &from, &to, is_try)
             }
@@ -372,110 +480,76 @@ impl PlanResolver<'_> {
             (_, to, true) => try_cast(expr, to),
             (_, to, _) => cast(expr, to),
         };
-        Ok(match spark_interval_metadata {
-            Some(metadata) => {
-                let metadata = metadata.to_json()?;
-                // Nested expressions consume the Expr without its NamedExpr metadata.
-                // Keep the target qualifier on the cast field as well as the projection.
-                let field = expr.to_field(schema)?.1;
-                let mut field_metadata = field.metadata().clone();
-                field_metadata.insert(
-                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata.clone(),
-                );
-                let field = Arc::new(field.as_ref().clone().with_metadata(field_metadata));
-                let expr = match expr {
-                    expr::Expr::Cast(cast) => {
-                        expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
-                    }
-                    expr::Expr::TryCast(cast) => {
-                        expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
-                    }
-                    expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
-                };
-                NamedExpr::new(name, expr).with_metadata(vec![(
-                    spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata,
-                )])
-            }
-            None => NamedExpr::new(name, expr),
-        })
-    }
-}
-
-/// DataFusion's nested casts retrieve children by name, even when names repeat.
-/// Use unique names during conversion, then restore the requested SQL names.
-pub(in crate::resolver) fn cast_struct_positionally(
-    expr: expr::Expr,
-    from: &DataType,
-    to: &DataType,
-    is_try: bool,
-) -> expr::Expr {
-    let target = unique_struct_field_names(to);
-    let renamed_type = build_rename_target_type(from, &target);
-    let prepare_for_cast = &target != to && renamed_type != target;
-    let renamed = if &renamed_type != from || prepare_for_cast {
-        let arguments = if prepare_for_cast {
-            vec![expr, lit(true)]
-        } else {
-            vec![expr]
-        };
-        ScalarUDF::new_from_impl(StructRename::new(renamed_type.clone())).call(arguments)
-    } else {
-        expr
-    };
-    let converted = if renamed_type == target {
-        renamed
-    } else if is_try {
-        try_cast(renamed, target.clone())
-    } else {
-        cast(renamed, target.clone())
-    };
-    if &target != to {
-        ScalarUDF::new_from_impl(StructRename::new(to.clone())).call(vec![converted])
-    } else {
-        converted
-    }
-}
-
-fn unique_struct_field_names(data_type: &DataType) -> DataType {
-    let nested = |field: &Arc<Field>| {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(unique_struct_field_names(field.data_type())),
-        )
-    };
-    match data_type {
-        DataType::Struct(fields) => {
-            let mut names = std::collections::HashSet::new();
-            let duplicate = fields.iter().any(|field| !names.insert(field.name()));
-            DataType::Struct(
-                fields
-                    .iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        let field = nested(field);
-                        if duplicate {
-                            Arc::new(
-                                field
-                                    .as_ref()
-                                    .clone()
-                                    .with_name(format!("__sail_cast_{index}")),
-                            )
-                        } else {
-                            field
-                        }
-                    })
-                    .collect(),
-            )
+        let mut target_metadata = Vec::new();
+        if let Some(metadata) = spark_interval_metadata {
+            target_metadata.push((
+                spec::SAIL_SPARK_INTERVAL_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            ));
         }
-        DataType::List(field) => DataType::List(nested(field)),
-        DataType::LargeList(field) => DataType::LargeList(nested(field)),
-        DataType::FixedSizeList(field, size) => DataType::FixedSizeList(nested(field), *size),
-        DataType::Map(field, sorted) => DataType::Map(nested(field), *sorted),
-        _ => data_type.clone(),
+        if let Some(precision) = target
+            .metadata()
+            .get(sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY)
+        {
+            target_metadata.push((
+                sail_common_datafusion::metadata::SPARK_TIME_PRECISION_METADATA_KEY.to_string(),
+                precision.clone(),
+            ));
+        }
+        let current_field = expr.to_field(schema)?.1;
+        let target_metadata_differs = target_metadata
+            .iter()
+            .any(|(key, value)| current_field.metadata().get(key) != Some(value));
+        let type_metadata_differs = sail_common_datafusion::metadata::TYPE_METADATA_KEYS
+            .iter()
+            .any(|&key| current_field.metadata().get(key) != target.metadata().get(key));
+        let out_nullable = current_field.is_nullable()
+            || sail_common_datafusion::metadata::cast_output_nullable(
+                expr_field.as_ref(),
+                current_field.data_type(),
+            );
+        let nullability_differs = out_nullable != current_field.is_nullable();
+        let expr = if (target_metadata_differs || type_metadata_differs || nullability_differs)
+            && unique_struct_field_names(current_field.data_type()) == *current_field.data_type()
+        {
+            // Attach target TYPE_METADATA_KEYS and output nullability directly onto the
+            // Cast/TryCast node before TimeTruncate and optimizer lowering (such as
+            // StringToTimeCast), using a non-empty target field name so DataFusion never treats
+            // the cast as `is_type_only`.
+            let mut field_metadata = sail_common_datafusion::metadata::sync_top_level_type_metadata(
+                current_field.metadata(),
+                target.metadata(),
+            );
+            for (key, value) in &target_metadata {
+                field_metadata.insert(key.clone(), value.clone());
+            }
+            let field_name = if current_field.name().is_empty() {
+                "cast"
+            } else {
+                current_field.name().as_str()
+            };
+            let field = Arc::new(
+                Field::new(field_name, current_field.data_type().clone(), out_nullable)
+                    .with_metadata(field_metadata),
+            );
+            match expr {
+                expr::Expr::Cast(cast) => {
+                    expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field))
+                }
+                expr::Expr::TryCast(cast) => {
+                    expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
+                }
+                expr => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(expr), field)),
+            }
+        } else {
+            expr
+        };
+        let expr = truncate_time_expr_if_needed(expr, Some(expr_field.as_ref()), &target);
+        Ok(if !target_metadata.is_empty() {
+            NamedExpr::new(name, expr).with_metadata(target_metadata)
+        } else {
+            NamedExpr::new(name, expr)
+        })
     }
 }
 
@@ -509,100 +583,6 @@ fn spark_string_cast_arguments(
     Ok(arguments)
 }
 
-/// Returns true if the cast from `from` to `to` involves a Struct
-/// (possibly nested in a List/LargeList/FixedSizeList/Map) whose field names
-/// don't share enough overlap for DataFusion's struct cast validator.
-fn needs_struct_field_rename(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (DataType::Struct(a), DataType::Struct(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .any(|(fa, fb)| fa.name() != fb.name())
-        }
-        (DataType::List(a), DataType::List(b))
-        | (DataType::LargeList(a), DataType::LargeList(b)) => {
-            needs_struct_field_rename(a.data_type(), b.data_type())
-        }
-        (DataType::FixedSizeList(a, sa), DataType::FixedSizeList(b, sb)) if sa == sb => {
-            needs_struct_field_rename(a.data_type(), b.data_type())
-        }
-        (DataType::Map(a, _), DataType::Map(b, _)) => {
-            needs_struct_field_rename(a.data_type(), b.data_type())
-        }
-        _ => false,
-    }
-}
-
-/// Build a target type that has the names from `to` but the data types from
-/// `from`. The result is what `StructRename` produces; the subsequent
-/// regular CAST then handles any leaf-type conversion.
-fn build_rename_target_type(from: &DataType, to: &DataType) -> DataType {
-    match (from, to) {
-        (DataType::Struct(src_fields), DataType::Struct(tgt_fields))
-            if src_fields.len() == tgt_fields.len() =>
-        {
-            let fields: Fields = src_fields
-                .iter()
-                .zip(tgt_fields.iter())
-                .map(|(src, tgt)| {
-                    Arc::new(
-                        Field::new(
-                            tgt.name(),
-                            build_rename_target_type(src.data_type(), tgt.data_type()),
-                            src.is_nullable(),
-                        )
-                        .with_metadata(src.metadata().clone()),
-                    )
-                })
-                .collect();
-            DataType::Struct(fields)
-        }
-        (DataType::List(src), DataType::List(tgt)) => DataType::List(Arc::new(
-            Field::new(
-                tgt.name(),
-                build_rename_target_type(src.data_type(), tgt.data_type()),
-                src.is_nullable(),
-            )
-            .with_metadata(src.metadata().clone()),
-        )),
-        (DataType::LargeList(src), DataType::LargeList(tgt)) => DataType::LargeList(Arc::new(
-            Field::new(
-                tgt.name(),
-                build_rename_target_type(src.data_type(), tgt.data_type()),
-                src.is_nullable(),
-            )
-            .with_metadata(src.metadata().clone()),
-        )),
-        (DataType::FixedSizeList(src, sa), DataType::FixedSizeList(tgt, _)) => {
-            DataType::FixedSizeList(
-                Arc::new(
-                    Field::new(
-                        tgt.name(),
-                        build_rename_target_type(src.data_type(), tgt.data_type()),
-                        src.is_nullable(),
-                    )
-                    .with_metadata(src.metadata().clone()),
-                ),
-                *sa,
-            )
-        }
-        (DataType::Map(src, sorted), DataType::Map(tgt, _)) => DataType::Map(
-            Arc::new(
-                Field::new(
-                    tgt.name(),
-                    build_rename_target_type(src.data_type(), tgt.data_type()),
-                    src.is_nullable(),
-                )
-                .with_metadata(src.metadata().clone()),
-            ),
-            *sorted,
-        ),
-        // Leaves: keep the source data type unchanged.
-        _ => from.clone(),
-    }
-}
-
 fn day_time_field_to_microseconds(field: spec::IntervalFieldType) -> i64 {
     match field {
         spec::IntervalFieldType::Day => 86_400_000_000,
@@ -626,11 +606,27 @@ fn need_rename_cast(naming: spec::CastNaming, expr: &expr::Expr) -> bool {
             expr::Expr::Cast(cast) => need_rename_cast(naming, cast.expr.as_ref()),
             expr::Expr::TryCast(try_cast) => need_rename_cast(naming, try_cast.expr.as_ref()),
             expr::Expr::ScalarFunction(function)
-                if function.func.inner().is::<FloatToDecimal>() =>
+                if function.func.inner().is::<FloatToDecimal>()
+                    || function.func.inner().is::<TimeTruncate>()
+                    || function.func.inner().is::<StringToTimeCast>()
+                    || function.func.inner().is::<StructRename>()
+                    || function.func.inner().is::<TimestampToTime>() =>
             {
                 function
                     .args
                     .first()
+                    .is_none_or(|x| need_rename_cast(naming, x))
+            }
+            expr::Expr::ScalarFunction(function)
+                if function
+                    .func
+                    .inner()
+                    .downcast_ref::<ConvertTz>()
+                    .is_some_and(|tz| tz.mode() != ConvertTzMode::Function) =>
+            {
+                function
+                    .args
+                    .get(2)
                     .is_none_or(|x| need_rename_cast(naming, x))
             }
             expr::Expr::ScalarFunction(function)

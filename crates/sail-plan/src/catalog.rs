@@ -180,7 +180,7 @@ impl CatalogObjectDisplay for SparkCatalogObjectDisplay {
 
     fn table_column(status: TableColumnStatus) -> Self::TableColumn {
         let data_type = SparkPlanFormatter
-            .data_type_to_simple_string(&status.data_type)
+            .field_to_simple_string(&status.field())
             .unwrap_or("invalid".to_string());
         Self::TableColumn {
             name: status.name,

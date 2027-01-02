@@ -17,6 +17,7 @@ use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_spark::function::datetime::make_dt_interval::SparkMakeDtInterval;
 use datafusion_spark::function::datetime::make_interval::SparkMakeInterval;
 use sail_common::utils::datetime::{MICROS_PER_DAY, is_fixed_zero_offset_timezone};
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::is_variant_storage_field;
@@ -67,7 +68,14 @@ fn integer_part(expr: Expr, part: &str) -> Expr {
 /// functions such as date_trunc and months_between read them in the session time zone.
 fn session_timestamp(value: Expr, context: &FunctionContextInput) -> PlanResult<Expr> {
     let zone = &context.plan_config.session_timezone;
-    match value.get_type(context.schema)? {
+    let raw_type = value.get_type(context.schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let value = if &raw_type != leaf {
+        cast(value, leaf.clone())
+    } else {
+        value
+    };
+    match leaf {
         DataType::Timestamp(_, Some(_)) => Ok(value),
         DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => {
             Ok(cast_timestamp_ntz_to_ltz(value, zone, false))
@@ -91,7 +99,14 @@ fn session_timestamp(value: Expr, context: &FunctionContextInput) -> PlanResult<
 /// A string implicitly cast to DATE contributes its written calendar date, even when its
 /// optional time and offset would place the instant on a different day.
 fn calendar_date_argument(value: Expr, context: &FunctionContextInput) -> PlanResult<Expr> {
-    if value.get_type(context.schema)?.is_string() {
+    let raw_type = value.get_type(context.schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let value = if &raw_type != leaf {
+        cast(value, leaf.clone())
+    } else {
+        value
+    };
+    if leaf.is_string() {
         Ok(ScalarUDF::from(Date::new(!context.plan_config.ansi_mode)).call(vec![value]))
     } else {
         Ok(value)
@@ -110,11 +125,18 @@ fn date_part_argument(
     part: Option<&str>,
     context: &FunctionContextInput,
 ) -> PlanResult<Expr> {
+    let raw_type = value.get_type(context.schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let value = if &raw_type != leaf {
+        cast(value, leaf.clone())
+    } else {
+        value
+    };
     // Epoch counts elapsed seconds, independent of the session's wall clock.
     if part.is_some_and(|p| p.trim_matches(['\'', '"']).eq_ignore_ascii_case("epoch")) {
         return Ok(value);
     }
-    let value = if value.get_type(context.schema)?.is_string()
+    let value = if leaf.is_string()
         && part.is_some_and(|p| {
             matches!(
                 p.parse::<DatePartUnit>(),
@@ -132,7 +154,7 @@ fn date_part_argument(
     // Arrow cannot label offsets with seconds. Extract their fields from the local wall clock.
     if needs_wall_clock(context)
         && matches!(
-            value.get_type(context.schema)?,
+            unwrap_dictionary_and_ree(&value.get_type(context.schema)?),
             DataType::Timestamp(_, Some(_))
         )
     {
@@ -194,34 +216,27 @@ fn trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
 
 fn date_trunc(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (part, timestamp) = input.arguments.two()?;
+    let context = &input.function_context;
     // Spark truncates TIMESTAMP in the session time zone, whatever zone labels the values.
     let timestamp = with_session_timezone_label(
-        session_timestamp(timestamp, &input.function_context)?,
-        input.function_context.schema,
-        &input.function_context.plan_config.session_timezone_label(),
+        session_timestamp(timestamp, context)?,
+        context.schema,
+        &context.plan_config.session_timezone_label(),
     )?;
-    let context = &input.function_context;
-    let timestamp = if needs_wall_clock(context) {
-        cast_timestamp_ltz_to_ntz(timestamp, &context.plan_config.session_timezone, false)
-    } else {
-        timestamp
-    };
-    let truncated =
-        ScalarUDF::from(DateTrunc::new()).call(vec![trunc_part_conversion(part), timestamp]);
-    let truncated = match truncated.get_type(input.function_context.schema)? {
-        DataType::Timestamp(TimeUnit::Microsecond, _) => truncated,
-        DataType::Timestamp(_, tz) => {
-            cast(truncated, DataType::Timestamp(TimeUnit::Microsecond, tz))
-        }
+    let truncated = ScalarUDF::from(
+        DateTrunc::new().with_timezone(Some(Arc::clone(&context.plan_config.session_timezone))),
+    )
+    .call(vec![trunc_part_conversion(part), timestamp]);
+    match truncated.get_type(context.schema)? {
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(truncated),
+        DataType::Timestamp(_, tz) => Ok(cast(
+            truncated,
+            DataType::Timestamp(TimeUnit::Microsecond, tz),
+        )),
         other => Err(PlanError::InternalError(format!(
             "date_trunc expected a timestamp result, got {other:?}"
-        )))?,
-    };
-    Ok(if needs_wall_clock(context) {
-        cast_timestamp_ntz_to_ltz(truncated, &context.plan_config.session_timezone, false)
-    } else {
-        truncated
-    })
+        ))),
+    }
 }
 
 fn interval_arithmetic(input: ScalarFunctionInput, unit: &str, op: Operator) -> PlanResult<Expr> {
@@ -361,20 +376,27 @@ fn timestampadd_with_name(input: ScalarFunctionInput, function_name: &str) -> Pl
     if let DataType::Timestamp(_, None) = timestamp.get_type(input.function_context.schema)? {
         return Ok(timestamp + interval);
     }
-    let timezone = input.function_context.plan_config.session_timezone_label();
+    let session_timezone = &input.function_context.plan_config.session_timezone;
+    let label = input.function_context.plan_config.session_timezone_label();
     let timestamp = cast(
-        timestamp,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&timezone))),
+        session_timestamp(timestamp, &input.function_context)?,
+        DataType::Timestamp(TimeUnit::Microsecond, Some(label)),
     );
     // Spark adds days, weeks, months, quarters and years to the wall-clock time in the session
     // time zone, and shorter units to the instant (`DateTimeUtils.timestampAdd`).
-    let calendar_unit = matches!(
-        unit.trim().to_uppercase().as_str(),
-        "DAY" | "DAYOFYEAR" | "WEEK" | "MONTH" | "QUARTER" | "YEAR"
-    );
-    if calendar_unit && !has_constant_offset(&timezone) {
+    let normalized_unit = unit.trim().to_uppercase();
+    let day_unit = matches!(normalized_unit.as_str(), "DAY" | "DAYOFYEAR" | "WEEK");
+    let month_unit = matches!(normalized_unit.as_str(), "MONTH" | "QUARTER" | "YEAR");
+    if (day_unit && !has_constant_offset(session_timezone))
+        || (month_unit
+            && (!has_constant_offset(session_timezone)
+                || needs_wall_clock(&input.function_context)))
+    {
         return Ok(add_interval_in_session_timezone(
-            timestamp, interval, false, &timezone,
+            timestamp,
+            interval,
+            false,
+            session_timezone,
         ));
     }
     Ok(timestamp + interval)
@@ -915,11 +937,12 @@ fn timestamp_with_try(
     if input.arguments.len() == 1 {
         let expr = input.arguments.one()?;
         let expr_type = expr.get_type(input.function_context.schema)?;
-        if expr_type.is_string() || (!timestamp_ntz && expr_type.is_numeric()) {
+        let leaf_type = unwrap_dictionary_and_ree(&expr_type);
+        if leaf_type.is_string() || (!timestamp_ntz && leaf_type.is_numeric()) {
             let udf = ScalarUDF::from(Timestamp::try_new(timezone, ansi_mode, is_try)?);
             Ok(udf.call(vec![expr]))
         } else {
-            match (&expr_type, &data_type) {
+            match (leaf_type, &data_type) {
                 (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None)) => {
                     return Ok(cast_timestamp_ltz_to_ntz(
                         expr,
@@ -928,7 +951,7 @@ fn timestamp_with_try(
                     ));
                 }
                 (
-                    DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64,
+                    DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
                     DataType::Timestamp(_, Some(_)),
                 ) => {
                     return Ok(cast_timestamp_ntz_to_ltz(
@@ -949,8 +972,9 @@ fn timestamp_with_try(
         let value = &input.arguments[0];
         let schema = input.function_context.schema;
         let value_type = value.get_type(schema)?;
+        let value_leaf = unwrap_dictionary_and_ree(&value_type);
         if matches!(
-            value_type,
+            value_leaf,
             DataType::Timestamp(_, _) | DataType::Date32 | DataType::Date64
         ) {
             // Spark's GetTimestamp takes the stored microseconds for either timestamp type and
@@ -959,7 +983,7 @@ fn timestamp_with_try(
                 coerce_datetime_format("to_timestamp", input.arguments[1].clone(), schema)?;
             let nullable =
                 is_try || !ansi_mode || value.nullable(schema)? || format.nullable(schema)?;
-            let value = match value_type {
+            let value = match value_leaf {
                 DataType::Timestamp(_, _) => value.clone(),
                 _ => cast_timestamp_ntz_to_ltz(
                     value.clone(),
@@ -1006,21 +1030,30 @@ fn from_unixtime(input: ScalarFunctionInput) -> PlanResult<Expr> {
     }?;
 
     let timezone = input.function_context.plan_config.session_timezone.clone();
-    let expr = cast(
-        expr,
-        DataType::Timestamp(TimeUnit::Second, Some(timezone.clone())),
-    );
+    let label = input.function_context.plan_config.session_timezone_label();
+    let expr = cast(expr, DataType::Timestamp(TimeUnit::Second, Some(label)));
     Ok(ScalarUDF::from(DateFormat::new_nullable(timezone)).call(vec![expr, format]))
 }
 
 fn unix_time_unit(input: ScalarFunctionInput, time_unit: TimeUnit) -> PlanResult<Expr> {
     let arg = input.arguments.one()?;
+    let arg_type = arg.get_type(input.function_context.schema)?;
+    let arg = if unwrap_dictionary_and_ree(&arg_type).is_string() {
+        ScalarUDF::from(Timestamp::try_new(
+            Some(input.function_context.plan_config.session_timezone.clone()),
+            input.function_context.plan_config.ansi_mode,
+            false,
+        )?)
+        .call(vec![arg])
+    } else {
+        arg
+    };
     Ok(cast(
         cast(
             arg,
             DataType::Timestamp(
                 time_unit,
-                Some(input.function_context.plan_config.session_timezone.clone()),
+                Some(input.function_context.plan_config.session_timezone_label()),
             ),
         ),
         DataType::Int64,
@@ -1055,8 +1088,26 @@ fn current_timestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr
     Ok(ScalarUDF::from(TimestampNow::new(timezone, TimeUnit::Microsecond)).call(vec![]))
 }
 
+fn current_date_in_session_timezone(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    if !input.arguments.is_empty() {
+        return Err(PlanError::invalid("current_date takes 0 arguments"));
+    }
+    if needs_wall_clock(&input.function_context) {
+        return Ok(cast(
+            current_timestamp_microseconds(input)?,
+            DataType::Date32,
+        ));
+    }
+    Ok(expr_fn::current_date())
+}
+
 fn current_localtimestamp_microseconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let timezone = Arc::clone(&input.function_context.plan_config.session_timezone);
+    let wall_clock = needs_wall_clock(&input.function_context);
     let expr = current_timestamp_microseconds(input)?;
+    if wall_clock {
+        return Ok(cast_timestamp_ltz_to_ntz(expr, &timezone, false));
+    }
     Ok(expr_fn::to_local_time(vec![expr]))
 }
 
@@ -1088,8 +1139,10 @@ fn convert_tz(
 //  it to Utf8 (for example, ARRAY). Spark's VariantType remains a supported atomic type.
 fn validate_convert_timezone_zone(expr: &Expr, schema: &DFSchemaRef) -> PlanResult<()> {
     let field = expr.to_field(schema)?.1;
-    if !can_cast_types(field.data_type(), &DataType::Utf8)
-        && !is_variant_storage_field(field.as_ref())
+    if !can_cast_types(
+        unwrap_dictionary_and_ree(field.data_type()),
+        &DataType::Utf8,
+    ) && !is_variant_storage_field(field.as_ref())
     {
         return Err(PlanError::invalid(format!(
             "convert_timezone time zone arguments must be castable to string, got {}",
@@ -1106,12 +1159,14 @@ fn ntz_timestamp_and_unit(
     schema: &DFSchemaRef,
     ansi_mode: bool,
 ) -> PlanResult<(Expr, TimeUnit)> {
-    match ts.get_type(schema)? {
+    let raw_type = ts.get_type(schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    match leaf {
         DataType::Timestamp(_, Some(_)) => Ok((
             cast_timestamp_ltz_to_ntz(ts, timezone, false),
             TimeUnit::Microsecond,
         )),
-        DataType::Timestamp(unit, None) => Ok((ts, unit)),
+        DataType::Timestamp(unit, None) => Ok((ts, *unit)),
         DataType::Null => {
             let unit = TimeUnit::Microsecond;
             Ok((cast(ts, DataType::Timestamp(unit, None)), unit))
@@ -1125,8 +1180,8 @@ fn ntz_timestamp_and_unit(
             let ts = ScalarUDF::from(Timestamp::try_new(None, ansi_mode, false)?).call(vec![ts]);
             Ok((ts, unit))
         }
-        x => Err(PlanError::invalid(format!(
-            "invalid NTZ timestamp type: {x:?}"
+        _ => Err(PlanError::invalid(format!(
+            "invalid NTZ timestamp type: {raw_type:?}"
         ))),
     }
 }
@@ -1182,17 +1237,20 @@ fn utc_ntz_timestamp_and_unit(
     ts: Expr,
     schema: &DFSchemaRef,
     session_tz: &Arc<str>,
+    session_label: &Arc<str>,
     ansi_mode: bool,
 ) -> PlanResult<(Expr, TimeUnit)> {
-    let (ts, unit) = match ts.get_type(schema)? {
-        DataType::Timestamp(unit, Some(_)) => (ts, unit),
+    let raw_type = ts.get_type(schema)?;
+    let leaf = unwrap_dictionary_and_ree(&raw_type);
+    let (ts, unit) = match leaf {
+        DataType::Timestamp(unit, Some(_)) => (ts, *unit),
         DataType::Timestamp(unit, None) => {
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
-            (ts, unit)
+            let ts = cast(ts, DataType::Timestamp(*unit, Some(session_label.clone())));
+            (ts, *unit)
         }
         DataType::Date32 | DataType::Date64 => {
             let unit = TimeUnit::Microsecond;
-            let ts = cast(ts, DataType::Timestamp(unit, Some(session_tz.clone())));
+            let ts = cast(ts, DataType::Timestamp(unit, Some(session_label.clone())));
             (ts, unit)
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
@@ -1205,9 +1263,9 @@ fn utc_ntz_timestamp_and_unit(
             .call(vec![ts]);
             (ts, unit)
         }
-        x => {
+        _ => {
             return Err(PlanError::invalid(format!(
-                "invalid UTC NTZ timestamp type: {x:?}"
+                "invalid UTC NTZ timestamp type: {raw_type:?}"
             )));
         }
     };
@@ -1220,11 +1278,13 @@ fn utc_ntz_timestamp_and_unit(
 //  and a dynamic zone is skipped for a NULL timestamp.
 fn from_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let session_tz = input.function_context.plan_config.session_timezone.clone();
+    let session_label = input.function_context.plan_config.session_timezone_label();
     let (ts, to_tz) = input.arguments.two()?;
     let (ts, unit) = utc_ntz_timestamp_and_unit(
         ts,
         input.function_context.schema,
         &session_tz,
+        &session_label,
         input.function_context.plan_config.ansi_mode,
     )?;
     let ts = convert_tz(lit("UTC"), to_tz, ts, false, false)?;
@@ -1234,16 +1294,18 @@ fn from_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
         cast(ts, DataType::Int64),
         DataType::Timestamp(unit, Some(Arc::from("UTC"))),
     );
-    Ok(cast(ts, DataType::Timestamp(unit, Some(session_tz))))
+    Ok(cast(ts, DataType::Timestamp(unit, Some(session_label))))
 }
 
 fn to_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let session_tz = input.function_context.plan_config.session_timezone.clone();
+    let session_label = input.function_context.plan_config.session_timezone_label();
     let (ts, from_tz) = input.arguments.two()?;
     let (ts, unit) = utc_ntz_timestamp_and_unit(
         ts,
         input.function_context.schema,
         &session_tz,
+        &session_label,
         input.function_context.plan_config.ansi_mode,
     )?;
     let ts = convert_tz(from_tz, lit("UTC"), ts, false, false)?;
@@ -1253,7 +1315,7 @@ fn to_utc_timestamp(input: ScalarFunctionInput) -> PlanResult<Expr> {
         cast(ts, DataType::Int64),
         DataType::Timestamp(unit, Some(Arc::from("UTC"))),
     );
-    Ok(cast(ts, DataType::Timestamp(unit, Some(session_tz))))
+    Ok(cast(ts, DataType::Timestamp(unit, Some(session_label))))
 }
 
 fn make_timestamp_ltz(args: Vec<Expr>, session_tz: &Arc<str>, is_try: bool) -> PlanResult<Expr> {
@@ -1261,9 +1323,9 @@ fn make_timestamp_ltz(args: Vec<Expr>, session_tz: &Arc<str>, is_try: bool) -> P
         ScalarUDF::from(MakeTimestampNtz::new(is_try)).call(args)
     } else if args.len() == 3 || args.len() == 7 {
         let mut args = args;
-        let Some(from_tz) = args.pop() else {
-            unreachable!()
-        };
+        let from_tz = args
+            .pop()
+            .ok_or_else(|| PlanError::internal("make_timestamp_ltz missing timezone argument"))?;
         let ntz_ts = ScalarUDF::from(MakeTimestampNtz::new(is_try)).call(args);
         convert_tz(from_tz, lit(session_tz.to_string()), ntz_ts, true, false)?
     } else {
@@ -1273,9 +1335,12 @@ fn make_timestamp_ltz(args: Vec<Expr>, session_tz: &Arc<str>, is_try: bool) -> P
             args
         )));
     };
+    let session_label = Arc::from(
+        sail_common_datafusion::utils::datetime::arrow_timezone_label(session_tz).as_ref(),
+    );
     Ok(cast(
         ntz_ts,
-        DataType::Timestamp(TimeUnit::Microsecond, Some(session_tz.clone())),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(session_label)),
     ))
 }
 
@@ -1540,12 +1605,23 @@ fn window(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let args = input.arguments;
     let spec = parse_window_spec(&args)?;
     let session_tz = input.function_context.plan_config.session_timezone.clone();
+    let session_label = input.function_context.plan_config.session_timezone_label();
     let time = args
         .into_iter()
         .next()
         .ok_or_else(|| PlanError::internal("window missing time column"))?;
-    let field_type = window_field_type(&time.get_type(schema)?, &session_tz)?;
-    let time_ts = cast(time, field_type);
+    let time_type = time.get_type(schema)?;
+    let time_ts = if time_type.is_string() {
+        ScalarUDF::from(Timestamp::try_new(
+            Some(session_tz),
+            input.function_context.plan_config.ansi_mode,
+            false,
+        )?)
+        .call(vec![time])
+    } else {
+        let field_type = window_field_type(&time_type, &session_label)?;
+        cast(time, field_type)
+    };
     let buckets = ScalarUDF::from(WindowBuckets::new(
         spec.window_duration,
         spec.slide_duration,
@@ -1606,8 +1682,8 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             F::custom(|input| interval_arithmetic(input, "days", Operator::Plus)),
         ),
         ("convert_timezone", F::custom(convert_timezone)),
-        ("curdate", F::nullary(expr_fn::current_date)),
-        ("current_date", F::nullary(expr_fn::current_date)),
+        ("curdate", F::custom(current_date_in_session_timezone)),
+        ("current_date", F::custom(current_date_in_session_timezone)),
         ("current_time", F::nullary(expr_fn::current_time)),
         (
             "current_timestamp",

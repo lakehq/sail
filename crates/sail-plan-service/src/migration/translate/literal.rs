@@ -186,13 +186,13 @@ impl SpecTranslator<'_> {
                 },
                 milliseconds.map(Value::Time32),
             ),
-            spec::Literal::Time64Microsecond { microseconds } => (
+            spec::Literal::Time64Microsecond { microseconds, .. } => (
                 DataType::Time64 {
                     unit: TimeUnit::Microsecond,
                 },
                 microseconds.map(Value::Time64),
             ),
-            spec::Literal::Time64Nanosecond { nanoseconds } => (
+            spec::Literal::Time64Nanosecond { nanoseconds, .. } => (
                 DataType::Time64 {
                     unit: TimeUnit::Nanosecond,
                 },

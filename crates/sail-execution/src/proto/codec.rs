@@ -224,6 +224,7 @@ use sail_function::scalar::datetime::time_diff::TimeDiff;
 use sail_function::scalar::datetime::time_trunc::TimeTrunc;
 use sail_function::scalar::datetime::timestamp::Timestamp;
 use sail_function::scalar::datetime::timestamp_add_interval::TimestampAddInterval;
+use sail_function::scalar::datetime::timestamp_cast::TimestampToTime;
 use sail_function::scalar::datetime::timestamp_now::TimestampNow;
 use sail_function::scalar::datetime::unix_timestamp::UnixTimestamp;
 use sail_function::scalar::datetime::window_buckets::WindowBuckets;
@@ -239,6 +240,7 @@ use sail_function::scalar::json::{
 use sail_function::scalar::map::canonicalize_map::CanonicalizeMap;
 use sail_function::scalar::map::map_entries::MapEntries;
 use sail_function::scalar::map::map_from;
+use sail_function::scalar::map::map_keys::MapKeys;
 use sail_function::scalar::map::str_to_map::StrToMap;
 use sail_function::scalar::math::abs::Abs;
 use sail_function::scalar::math::bin::Bin;
@@ -246,6 +248,7 @@ use sail_function::scalar::math::bround::BRound;
 use sail_function::scalar::math::ceil_floor::{Ceil, Floor};
 use sail_function::scalar::math::conv::Conv;
 use sail_function::scalar::math::div::Div;
+use sail_function::scalar::math::greatest_least::{Greatest, Least};
 use sail_function::scalar::math::negative::Negative;
 use sail_function::scalar::math::pmod::Pmod;
 use sail_function::scalar::math::rand_poisson::RandPoisson;
@@ -4968,8 +4971,20 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 timezone,
                 is_try,
                 ansi_mode,
+                time_unit,
             }) => {
-                let udf = Timestamp::try_new(timezone.map(Arc::from), ansi_mode, is_try)?;
+                let time_unit: TimeUnit = match time_unit {
+                    Some(unit) => gen_datafusion_common::TimeUnit::from_str_name(unit.as_str())
+                        .ok_or_else(|| plan_datafusion_err!("invalid time unit: {unit}"))?
+                        .into(),
+                    None => TimeUnit::Microsecond,
+                };
+                let udf = Timestamp::try_new(timezone.map(Arc::from), ansi_mode, is_try)?
+                    .with_time_unit(time_unit);
+                return Ok(Arc::new(ScalarUDF::from(udf)));
+            }
+            UdfKind::SparkDateTrunc(r#gen::SparkDateTruncUdf { timezone }) => {
+                let udf = DateTrunc::new().with_timezone(timezone.map(Arc::from));
                 return Ok(Arc::new(ScalarUDF::from(udf)));
             }
             UdfKind::SparkDate(r#gen::SparkDateUdf { is_try }) => {
@@ -5050,7 +5065,12 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 null_short_circuit,
                 mode,
                 output_timezone,
+                target_field,
             }) => {
+                let target_field = target_field
+                    .as_deref()
+                    .map(try_decode_field_ref)
+                    .transpose()?;
                 let func = match r#gen::ConvertTzMode::try_from(mode)
                     .map_err(|_| plan_datafusion_err!("invalid convert_tz mode: {mode}"))?
                 {
@@ -5058,7 +5078,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     r#gen::ConvertTzMode::Cast => ConvertTz::cast(false),
                     r#gen::ConvertTzMode::TryCast => ConvertTz::cast(true),
                 }
-                .with_output_timezone(output_timezone.map(Arc::from));
+                .with_output_timezone(output_timezone.map(Arc::from))
+                .with_target_field(target_field);
                 let func = if null_short_circuit {
                     func.with_null_short_circuit()
                 } else {
@@ -5077,9 +5098,29 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                     ),
                 )));
             }
-            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type }) => {
+            UdfKind::TimeTruncate(r#gen::TimeTruncateUdf { target }) => {
+                return Ok(Arc::new(ScalarUDF::from(
+                    sail_common_datafusion::time_truncate::TimeTruncate::new(try_decode_field_ref(
+                        &target,
+                    )?),
+                )));
+            }
+            UdfKind::StringToTimeCast(r#gen::StringToTimeCastUdf { target, safe }) => {
+                return Ok(Arc::new(ScalarUDF::from(
+                    sail_common_datafusion::string_to_time::StringToTimeCast::new(
+                        try_decode_field_ref(&target)?,
+                        safe,
+                    ),
+                )));
+            }
+            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf {
+                target_type,
+                target_metadata,
+            }) => {
                 let target_type = self.try_decode_data_type(&target_type)?;
-                return Ok(Arc::new(ScalarUDF::from(StructRename::new(target_type))));
+                return Ok(Arc::new(ScalarUDF::from(
+                    StructRename::new(target_type).with_target_metadata(target_metadata),
+                )));
             }
         };
         match name {
@@ -5121,8 +5162,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "rtrim" => Ok(Arc::new(ScalarUDF::from(RtrimFunc::new()))),
             "replace" => Ok(Arc::new(ScalarUDF::from(ReplaceFunc::new()))),
             "format_string" => Ok(Arc::new(ScalarUDF::from(FormatStringFunc::new()))),
-            "greatest" => Ok(Arc::new(ScalarUDF::from(GreatestFunc::new()))),
-            "least" => Ok(Arc::new(ScalarUDF::from(LeastFunc::new()))),
+            "greatest" => Ok(Arc::new(ScalarUDF::from(Greatest::new()))),
+            "least" => Ok(Arc::new(ScalarUDF::from(Least::new()))),
             "length" => Ok(Arc::new(ScalarUDF::from(SparkLengthFunc::new()))),
             "levenshtein" => Ok(Arc::new(ScalarUDF::from(Levenshtein::new()))),
             "make_valid_utf8" => Ok(Arc::new(ScalarUDF::from(MakeValidUtf8::new()))),
@@ -5133,6 +5174,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             "spark_octet_length" => Ok(Arc::new(ScalarUDF::from(OctetLength::new()))),
             "canonicalize_map" => Ok(Arc::new(ScalarUDF::from(CanonicalizeMap::new()))),
             "map_entries" => Ok(Arc::new(ScalarUDF::from(MapEntries::new()))),
+            "spark_map_keys" => Ok(Arc::new(ScalarUDF::from(MapKeys::new()))),
             "map_from_arrays" => Ok(Arc::new(ScalarUDF::from(MapFromArrays::new()))),
             "map_from_entries" => Ok(Arc::new(ScalarUDF::from(MapFromEntries::new()))),
             "multi_expr" => Ok(Arc::new(ScalarUDF::from(MultiExpr::new()))),
@@ -5140,6 +5182,21 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 let function = MixedNumeric::from_name(name).ok_or_else(|| {
                     datafusion::common::internal_datafusion_err!(
                         "invalid mixed numeric function {name}"
+                    )
+                })?;
+                Ok(Arc::new(ScalarUDF::from(function)))
+            }
+            "spark_timestamp_to_time32_s"
+            | "spark_try_timestamp_to_time32_s"
+            | "spark_timestamp_to_time32_ms"
+            | "spark_try_timestamp_to_time32_ms"
+            | "spark_timestamp_to_time64_us"
+            | "spark_try_timestamp_to_time64_us"
+            | "spark_timestamp_to_time64_ns"
+            | "spark_try_timestamp_to_time64_ns" => {
+                let function = TimestampToTime::from_name(name).ok_or_else(|| {
+                    datafusion::common::internal_datafusion_err!(
+                        "invalid timestamp_to_time function {name}"
                     )
                 })?;
                 Ok(Arc::new(ScalarUDF::from(function)))
@@ -5370,6 +5427,8 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<MixedNumeric>()
             || node_inner.is::<CorrelationCast>()
             || node_inner.is::<FormatStringFunc>()
+            || node_inner.is::<Greatest>()
+            || node_inner.is::<Least>()
             || node_inner.is::<GreatestFunc>()
             || node_inner.is::<LeastFunc>()
             || node_inner.is::<FormatNumber>()
@@ -5390,11 +5449,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<OctetLength>()
             || node_inner.is::<CanonicalizeMap>()
             || node_inner.is::<MapEntries>()
+            || node_inner.is::<MapKeys>()
             || node_inner.is::<MapFromArrays>()
             || node_inner.is::<MapFromEntries>()
             || node_inner.is::<MultiExpr>()
             || node_inner.is::<NegateDuration>()
             || node_inner.is::<TimestampAddInterval>()
+            || node_inner.is::<TimestampToTime>()
             || node_inner.is::<OverlayFunc>()
             || node_inner.is::<RepeatFunc>()
             || node_inner.is::<ParseUrl>()
@@ -5418,7 +5479,6 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             || node_inner.is::<SparkCrc32>()
             || node_inner.is::<DatePart>()
             || node_inner.is::<IntegerDatePart>()
-            || node_inner.is::<DateTrunc>()
             || node_inner.is::<DayTimeIntervalToCalendarInterval>()
             || node_inner.is::<Decode>()
             || node_inner.is::<SparkElt>()
@@ -5665,10 +5725,17 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
             let timezone = func.timezone().map(|x| x.to_string());
             let is_try = func.is_try();
             let ansi_mode = func.ansi_mode();
+            let time_unit: gen_datafusion_common::TimeUnit = (&func.time_unit()).into();
+            let time_unit = Some(time_unit.as_str_name().to_string());
             UdfKind::SparkTimestamp(r#gen::SparkTimestampUdf {
                 timezone,
                 is_try,
                 ansi_mode,
+                time_unit,
+            })
+        } else if let Some(func) = node.inner().downcast_ref::<DateTrunc>() {
+            UdfKind::SparkDateTrunc(r#gen::SparkDateTruncUdf {
+                timezone: func.timezone().map(str::to_owned),
             })
         } else if let Some(func) = node.inner().downcast_ref::<Date>() {
             let is_try = func.is_try();
@@ -5745,11 +5812,13 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 ConvertTzMode::Cast => r#gen::ConvertTzMode::Cast,
                 ConvertTzMode::TryCast => r#gen::ConvertTzMode::TryCast,
             } as i32;
+            let target_field = func.target_field().map(try_encode_field_ref).transpose()?;
             UdfKind::ConvertTz(r#gen::ConvertTzUdf {
                 classic,
                 null_short_circuit,
                 mode,
                 output_timezone: func.output_timezone().map(|timezone| timezone.to_string()),
+                target_field,
             })
         } else if let Some(func) = node
             .inner()
@@ -5759,9 +5828,32 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 target: try_encode_field_ref(func.target())?,
                 safe: func.safe(),
             })
+        } else if let Some(func) = node
+            .inner()
+            .downcast_ref::<sail_common_datafusion::time_truncate::TimeTruncate>()
+        {
+            UdfKind::TimeTruncate(r#gen::TimeTruncateUdf {
+                target: try_encode_field_ref(func.target())?,
+            })
+        } else if let Some(func) =
+            node.inner()
+                .downcast_ref::<sail_common_datafusion::string_to_time::StringToTimeCast>()
+        {
+            UdfKind::StringToTimeCast(r#gen::StringToTimeCastUdf {
+                target: try_encode_field_ref(func.target())?,
+                safe: func.safe(),
+            })
         } else if let Some(func) = node.inner().downcast_ref::<StructRename>() {
             let target_type = self.try_encode_data_type(func.target_type())?;
-            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf { target_type })
+            let target_metadata = func
+                .target_metadata()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            UdfKind::SparkStructRename(r#gen::SparkStructRenameUdf {
+                target_type,
+                target_metadata,
+            })
         } else {
             return Ok(());
         };
@@ -7155,8 +7247,7 @@ impl RemoteExecutionCodec {
                 kind,
                 name,
                 payload,
-                input_names,
-                input_types,
+                input_fields,
                 passthrough_columns,
                 function_return_type,
                 function_output_names,
@@ -7164,9 +7255,9 @@ impl RemoteExecutionCodec {
                 config,
             }) => {
                 let kind = self.try_decode_pyspark_udtf_kind(*kind)?;
-                let input_types = input_types
+                let input_fields = input_fields
                     .iter()
-                    .map(|x| self.try_decode_data_type(x))
+                    .map(|x| try_decode_field_ref(x))
                     .collect::<Result<Vec<_>>>()?;
                 let function_return_type = self.try_decode_data_type(function_return_type)?;
                 let function_output_names = if function_output_names.is_empty() {
@@ -7182,8 +7273,7 @@ impl RemoteExecutionCodec {
                     kind,
                     name.clone(),
                     payload.clone(),
-                    input_names.clone(),
-                    input_types,
+                    input_fields,
                     *passthrough_columns as usize,
                     function_return_type,
                     function_output_names,
@@ -7218,10 +7308,10 @@ impl RemoteExecutionCodec {
             })
         } else if let Some(func) = udf.downcast_ref::<PySparkUDTF>() {
             let kind = self.try_encode_pyspark_udtf_kind(func.kind())?;
-            let input_types = func
-                .input_types()
+            let input_fields = func
+                .input_fields()
                 .iter()
-                .map(|x| self.try_encode_data_type(x))
+                .map(try_encode_field_ref)
                 .collect::<Result<Vec<_>>>()?;
             let function_return_type = self.try_encode_data_type(func.function_return_type())?;
             let function_output_names = func
@@ -7234,8 +7324,7 @@ impl RemoteExecutionCodec {
                 kind,
                 name: func.name().to_string(),
                 payload: func.payload().to_vec(),
-                input_names: func.input_names().to_vec(),
-                input_types,
+                input_fields,
                 passthrough_columns: func.passthrough_columns() as u64,
                 function_return_type,
                 function_output_names,
@@ -12220,6 +12309,7 @@ mod tests {
                     r#gen::SparkTransformKeysUdf {
                         last_value_wins: true,
                         preserve_duplicates: true,
+                        return_metadata: Default::default(),
                     },
                 ),
             ),
@@ -13968,7 +14058,27 @@ mod tests {
 
     #[test]
     fn test_round_trip_convert_tz_preserves_cast_mode() -> Result<()> {
-        let udf = ConvertTz::cast(true).with_output_timezone(Some("America/Los_Angeles".into()));
+        let target = Arc::new(
+            Field::new(
+                "cast",
+                DataType::Struct(
+                    vec![Arc::new(Field::new(
+                        "ts",
+                        DataType::Timestamp(
+                            TimeUnit::Nanosecond,
+                            Some("America/Los_Angeles".into()),
+                        ),
+                        true,
+                    ))]
+                    .into(),
+                ),
+                true,
+            )
+            .with_metadata([("k".to_string(), "v".to_string())]),
+        );
+        let udf = ConvertTz::cast(true)
+            .with_output_timezone(Some("America/Los_Angeles".into()))
+            .with_target_field(Some(Arc::clone(&target)));
         let decoded = round_trip_udf(ScalarUDF::from(udf))?;
 
         let decoded = downcast_udf::<ConvertTz>(&decoded, "ConvertTz")?;
@@ -13977,6 +14087,7 @@ mod tests {
             decoded.output_timezone().map(|timezone| timezone.as_ref()),
             Some("America/Los_Angeles")
         );
+        assert_eq!(decoded.target_field(), Some(&target));
 
         Ok(())
     }

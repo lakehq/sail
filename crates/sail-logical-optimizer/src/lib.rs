@@ -8,6 +8,7 @@ use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownL
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
+mod common_subexpr_eliminate;
 mod correlated_limit;
 mod deduplicate;
 mod eliminate_sorts;
@@ -25,6 +26,7 @@ mod scalar_subquery_domain;
 mod scalar_subquery_keys;
 mod session_timestamp;
 mod simplify_expressions;
+mod string_to_time;
 mod subquery_aliases;
 pub mod type_coercion;
 
@@ -41,6 +43,7 @@ use resolve_lambda_variables::ResolveLambdaVariables;
 use rewrite_binary_grouping::RewriteBinaryGrouping;
 use scalar_iterator_udf::ExtractScalarIteratorUDF;
 use scalar_subquery_keys::{NormalizePredicateSubqueryKeys, NormalizeScalarSubqueryKeys};
+pub use simplify_expressions::SimplifyExpressions;
 
 use crate::type_coercion::TypeCoercion;
 
@@ -81,6 +84,12 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         if rule.name() == simplify_expressions::SimplifyExpressions::default().name() {
             custom.push(Arc::new(
                 simplify_expressions::SimplifyExpressions::default(),
+            ));
+            continue;
+        }
+        if rule.name() == common_subexpr_eliminate::CommonSubexprEliminate::new().name() {
+            custom.push(Arc::new(
+                common_subexpr_eliminate::CommonSubexprEliminate::new(),
             ));
             continue;
         }

@@ -12,6 +12,11 @@ use crate::error::{CommonError, CommonResult};
 /// (e.g. extension type keys).
 pub const SPARK_METADATA_JSON_KEY: &str = "SPARK::metadata::json";
 
+/// Spark fractional-second precision metadata key for `TIME(p)` fields in Arrow schemas.
+///
+/// Reference: `org.apache.spark.sql.util.ArrowUtils.timePrecisionKey`
+pub const SPARK_TIME_PRECISION_METADATA_KEY: &str = "SPARK::time::precision";
+
 /// Sail metadata key for Spark UDT information stored in Arrow field metadata.
 ///
 /// This is internal to Sail and should not be exposed as Spark column metadata.

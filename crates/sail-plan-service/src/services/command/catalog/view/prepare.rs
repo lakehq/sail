@@ -46,6 +46,11 @@ pub(crate) fn prepare_create_view(
             .zip(arrow_schema.fields().iter())
             .map(|(col, field)| {
                 Ok(CreateViewColumnOptions {
+                    metadata: field
+                        .metadata()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
                     name: symbol_string(graph, col.name)?,
                     data_type: field.data_type().clone(),
                     nullable: field.is_nullable(),
@@ -58,6 +63,11 @@ pub(crate) fn prepare_create_view(
             .fields()
             .iter()
             .map(|field| CreateViewColumnOptions {
+                metadata: field
+                    .metadata()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
                 name: field.name().clone(),
                 data_type: field.data_type().clone(),
                 nullable: field.is_nullable(),

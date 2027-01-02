@@ -53,7 +53,7 @@ pub fn expr_contains_python_udf(body: &Expr) -> Result<bool> {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::DataType;
+    use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::functions::math::abs;
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::functions_window::row_number::row_number_udwf;
@@ -107,7 +107,7 @@ mod tests {
                 "3.11".to_string(),
                 kind,
                 vec![],
-                Some(DataType::Int64),
+                Some(Arc::new(Field::new("", DataType::Int64, true))),
                 true,
             )));
         }

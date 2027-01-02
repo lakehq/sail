@@ -214,6 +214,7 @@ pub(in crate::services::source) async fn resolve_inline_udtf_extension(
     let mut physical_args = Vec::with_capacity(arg_count);
     let mut input_names = Vec::with_capacity(arg_count);
     let mut input_types = Vec::with_capacity(arg_count);
+    let mut input_fields = Vec::with_capacity(arg_count);
     let mut arg_literals: Vec<Option<ScalarValue>> = Vec::with_capacity(arg_count);
     if let Some(arg_frag) = &udtf.arguments
         && !arg_frag.roots.is_empty()
@@ -285,13 +286,15 @@ pub(in crate::services::source) async fn resolve_inline_udtf_extension(
                 arg_op.kernels.as_ref(),
                 &arg_op.registry,
             )?;
-            let dt = phys
-                .data_type(empty_schema.as_ref())
+            let field = phys
+                .return_field(empty_schema.as_ref())
                 .map_err(PlanBackendError::from)?;
+            let dt = field.data_type().clone();
             let name = alias
                 .and_then(|sym| graph.symbols().get(sym))
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("arg_{idx}"));
+            let input_field = Arc::new(field.as_ref().clone().with_name(name.clone()));
             let lit = if needs_literal_probes {
                 match evaluate_constant_expression(
                     graph,
@@ -311,6 +314,7 @@ pub(in crate::services::source) async fn resolve_inline_udtf_extension(
             physical_args.push(phys);
             input_names.push(name);
             input_types.push(dt);
+            input_fields.push(input_field);
             arg_literals.push(lit);
         }
     }
@@ -324,7 +328,7 @@ pub(in crate::services::source) async fn resolve_inline_udtf_extension(
                 &udtf.python_version,
                 &udtf.command,
                 udtf.eval_type,
-                &input_types,
+                &input_fields,
                 &arg_literals,
                 &kwargs,
                 &argument_is_tables,
@@ -349,8 +353,7 @@ pub(in crate::services::source) async fn resolve_inline_udtf_extension(
         kind,
         get_udf_name(&udtf.function_name, &payload),
         payload,
-        input_names.clone(),
-        input_types,
+        input_fields,
         0,
         resolved_return_type,
         None,

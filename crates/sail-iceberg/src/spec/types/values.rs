@@ -251,6 +251,7 @@ fn sail_literal_from_str(
                 + time.nanosecond() as i64 / 1_000;
             Ok(sail_spec::Literal::Time64Microsecond {
                 microseconds: Some(microseconds),
+                precision: None,
             })
         }
         Type::Primitive(PrimitiveType::Timestamp) => {
@@ -412,7 +413,7 @@ impl Literal {
             }
             (
                 Type::Primitive(PrimitiveType::Time),
-                sail_spec::Literal::Time64Microsecond { microseconds },
+                sail_spec::Literal::Time64Microsecond { microseconds, .. },
             ) => microseconds.map(|v| Literal::Primitive(PrimitiveLiteral::Long(v))),
             (
                 Type::Primitive(PrimitiveType::Timestamp | PrimitiveType::Timestamptz),

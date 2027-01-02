@@ -36,6 +36,7 @@ use crate::parquet_schema::{
     parquet_integer_cast_wraps, parquet_temporal_storage_cast, parquet_unscaled_integer,
     validate_parquet_field,
 };
+use crate::time_truncate::{field_needs_time_truncation, truncate_array_time_to_field};
 use crate::variant::{is_binary_variant_field, is_variant_arrow_field, is_variant_storage_type};
 
 pub const FIELD_DEFAULT_METADATA_KEY: &str = "sail.schema_evolution.default";
@@ -531,7 +532,7 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
             {
                 Some(requested.clone())
             }
-            "array_struct_field" | "map_keys" | "map_values" | "map_extract" => {
+            "array_struct_field" | "map_keys" | "spark_map_keys" | "map_values" | "map_extract" => {
                 let item = match requested {
                     DataType::List(item)
                     | DataType::LargeList(item)
@@ -545,9 +546,9 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                         };
                         narrow_parquet_collection(field.data_type(), &[name], item.data_type())
                     }
-                    ("map_values" | "map_keys", []) => narrow_parquet_map(
+                    ("map_values" | "map_keys" | "spark_map_keys", []) => narrow_parquet_map(
                         field.data_type(),
-                        function.name() == "map_keys",
+                        matches!(function.name(), "map_keys" | "spark_map_keys"),
                         item.data_type(),
                     ),
                     ("map_extract", [key]) if key.is::<Literal>() => {
@@ -726,7 +727,10 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
                 physical = &clipped;
             }
         }
-        if requested == physical.data_type() && !field_needs_same_type_nullability_check(&target) {
+        if requested == physical.data_type()
+            && !field_needs_same_type_nullability_check(&target)
+            && !field_needs_time_truncation(Some(physical), &target)
+        {
             return Ok(Some(leaf));
         }
         Ok(Some(self.apply_type_cast(leaf, &target, physical)?.data))
@@ -900,7 +904,8 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         let needs_column_update =
             column.index() != physical_index || column.name() != physical_field.name();
         let needs_type_cast = logical_field.data_type() != physical_field.data_type()
-            || field_needs_same_type_nullability_check(logical_field);
+            || field_needs_same_type_nullability_check(logical_field)
+            || field_needs_time_truncation(Some(physical_field), logical_field);
 
         match (needs_column_update, needs_type_cast) {
             (false, false) => Ok(Transformed::no(expr)),
@@ -1139,6 +1144,7 @@ fn is_pure_name_structural_narrowing_inner(
             source.data_type() == target.data_type()
                 && !source.data_type().is_nested()
                 && !target.data_type().is_nested()
+                && !field_needs_time_truncation(Some(source), target)
         }
     }
 }
@@ -2607,17 +2613,7 @@ fn cast_array_with_schema_evolution_inner(
         );
     }
 
-    // 2. Variant storage
-    if is_variant_arrow_field(target_field) && is_variant_storage_type(source.data_type()) {
-        return cast_variant_array_with_schema_evolution(
-            source,
-            target_field,
-            parent_nulls,
-            cast_options,
-        );
-    }
-
-    // 3. Same DataType
+    // 2. Same DataType
     if source.data_type() == target_field.data_type() {
         if type_needs_same_type_nullability_check(target_field.data_type()) {
             validate_same_type_unchecked_nullability(
@@ -2627,7 +2623,17 @@ fn cast_array_with_schema_evolution_inner(
                 parent_nulls,
             )?;
         }
-        return Ok(Arc::clone(source));
+        return truncate_array_time_to_field(source, target_field);
+    }
+
+    // 3. Variant storage
+    if is_variant_arrow_field(target_field) && is_variant_storage_type(source.data_type()) {
+        return cast_variant_array_with_schema_evolution(
+            source,
+            target_field,
+            parent_nulls,
+            cast_options,
+        );
     }
 
     // 4. Target::RunEndEncoded (REE -> REE and Non-REE incl. Dict -> REE)
@@ -2872,11 +2878,10 @@ fn cast_array_with_schema_evolution_inner(
             matching,
             cast_mode,
         ),
-        _ => Ok(cast_with_options(
-            source,
-            target_field.data_type(),
-            cast_options,
-        )?),
+        _ => {
+            let casted = cast_with_options(source, target_field.data_type(), cast_options)?;
+            truncate_array_time_to_field(&casted, target_field)
+        }
     }
 }
 

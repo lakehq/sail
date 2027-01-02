@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::TableFunctionImpl;
 use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
@@ -31,6 +31,8 @@ pub struct PySparkUDTF {
     kind: PySparkUdtfKind,
     name: String,
     payload: Vec<u8>,
+    /// The fields of columns in the input batch, preserving full Arrow `Field` metadata.
+    input_fields: Vec<FieldRef>,
     /// The names of columns in the input batch.
     input_names: Vec<String>,
     /// The data types of columns in the input batch.
@@ -58,28 +60,28 @@ impl PySparkUDTF {
         kind: PySparkUdtfKind,
         name: String,
         payload: Vec<u8>,
-        input_names: Vec<String>,
-        input_types: Vec<DataType>,
+        input_fields: Vec<FieldRef>,
         passthrough_columns: usize,
         function_return_type: DataType,
         function_output_names: Option<Vec<String>>,
         deterministic: bool,
         config: Arc<PySparkUdfConfig>,
     ) -> Result<Self> {
-        if input_names.len() != input_types.len() {
-            return plan_err!(
-                "The number of input names ({}) does not match the number of input types ({}).",
-                input_names.len(),
-                input_types.len()
-            );
-        }
-        if input_names.len() < passthrough_columns {
+        let Some(passthrough_slice) = input_fields.get(..passthrough_columns) else {
             return plan_err!(
                 "The number of input columns ({}) is less than the number of passthrough columns ({}).",
-                input_names.len(),
+                input_fields.len(),
                 passthrough_columns
             );
-        }
+        };
+        let input_names = input_fields
+            .iter()
+            .map(|f| f.name().clone())
+            .collect::<Vec<_>>();
+        let input_types = input_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect::<Vec<_>>();
         let function_return_fields = match &function_return_type {
             DataType::Struct(fields) => fields.to_vec(),
             _ => {
@@ -106,20 +108,16 @@ impl PySparkUDTF {
         } else {
             function_return_fields
         };
-        let output_fields = (0..passthrough_columns)
-            .map(|i| {
-                Arc::new(Field::new(
-                    input_names[i].clone(),
-                    input_types[i].clone(),
-                    true,
-                ))
-            })
+        let output_fields = passthrough_slice
+            .iter()
+            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
             .chain(function_return_fields)
             .collect::<Vec<_>>();
         Ok(Self {
             kind,
             name,
             payload,
+            input_fields,
             input_names,
             input_types,
             passthrough_columns,
@@ -137,6 +135,10 @@ impl PySparkUDTF {
 
     pub fn payload(&self) -> &[u8] {
         &self.payload
+    }
+
+    pub fn input_fields(&self) -> &[FieldRef] {
+        &self.input_fields
     }
 
     pub fn input_names(&self) -> &[String] {

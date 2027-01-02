@@ -45,14 +45,16 @@ impl<T: FromStr> FromStr for Signed<T> {
     type Err = SqlError;
 
     fn from_str(s: &str) -> SqlResult<Self> {
-        let v = s.parse::<T>().map_err(|_| SqlError::invalid(s))?;
+        let v = s
+            .parse::<T>()
+            .map_err(|_| SqlError::invalid(format!("literal: {s}")))?;
         Ok(Signed::Positive(v))
     }
 }
 
 pub fn parse_signed_value<T>(expr: Expr) -> SqlResult<T>
 where
-    T: Neg<Output = T> + FromStr,
+    T: Neg<Output = T> + FromStr<Err = SqlError>,
 {
     match expr {
         Expr::UnaryOperator(UnaryOperator::Plus(_), expr) => parse_signed_value(*expr),
@@ -64,10 +66,7 @@ where
             span: _,
             value,
             suffix: None,
-        })) => match value.parse::<T>() {
-            Ok(x) => Ok(x),
-            Err(_) => Err(SqlError::invalid(format!("literal: {value}"))),
-        },
+        })) => value.parse::<T>(),
         Expr::Atom(AtomExpr::StringLiteral(head, tail)) => {
             if !tail.is_empty() {
                 return Err(SqlError::invalid(
@@ -75,10 +74,7 @@ where
                 ));
             }
             let value = from_ast_string(head)?;
-            match value.parse::<T>() {
-                Ok(x) => Ok(x),
-                Err(_) => Err(SqlError::invalid(format!("literal: {value}"))),
-            }
+            value.parse::<T>()
         }
         _ => Err(SqlError::invalid(format!("literal expression: {expr:?}"))),
     }

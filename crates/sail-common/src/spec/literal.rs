@@ -82,9 +82,13 @@ pub enum Literal {
     },
     Time64Microsecond {
         microseconds: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        precision: Option<u8>,
     },
     Time64Nanosecond {
         nanoseconds: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        precision: Option<u8>,
     },
     DurationSecond {
         seconds: Option<i64>,
@@ -207,6 +211,14 @@ pub struct IntervalMonthDayNano {
 }
 
 impl Literal {
+    pub fn spark_time_precision(&self) -> Option<u8> {
+        match self {
+            Literal::Time64Microsecond { precision, .. }
+            | Literal::Time64Nanosecond { precision, .. } => *precision,
+            _ => None,
+        }
+    }
+
     pub fn spark_interval_metadata(&self) -> CommonResult<Option<spec::SparkIntervalMetadata>> {
         match self {
             Literal::IntervalYearMonth {
@@ -300,10 +312,19 @@ pub fn data_type_to_null_literal(data_type: spec::DataType) -> CommonResult<Lite
             spec::TimeUnit::Millisecond => Ok(Literal::Time32Millisecond { milliseconds: None }),
             spec::TimeUnit::Microsecond | spec::TimeUnit::Nanosecond => Err(error(&data_type)),
         },
-        spec::DataType::Time64 { time_unit } => match time_unit {
+        spec::DataType::Time64 {
+            time_unit,
+            precision,
+        } => match time_unit {
             spec::TimeUnit::Second | spec::TimeUnit::Millisecond => Err(error(&data_type)),
-            spec::TimeUnit::Microsecond => Ok(Literal::Time64Microsecond { microseconds: None }),
-            spec::TimeUnit::Nanosecond => Ok(Literal::Time64Nanosecond { nanoseconds: None }),
+            spec::TimeUnit::Microsecond => Ok(Literal::Time64Microsecond {
+                microseconds: None,
+                precision,
+            }),
+            spec::TimeUnit::Nanosecond => Ok(Literal::Time64Nanosecond {
+                nanoseconds: None,
+                precision,
+            }),
         },
         spec::DataType::Duration { time_unit } => match time_unit {
             spec::TimeUnit::Second => Ok(Literal::DurationSecond { seconds: None }),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -46,6 +47,7 @@ pub struct TransformKeys {
     signature: HigherOrderSignature,
     last_value_wins: bool,
     preserve_duplicates: bool,
+    return_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Default for TransformKeys {
@@ -72,7 +74,17 @@ impl TransformKeys {
             ),
             last_value_wins,
             preserve_duplicates,
+            return_metadata: None,
         }
+    }
+
+    pub fn with_return_metadata(mut self, metadata: Option<BTreeMap<String, String>>) -> Self {
+        self.return_metadata = metadata.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn return_metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.return_metadata.as_ref()
     }
 
     /// Whether duplicate keys keep the last value instead of failing. Used by
@@ -134,7 +146,15 @@ impl HigherOrderUDFImpl for TransformKeys {
         // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
         // whereas physical planning keeps `body.return_field()`. Do not copy
         // `lambda.metadata()` here so logical and physical schemas stay identical.
-        let key = Arc::new(Field::new(key.name(), lambda.data_type().clone(), false));
+        let mut key_field = Field::new(key.name(), lambda.data_type().clone(), false);
+        if let Some(meta) = &self.return_metadata {
+            key_field = key_field.with_metadata(
+                meta.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<HashMap<_, _>>(),
+            );
+        }
+        let key = Arc::new(key_field);
         let entries = Arc::new(Field::new(
             entries.name(),
             DataType::Struct(Fields::from(vec![key, value])),

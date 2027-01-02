@@ -426,7 +426,7 @@ Feature: sequence output schema
         | sequence(-2147483648, 2147483647, 1)                                                  | 4294967296          |
         | sequence(CAST(9223372036854775807 AS BIGINT), CAST(-1 AS BIGINT), CAST(-1 AS BIGINT)) | 9223372036854775809 |
 
-    Scenario: sequence preserves Spark's internal error after arithmetic overflow
+    Scenario: sequence supports full-range BIGINT spans with a large step
       When query
         """
         SELECT sequence(
@@ -435,7 +435,9 @@ Feature: sequence output schema
           CAST(9223372036854775807 AS BIGINT)
         ) AS result
         """
-      Then query error \[INTERNAL_ERROR\] Unreachable code reached\.
+      Then query result
+        | result                                           |
+        | [-9223372036854775808, -1, 9223372036854775806]  |
 
     Scenario: sequence composes inside another higher-order function lambda
       When query

@@ -267,6 +267,7 @@ message HigherOrderUdf {
     CoalesceLazyUdf coalesce_lazy = 13;
     SparkMapZipWithUdf map_zip_with = 14;
     SparkArrayZipWithUdf zip_with = 15;
+    NullIfOnceUdf nullif_once = 16;
   }
 }
 
@@ -274,15 +275,21 @@ message CoalesceLazyUdf {
   map<string, string> return_metadata = 1;
 }
 
+message NullIfOnceUdf {}
+
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
   string session_timezone = 2;
+  map<string, string> return_metadata = 3;
 }
 
-message SparkArrayZipWithUdf {}
+message SparkArrayZipWithUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkArrayAggregateUdf {
   bool element_first = 1;
+  map<string, string> return_metadata = 2;
 }
 
 message SparkArrayExistsUdf {}
@@ -295,11 +302,14 @@ message SparkArrayForallUdf {}
 
 message SparkMapFilterUdf {}
 
-message SparkTransformValuesUdf {}
+message SparkTransformValuesUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkTransformKeysUdf {
   bool last_value_wins = 1;
   bool preserve_duplicates = 2;
+  map<string, string> return_metadata = 3;
 }
 
 message SparkArrayFilterUdf {
@@ -324,6 +334,7 @@ message SparkArrayTransformUdf {
   // lambda rewritten by the planner) instead of `[element, index]`. See the
   // identical workaround documented on `SparkArrayFilterUdf.index_first`.
   bool index_first = 1;
+  map<string, string> return_metadata = 2;
 }
 
 message SparkArraySortUdf {
@@ -383,6 +394,9 @@ message ExtendedScalarUdf {
     SparkToJsonUdf variant_to_json = 45;
     SparkFloatToDecimalUdf spark_float_to_decimal = 46;
     SparkFromAvroUdf spark_from_avro = 47;
+    TimeTruncateUdf time_truncate = 61;
+    SparkDateTruncUdf spark_date_trunc = 62;
+    StringToTimeCastUdf string_to_time_cast = 63;
   }
 }
 
@@ -562,6 +576,11 @@ message SparkTimestampUdf {
   optional string timezone = 1;
   bool is_try = 2;
   bool ansi_mode = 3;
+  optional string time_unit = 4;
+}
+
+message SparkDateTruncUdf {
+  optional string timezone = 1;
 }
 
 message SparkDateUdf {
@@ -626,10 +645,20 @@ message UuidCastUdf {
   bool safe = 2;
 }
 
+message TimeTruncateUdf {
+  bytes target = 1;
+}
+
+message StringToTimeCastUdf {
+  bytes target = 1;
+  bool safe = 2;
+}
+
 message SparkStructRenameUdf {
   // The target data type (struct or container-of-struct), encoded as Arrow
   // ArrowType protobuf bytes.
   bytes target_type = 1;
+  map<string, string> target_metadata = 2;
 }
 
 message SparkToCsvUdf {
@@ -663,10 +692,12 @@ enum ConvertTzMode {
 }
 
 message ConvertTzUdf {
+  reserved 5;
   bool classic = 1;
   bool null_short_circuit = 2;
   ConvertTzMode mode = 3;
   optional string output_timezone = 4;
+  optional bytes target_field = 6;
 }
 
 message StandardUdaf {}
@@ -739,16 +770,16 @@ message PySparkMapIterUdf {
 }
 
 message PySparkUdtf {
+  reserved 4, 5;
   PySparkUdtfKind kind = 1;
   string name = 2;
   bytes payload = 3;
-  repeated string input_names = 4;
-  repeated bytes input_types = 5;
   uint64 passthrough_columns = 6;
   bytes function_return_type = 7;
   repeated string function_output_names = 8;
   bool deterministic = 9;
   PySparkUdfConfig config = 10;
+  repeated bytes input_fields = 11;
 }
 
 enum PySparkUdfKind {

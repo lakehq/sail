@@ -7,6 +7,7 @@
 /// The merge lambda is a left fold over each array, the accumulator is always
 /// typed nullable, a `NULL` array returns `NULL`, and the merge result must
 /// structurally match the zero value type ignoring nested nullability.
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -40,6 +41,7 @@ pub fn accumulator_field(name: impl Into<String>, zero: &Field) -> FieldRef {
 pub struct ArrayAggregate {
     signature: HigherOrderSignature,
     element_first: bool,
+    return_metadata: Option<BTreeMap<String, String>>,
 }
 
 impl Default for ArrayAggregate {
@@ -61,6 +63,7 @@ impl ArrayAggregate {
                 Volatility::Immutable,
             ),
             element_first: false,
+            return_metadata: None,
         }
     }
 
@@ -76,7 +79,17 @@ impl ArrayAggregate {
                 Volatility::Immutable,
             ),
             element_first: true,
+            return_metadata: None,
         }
+    }
+
+    pub fn with_return_metadata(mut self, metadata: Option<BTreeMap<String, String>>) -> Self {
+        self.return_metadata = metadata.filter(|m| !m.is_empty());
+        self
+    }
+
+    pub fn return_metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.return_metadata.as_ref()
     }
 
     pub fn is_element_first(&self) -> bool {
@@ -149,11 +162,19 @@ impl HigherOrderUDFImpl for ArrayAggregate {
         // fields without top-level metadata (`body.get_type()` + `body.nullable()`),
         // whereas physical planning keeps `body.return_field()`. Do not copy
         // `finish.metadata()` here so logical and physical schemas stay identical.
-        Ok(Arc::new(Field::new(
+        let mut field = Field::new(
             "",
             finish.data_type().clone(),
             list.is_nullable() || finish.is_nullable(),
-        )))
+        );
+        if let Some(meta) = &self.return_metadata {
+            field = field.with_metadata(
+                meta.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<HashMap<_, _>>(),
+            );
+        }
+        Ok(Arc::new(field))
     }
 
     fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {

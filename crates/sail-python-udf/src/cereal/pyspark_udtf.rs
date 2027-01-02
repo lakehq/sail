@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use arrow_pyarrow::FromPyArrow;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion_common::ScalarValue;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::PyAnyMethods;
 use pyo3::types::PyModule;
 use pyo3::{Bound, IntoPyObject, PyAny, PyResult, Python, intern};
 use sail_common::spec;
+use sail_common_datafusion::array::record_batch::normalize_local_relation_schema;
 
 use crate::cereal::{
     PySparkVersion, build_input_types_json, check_python_udf_version, get_pyspark_version,
@@ -69,7 +70,8 @@ impl PySparkUdtfPayload {
     /// * `python_version` - The Python version used to compile the UDTF.
     /// * `command` - The CloudPickle-serialized UDTF class bytes.
     /// * `eval_type` - The evaluation type of the UDTF.
-    /// * `argument_types` - The Arrow data types for each argument.
+    /// * `argument_fields` - The Arrow fields (including field metadata such as time precision)
+    ///   for each argument.
     /// * `argument_literals` - For each argument, `Some(sv)` if it's a constant expression
     ///   with value `sv` (which may be null), and `None` if it's not a constant expression.
     /// * `kwargs` - The keyword argument names for each argument (None for positional).
@@ -79,7 +81,7 @@ impl PySparkUdtfPayload {
         python_version: &str,
         command: &[u8],
         eval_type: spec::PySparkUdfType,
-        argument_types: &[DataType],
+        argument_fields: &[FieldRef],
         argument_literals: &[Option<ScalarValue>],
         kwargs: &[Option<String>],
         argument_is_tables: &[bool],
@@ -99,10 +101,11 @@ impl PySparkUdtfPayload {
                 .call1((command,))
                 .map_err(PyUdfError::PythonError)?;
 
-            // Build the list of arguments: (arrow_type, is_constant, value_array, kwarg_name, is_table)
-            let mut arguments: Vec<Bound<'_, PyAny>> = Vec::with_capacity(argument_types.len());
-            for (i, dt) in argument_types.iter().enumerate() {
-                let arrow_type = dt
+            // Build the list of arguments: (arrow_field, is_constant, value_array, kwarg_name, is_table)
+            let mut arguments: Vec<Bound<'_, PyAny>> = Vec::with_capacity(argument_fields.len());
+            for (i, field) in argument_fields.iter().enumerate() {
+                let arrow_field = field
+                    .as_ref()
                     .try_to_py(py, large_var_types)
                     .map_err(PyUdfError::PythonError)?;
                 let (is_constant, value_array) = match argument_literals.get(i) {
@@ -124,7 +127,7 @@ impl PySparkUdtfPayload {
                 };
                 let kwarg_name: Option<&str> = kwargs.get(i).and_then(|k| k.as_deref());
                 let is_table = argument_is_tables.get(i).copied().unwrap_or(false);
-                let tuple = (arrow_type, is_constant, value_array, kwarg_name, is_table)
+                let tuple = (arrow_field, is_constant, value_array, kwarg_name, is_table)
                     .into_pyobject(py)
                     .map_err(PyUdfError::PythonError)?;
                 arguments.push(tuple.into_any());
@@ -141,9 +144,11 @@ impl PySparkUdtfPayload {
             let schema_pyarrow = PySpark::analyze_udtf(py, handler, py_arguments)
                 .map_err(|e| PyUdfError::AnalysisError(e.to_string()))?;
 
-            // Convert PyArrow schema back to Arrow schema
+            // Convert PyArrow schema back to Arrow schema and normalize TIME(0..9) metadata
+            // into Sail's 2-tier Time64 physical representation.
             let schema =
                 Schema::from_pyarrow_bound(&schema_pyarrow).map_err(PyUdfError::PythonError)?;
+            let schema = normalize_local_relation_schema(&schema);
             Ok(DataType::Struct(schema.fields().clone()))
         })
     }

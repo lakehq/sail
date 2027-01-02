@@ -3625,6 +3625,7 @@ async fn nested_sql_view_binding_error_preserves_portable_diagnostic_and_scope()
             CreateViewOptions {
                 resolution_context: None,
                 columns: vec![CreateViewColumnOptions {
+                    metadata: Default::default(),
                     name: "val".to_string(),
                     data_type: DataType::Int32,
                     nullable: true,
@@ -3644,6 +3645,7 @@ async fn nested_sql_view_binding_error_preserves_portable_diagnostic_and_scope()
             CreateViewOptions {
                 resolution_context: None,
                 columns: vec![CreateViewColumnOptions {
+                    metadata: Default::default(),
                     name: "val".to_string(),
                     data_type: DataType::Int32,
                     nullable: true,

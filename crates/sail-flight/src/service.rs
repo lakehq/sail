@@ -20,6 +20,7 @@ use sail_common::runtime::HandleExt;
 use sail_common::spec;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::session::job::JobService;
+use sail_common_datafusion::session::time_zone::session_time_zone;
 use sail_plan::config::PlanConfig;
 use sail_plan::resolve_and_execute_plan;
 use sail_plan_service::config::ServicePlanConfig;
@@ -87,20 +88,21 @@ impl SailFlightSqlService {
             )
             .await
             .map_err(|e| Status::internal(format!("session error: {e}")))?;
-        // Flight has no Spark session time zone: it is the DataFusion time zone, which
-        // `SET timezone` sets, so that the resolver and the optimizer cannot disagree on it.
-        let time_zone = ctx
-            .state_ref()
-            .read()
-            .config()
-            .options()
-            .execution
-            .time_zone
-            .clone();
+        // Flight has no Spark session time zone: read the effective session time zone
+        // (preferring the Spark extension when present, otherwise `datafusion.execution.time_zone`,
+        // which `SET timezone` updates) so the resolver and optimizer cannot disagree on it.
+        let time_zone = {
+            let state = ctx.state_ref();
+            let state = state.read();
+            session_time_zone(state.config().options()).map(ToOwned::to_owned)
+        };
         let config = match &time_zone {
-            Some(time_zone) => {
-                Arc::new((*config).clone().with_session_timezone(time_zone.as_str()))
-            }
+            Some(time_zone) => Arc::new(
+                (*config)
+                    .clone()
+                    .with_session_timezone(time_zone.as_str())
+                    .map_err(|e| Status::internal(format!("plan config error: {e}")))?,
+            ),
             None => config,
         };
         let session = ctx
@@ -125,7 +127,7 @@ impl SailFlightSqlService {
             Planner::Unified(unified) => {
                 let mut unified_config = ServicePlanConfig::from_session(&ctx);
                 if let Some(tz) = &time_zone {
-                    unified_config.session_timezone = tz.as_str().to_string();
+                    unified_config.session_timezone = tz.clone();
                 }
                 let built = build_physical_plan_with_placement(
                     &ctx,

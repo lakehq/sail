@@ -20,7 +20,9 @@ use sail_common_datafusion::datasource::{
 };
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::literal::LiteralEvaluator;
-use sail_data_source::listing::{cast_catalog_partition_value, cast_interval_partition_value};
+use sail_data_source::listing::{
+    cast_catalog_partition_value_for_field, cast_interval_partition_value,
+};
 use sail_function::scalar::datetime::date::Date;
 use sail_function::scalar::datetime::timestamp::TimestampParser;
 
@@ -131,7 +133,10 @@ impl PlanResolver<'_> {
             }
             InsertMode::InsertByColumns { columns, overwrite } => (
                 Self::insert_write_mode(overwrite),
-                WriteColumnMatch::ByColumns { columns },
+                WriteColumnMatch::ByColumns {
+                    columns,
+                    by_name: false,
+                },
             ),
             InsertMode::ReplaceOn {
                 condition,
@@ -321,8 +326,10 @@ impl PlanResolver<'_> {
                     }
                     other => other,
                 };
-                let zone = self.resolve_timezone(&timestamp_type)?;
-                let micros = parse_partition_timestamp(&value, zone.as_deref())?;
+                let zone = self
+                    .resolve_timezone(&timestamp_type)?
+                    .map(|_| self.config.session_timezone.as_ref());
+                let micros = parse_partition_timestamp(&value, zone)?;
                 spec::Expr::Literal(spec::Literal::TimestampMicrosecond {
                     microseconds: Some(micros),
                     timestamp_type,
@@ -352,7 +359,9 @@ impl PlanResolver<'_> {
             is_try: false,
         };
         let expr = self.resolve_expression(value, &schema, state).await?;
-        Ok(LiteralEvaluator::new().evaluate(&expr)?)
+        Ok(LiteralEvaluator::new()
+            .with_ansi_mode(self.config.ansi_mode)
+            .evaluate(&expr)?)
     }
 
     pub(super) async fn resolve_static_partition_value(
@@ -365,7 +374,7 @@ impl PlanResolver<'_> {
     ) -> PlanResult<ScalarValue> {
         let value = self.resolve_partition_literal(value, field, state).await?;
         let schema = Arc::new(DFSchema::empty());
-        let evaluator = LiteralEvaluator::new();
+        let evaluator = LiteralEvaluator::new().with_ansi_mode(self.config.ansi_mode);
         if is_listing && value.try_as_str() == Some(Some("")) {
             return Err(PlanError::analysis(format!(
                 "static partition column {} cannot have an empty string value",
@@ -397,7 +406,12 @@ impl PlanResolver<'_> {
             (ty, ScalarValue::Utf8(Some(text)))
                 if text != DEFAULT_PARTITION_NAME && use_catalog_cast(ty) =>
             {
-                cast_catalog_partition_value(text, ty, !legacy, &self.config.session_timezone)?
+                cast_catalog_partition_value_for_field(
+                    text,
+                    field,
+                    !legacy,
+                    &self.config.session_timezone,
+                )?
             }
             (
                 DataType::Interval(IntervalUnit::YearMonth)
@@ -432,6 +446,7 @@ impl PlanResolver<'_> {
         values: &BTreeMap<String, ScalarValue>,
     ) -> PlanResult<(LogicalPlan, WriteColumnMatch)> {
         let input_columns = input.schema().columns();
+        let by_name = !column_match.allows_positional_struct_cast();
         let mut columns: Vec<spec::Identifier> = match &column_match {
             WriteColumnMatch::ByPosition => {
                 let remaining = info
@@ -448,7 +463,7 @@ impl PlanResolver<'_> {
                 .iter()
                 .map(|c| c.name.clone().into())
                 .collect(),
-            WriteColumnMatch::ByColumns { columns } => columns.clone(),
+            WriteColumnMatch::ByColumns { columns, .. } => columns.clone(),
         };
         if columns.len() != input_columns.len() {
             return Err(PlanError::analysis(format!(
@@ -486,7 +501,7 @@ impl PlanResolver<'_> {
         let input = LogicalPlanBuilder::new(input)
             .project(projection)?
             .build()?;
-        Ok((input, WriteColumnMatch::ByColumns { columns }))
+        Ok((input, WriteColumnMatch::ByColumns { columns, by_name }))
     }
 
     pub(super) fn static_partition_predicate(

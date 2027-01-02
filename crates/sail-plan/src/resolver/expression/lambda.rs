@@ -3,9 +3,10 @@
 use datafusion_common::DFSchemaRef;
 use datafusion_common::arrow::datatypes::FieldRef;
 use datafusion_common::datatype::FieldExt;
-use datafusion_expr::expr::{Lambda, LambdaVariable};
+use datafusion_expr::expr::Lambda;
 use datafusion_expr::{ExprSchemable, ValueOrLambda, expr};
 use sail_common::spec;
+use sail_common_datafusion::metadata::lambda_variable_expr;
 use sail_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
@@ -91,12 +92,11 @@ impl PlanResolver<'_> {
                 })
             })
             .collect::<PlanResult<Vec<_>>>()?;
-        let session_timezone = self.config.session_timezone_label();
         let mut lambda_params = get_lambda_parameters(
             function_name,
             &fields,
             self.config.ansi_mode,
-            &session_timezone,
+            self.config.session_timezone.as_ref(),
         )?
         .into_iter();
 
@@ -216,7 +216,7 @@ impl PlanResolver<'_> {
             })?;
         Ok(NamedExpr::new(
             vec![declared.clone()],
-            expr::Expr::LambdaVariable(LambdaVariable::new(declared, field)),
+            lambda_variable_expr(declared, field),
         ))
     }
 }

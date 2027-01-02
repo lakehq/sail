@@ -1270,22 +1270,18 @@ mod tests {
             parse_json_schema(r#""time""#, "UTC")?,
             DataType::Time64(TimeUnit::Microsecond)
         );
-        assert_eq!(
-            parse_json_schema(r#""time(0)""#, "UTC")?,
-            DataType::Time32(TimeUnit::Second)
-        );
-        assert_eq!(
-            parse_json_schema(r#""time(3)""#, "UTC")?,
-            DataType::Time32(TimeUnit::Millisecond)
-        );
-        assert_eq!(
-            parse_json_schema(r#""time(6)""#, "UTC")?,
-            DataType::Time64(TimeUnit::Microsecond)
-        );
-        assert_eq!(
-            parse_json_schema(r#""time(9)""#, "UTC")?,
-            DataType::Time64(TimeUnit::Nanosecond)
-        );
+        for p in 0..=6 {
+            assert_eq!(
+                parse_json_schema(&format!(r#""time({p})""#), "UTC")?,
+                DataType::Time64(TimeUnit::Microsecond)
+            );
+        }
+        for p in 7..=9 {
+            assert_eq!(
+                parse_json_schema(&format!(r#""time({p})""#), "UTC")?,
+                DataType::Time64(TimeUnit::Nanosecond)
+            );
+        }
         assert_eq!(parse_json_schema(r#""char(10)""#, "UTC")?, DataType::Utf8);
         assert_eq!(
             parse_json_schema(r#""varchar(20)""#, "UTC")?,

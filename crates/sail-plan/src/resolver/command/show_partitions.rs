@@ -21,7 +21,8 @@ use sail_common_datafusion::datasource::{DataSourceRegistry, is_lakehouse_format
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_data_source::listing::partition_write::binary_partition_string;
 use sail_data_source::listing::{
-    cast_catalog_partition_value, cast_interval_partition_value, format_partition_scalar_value,
+    cast_catalog_partition_value_for_field, cast_interval_partition_value,
+    format_partition_scalar_value,
 };
 use sail_sql_analyzer::data_type::parse_data_type;
 use url::Url;
@@ -311,7 +312,7 @@ impl PlanResolver<'_> {
             DataType::Interval(_) | DataType::Duration(_) => {
                 cast_interval_partition_value(&text, field)
             }
-            ty => cast_catalog_partition_value(text, ty, strict, zone),
+            _ => cast_catalog_partition_value_for_field(text, field, strict, zone),
         }
         .map_err(|e| PlanError::invalid(format!("[CAST_INVALID_INPUT] {e}")))?;
         if scalar.is_null() {

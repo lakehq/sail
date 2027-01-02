@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 use datafusion_functions_nested::extract::ArrayElement;
 use datafusion_functions_nested::map_extract::MapExtract;
+use sail_common_datafusion::data_type::unwrap_dictionary_and_ree;
 use sail_common_datafusion::metadata::field_with_type_metadata;
 use sail_common_datafusion::utils::scalar::scalar_from_array;
 
@@ -22,7 +24,7 @@ impl CollectionElement {
     pub fn array() -> Self {
         Self {
             map: false,
-            signature: ArrayElement::new().signature().clone(),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 
@@ -63,7 +65,33 @@ impl ScalarUDFImpl for CollectionElement {
         if self.map {
             MapExtract::new().coerce_types(arg_types)
         } else {
-            ArrayElement::new().coerce_types(arg_types)
+            let [array_type, index_type] = arg_types else {
+                return exec_err!("{} expects two arguments", self.name());
+            };
+            if !matches!(
+                unwrap_dictionary_and_ree(index_type),
+                DataType::Null
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+            ) {
+                return plan_err!("{} does not support index type {index_type}", self.name());
+            }
+            let coerced_array = match unwrap_dictionary_and_ree(array_type) {
+                DataType::Null => DataType::Null,
+                DataType::List(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) => {
+                    DataType::List(Arc::clone(f))
+                }
+                DataType::LargeList(f) | DataType::LargeListView(f) => {
+                    DataType::LargeList(Arc::clone(f))
+                }
+                other => return plan_err!("{} does not support type {other}", self.name()),
+            };
+            Ok(vec![coerced_array, DataType::Int64])
         }
     }
 
@@ -77,8 +105,16 @@ impl ScalarUDFImpl for CollectionElement {
         let [collection, _] = args.arg_fields else {
             return exec_err!("{} expects two arguments", self.name());
         };
-        let field = match collection.data_type() {
-            DataType::List(field) | DataType::LargeList(field) if !self.map => field,
+        let field = match unwrap_dictionary_and_ree(collection.data_type()) {
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
+                if !self.map =>
+            {
+                field
+            }
             DataType::Map(entries, _) if self.map => {
                 let DataType::Struct(fields) = entries.data_type() else {
                     return exec_err!("expected map entries struct");
